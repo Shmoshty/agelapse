@@ -4,7 +4,7 @@
     android:viewportWidth="96"
     android:viewportHeight="96">
     <group android:translateX="16" android:translateY="16"
-        android:pivotX="32" android:pivotY="32" android:scaleX="0.8" android:scaleY="0.8">
+        android:pivotX="32" android:pivotY="32" android:scaleX="0.9" android:scaleY="0.9">
         <path
             android:strokeColor="@color/facelapse_icon_foreground"
             android:strokeWidth="2.4"
