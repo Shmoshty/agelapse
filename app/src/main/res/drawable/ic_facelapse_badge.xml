@@ -6,33 +6,35 @@
     <path
         android:fillColor="@color/facelapse_icon_background"
         android:pathData="M32,1A31,31 0,1 1,32 63A31,31 0,1 1,32 1Z" />
-    <path
-        android:strokeColor="@color/facelapse_icon_foreground"
-        android:strokeWidth="2.4"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeAlpha="0.46"
-        android:pathData="@string/facelapse_icon_back_path" />
-    <path
-        android:strokeColor="@color/facelapse_icon_foreground"
-        android:strokeWidth="2.4"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeAlpha="0.8"
-        android:fillAlpha="0.8"
-        android:fillColor="@color/facelapse_icon_background"
-        android:pathData="@string/facelapse_icon_middle_path" />
-    <path
-        android:strokeColor="@color/facelapse_icon_foreground"
-        android:strokeWidth="2.4"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:fillColor="@color/facelapse_icon_background"
-        android:pathData="@string/facelapse_icon_front_path" />
-    <path
-        android:strokeColor="@color/facelapse_icon_foreground"
-        android:strokeWidth="2.4"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="@string/facelapse_icon_face_path" />
+    <group android:pivotX="32" android:pivotY="32" android:scaleX="0.8" android:scaleY="0.8">
+        <path
+            android:strokeColor="@color/facelapse_icon_foreground"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeAlpha="0.46"
+            android:pathData="@string/facelapse_icon_back_path" />
+        <path
+            android:strokeColor="@color/facelapse_icon_foreground"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeAlpha="0.8"
+            android:fillAlpha="0.8"
+            android:fillColor="@color/facelapse_icon_background"
+            android:pathData="@string/facelapse_icon_middle_path" />
+        <path
+            android:strokeColor="@color/facelapse_icon_foreground"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:fillColor="@color/facelapse_icon_background"
+            android:pathData="@string/facelapse_icon_front_path" />
+        <path
+            android:strokeColor="@color/facelapse_icon_foreground"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="@string/facelapse_icon_face_path" />
+    </group>
 </vector>
