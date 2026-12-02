@@ -26,12 +26,13 @@ when launching the emulator. Use a physical phone to check real capture framing 
 
 ## Import and capture
 
-- **Import photos** accepts images and ZIP archives. Facelapse groups timed photos by project
+- **Import** accepts images and ZIP archives. Facelapse groups timed photos by project
   day, which starts at 4 a.m. by default, and picks the best candidate for each day.
   Photos with only a date keep that date. Imports ask before replacing a saved frame.
 - **Shoot batch** opens the front camera with an eye guide and a baseplate overlay.
-  **Finish batch** picks and aligns one shot. Tap the batch thumbnail to review candidates
-  before saving. When the selected photo is saved, Facelapse deletes the temporary batch.
+  **Finish batch** picks and aligns one shot. Tap the batch thumbnail to review candidates.
+  Before saving a capture or import, use **Review alignment** to compare the crop
+  with the baseplate at adjustable opacity. After saving a capture, Facelapse deletes the temporary batch.
   The chosen full-resolution photo is automatically copied to `Pictures/Facelapse`.
 - **Settings** lets you change the project day start and choose a timeline or standalone
   baseplate. Preview a few frames before applying it to the original photos. If

@@ -214,6 +214,8 @@ public final class MainActivity extends ComponentActivity {
                     case "camera" -> leaveCamera();
                     case "saved" -> showTimeline();
                     case "choices" -> showCamera(null);
+                    case "batchAlignment" -> showChoices(null);
+                    case "importAlignment" -> showImportSummary();
                     case "importReview", "importSummary" -> new AlertDialog.Builder(MainActivity.this)
                             .setTitle("Cancel this import?")
                             .setMessage("Your existing timeline will stay as it is.")
@@ -371,7 +373,7 @@ public final class MainActivity extends ComponentActivity {
 
         addButton("Shoot batch", true, this::startBatch, 14);
         LinearLayout actions = line();
-        addAction(actions, "Import photos", this::pickDocuments);
+        addAction(actions, "Import", this::pickDocuments);
         if (!frames.isEmpty()) addAction(actions, "Edit timeline", this::openEditor);
         if (frames.size() > 1) addAction(actions, "Compare", this::showCompare);
         LinearLayout.LayoutParams controls = new LinearLayout.LayoutParams(-1, -2);
@@ -588,6 +590,27 @@ public final class MainActivity extends ComponentActivity {
         new CompareScreen().show();
     }
 
+    private SeekBar comparisonSlider(int max, String label, java.util.function.IntConsumer select) {
+        return comparisonSlider(max, label, false, select);
+    }
+
+    private SeekBar comparisonSlider(int max, String label, boolean includeProgrammaticChanges,
+                                     java.util.function.IntConsumer select) {
+        SeekBar slider = new SeekBar(MainActivity.this);
+        slider.setMax(max);
+        slider.setContentDescription(label);
+        slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                if (fromUser || includeProgrammaticChanges) select.accept(value);
+            }
+        });
+        return slider;
+    }
+
     private final class CompareScreen {
         private final int generation = pageGeneration;
         private final FrameLayout stage = new FrameLayout(MainActivity.this);
@@ -666,22 +689,6 @@ public final class MainActivity extends ComponentActivity {
             int before = first.position;
             first.select(second.position);
             second.select(before);
-        }
-
-        private SeekBar comparisonSlider(int max, String label, java.util.function.IntConsumer select) {
-            SeekBar slider = new SeekBar(MainActivity.this);
-            slider.setMax(max);
-            slider.setContentDescription(label);
-            slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
-            slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
-            slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                @Override public void onStartTrackingTouch(SeekBar bar) {}
-                @Override public void onStopTrackingTouch(SeekBar bar) {}
-                @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                    if (fromUser) select.accept(value);
-                }
-            });
-            return slider;
         }
 
         private final class CompareFrame {
@@ -1257,12 +1264,19 @@ public final class MainActivity extends ComponentActivity {
             PhotoEngine.Choice best = ranked.get(0);
             confirmBatchWinner = ranked.size() > 1 && PhotoEngine.needsWinnerConfirmation(best, ranked.get(1));
             if (review) showChoices(null);
-            else if (best.cue() == null && !confirmBatchWinner) saveChoice(best);
+            else if (best.cue() == null && !confirmBatchWinner) reviewBatchChoice(best);
             else showChoices(best.cue());
         }, error -> {
             showCamera(null);
             showError(error);
         });
+    }
+
+    private void reviewBatchChoice(PhotoEngine.Choice choice) {
+        page("batchAlignment");
+        new AlignmentReview(
+                List.of(new AlignmentCandidate(choice.file(), choice.pose(), batchDay)),
+                () -> showChoices(null), "Save to timeline", () -> saveChoice(choice)).show();
     }
 
     private void saveChoice(PhotoEngine.Choice choice) {
@@ -1338,7 +1352,7 @@ public final class MainActivity extends ComponentActivity {
             PhotoEngine.Choice choice = choices.get(i);
             int number = batch.indexOf(choice.file()) + 1;
             String label = (i == 0 ? "Best match · " : "") + "Shot " + number;
-            addPhotoRow(list, choice.file(), choice.pose(), label, "Use photo", () -> saveChoice(choice));
+            addPhotoRow(list, choice.file(), choice.pose(), label, "Review", () -> reviewBatchChoice(choice));
             if (choice.pose() == null) {
                 list.addView(button("Choose face in shot " + number, false, () -> chooseFace(
                         choice.file(), store.alignment(), false, () -> showChoices(cue), selectedPose -> {
@@ -1594,11 +1608,138 @@ public final class MainActivity extends ComponentActivity {
                 showTimeline();
             }, 12);
         } else {
-            addButton("Add to timeline", true, this::commitImport, 12);
+            addButton("Review alignment", true, this::reviewImportAlignment, 12);
             addButton("Cancel import", false, () -> {
                 clearImport();
                 showTimeline();
             }, 8);
+        }
+    }
+
+    private void reviewImportAlignment() {
+        List<AlignmentCandidate> candidates = new ArrayList<>();
+        incoming.forEach((date, photo) -> candidates.add(new AlignmentCandidate(photo.file(), photo.pose(), date)));
+        page("importAlignment");
+        String action = candidates.size() == 1 ? "Add to timeline" : "Add " + candidates.size() + " photos";
+        new AlignmentReview(candidates, this::showImportSummary, action, this::commitImport).show();
+    }
+
+    private record AlignmentCandidate(File source, PhotoEngine.Pose pose, LocalDate day) {}
+
+    private final class AlignmentReview {
+        private final List<AlignmentCandidate> candidates;
+        private final Runnable back;
+        private final String confirmLabel;
+        private final Runnable confirm;
+        private final int generation = pageGeneration;
+        private final PhotoEngine.Pose target = store.alignment();
+        private final ImageView candidate = new ImageView(MainActivity.this);
+        private TextView frameLabel;
+        private Button confirmButton;
+        private int position;
+        private boolean loading;
+
+        AlignmentReview(List<AlignmentCandidate> candidates, Runnable back, String confirmLabel, Runnable confirm) {
+            this.candidates = candidates;
+            this.back = back;
+            this.confirmLabel = confirmLabel;
+            this.confirm = confirm;
+        }
+
+        void show() {
+            bar("Review alignment", back, null, null);
+            FrameLayout stage = new FrameLayout(MainActivity.this);
+            stage.setBackground(background(PANEL, 24, BORDER));
+            stage.setClipToOutline(true);
+            ProjectStore.Frame reference = snapshot.reference();
+            if (reference != null) {
+                ImageView baseplate = new ImageView(MainActivity.this);
+                baseplate.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                baseplate.setContentDescription("Baseplate");
+                stage.addView(baseplate, new FrameLayout.LayoutParams(-1, -1));
+                showRendered(baseplate, store.original(reference), reference.pose(), target);
+                candidate.setAlpha(0.5f);
+            }
+            candidate.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            stage.addView(candidate, new FrameLayout.LayoutParams(-1, -1));
+            root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+            if (reference != null) {
+                addOpacityControls(candidate);
+            } else {
+                paddedText(root, "No baseplate yet. This is the crop that will be saved.");
+            }
+
+            frameLabel = text("", 14, INK);
+            frameLabel.setPadding(0, dp(8), 0, dp(4));
+            root.addView(frameLabel);
+            if (candidates.size() > 1) {
+                SeekBar photos = comparisonSlider(candidates.size() - 1, "Choose a photo to preview",
+                        this::select);
+                root.addView(photos, new LinearLayout.LayoutParams(-1, dp(44)));
+            }
+            confirmButton = addButton(confirmLabel, true, confirm, 8);
+            String backLabel = screen.equals("importAlignment") ? "Back to import" : "Choose another shot";
+            addButton(backLabel, false, back, 8);
+            select(0);
+        }
+
+        private void addOpacityControls(ImageView photo) {
+            LinearLayout sliderRow = line();
+            sliderRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView opacity = text(getString(R.string.compare_opacity, 50), 14, MUTED);
+            sliderRow.addView(opacity);
+            SeekBar blend = comparisonSlider(100, "New photo opacity", true, value -> {
+                photo.setAlpha(value / 100f);
+                opacity.setText(getString(R.string.compare_opacity, value));
+            });
+            blend.setProgress(50);
+            sliderRow.addView(blend, new LinearLayout.LayoutParams(0, dp(44), 1));
+            root.addView(sliderRow);
+
+            LinearLayout presets = line();
+            addAction(presets, "Baseplate", () -> blend.setProgress(0));
+            addAction(presets, "Blend", () -> blend.setProgress(50));
+            addAction(presets, "New photo", () -> blend.setProgress(100));
+            root.addView(presets);
+        }
+
+        private void select(int index) {
+            position = index;
+            frameLabel.setText(dayLabel(candidates.get(index).day())
+                    + (candidates.size() > 1 ? " · " + (index + 1) + " / " + candidates.size() : ""));
+            confirmButton.setEnabled(false);
+            if (!loading) load();
+        }
+
+        private void load() {
+            loading = true;
+            int requested = position;
+            AlignmentCandidate photo = candidates.get(requested);
+            worker.execute(() -> {
+                Bitmap rendered = null;
+                try {
+                    rendered = PhotoEngine.render(photo.source(), photo.pose(), target,
+                            PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT, 2000);
+                } catch (IOException | RuntimeException error) {
+                    android.util.Log.w("Facelapse", "Review preview unavailable", error);
+                }
+                Bitmap bitmap = rendered;
+                main.post(() -> {
+                    if (isDestroyed() || pageGeneration != generation || requested != position) {
+                        if (bitmap != null) bitmap.recycle();
+                        if (!isDestroyed() && pageGeneration == generation) load();
+                        return;
+                    }
+                    loading = false;
+                    candidate.setImageBitmap(bitmap);
+                    candidate.setContentDescription("New photo for " + dayLabel(photo.day()));
+                    if (bitmap != null) {
+                        confirmButton.setEnabled(true);
+                    } else {
+                        frameLabel.setText("Preview unavailable");
+                    }
+                });
+            });
         }
     }
 
