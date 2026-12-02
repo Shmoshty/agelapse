@@ -306,7 +306,7 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout empty = card();
             empty.setGravity(Gravity.CENTER);
             ImageView mark = new ImageView(this);
-            mark.setImageResource(com.facelapse.app.R.drawable.ic_facelapse);
+            mark.setImageResource(R.mipmap.ic_facelapse_launcher);
             empty.addView(mark, new LinearLayout.LayoutParams(dp(72), dp(72)));
             TextView title = text("Your face, one day at a time", 25, INK);
             title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
