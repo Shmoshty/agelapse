@@ -42,3 +42,8 @@ when preparing an archive from an export.
 
 The timeline and its original photos are stored in the app's private storage. Keep any
 source archive separately because uninstalling the app removes its local project.
+
+## Face matching research
+
+See [the research harness](research/README.md) for headless archive evaluation and
+side-by-side alignment comparisons.

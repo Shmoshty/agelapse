@@ -50,7 +50,11 @@ final class ProjectStore {
 
     record Frame(LocalDate day, String id, String digest, PhotoEngine.Pose pose) {}
     record Candidate(File file, String name, LocalDate day, String digest, PhotoEngine.Pose pose,
-                     boolean dateOnly, boolean shifted) {}
+                     boolean dateOnly, boolean shifted) {
+        Candidate withPose(PhotoEngine.Pose selected) {
+            return new Candidate(file, name, day, digest, selected, dateOnly, shifted);
+        }
+    }
     record Selection(Candidate photo, LocalDate day) {}
     record Scan(List<Candidate> ready, int unreadable) {}
     record Snapshot(List<Frame> frames, Frame reference, boolean customOrder, boolean framed,
@@ -249,6 +253,12 @@ final class ProjectStore {
         }
     }
 
+    void selectFace(Frame frame, PhotoEngine.Pose pose) throws Exception {
+        if (!frame.equals(frames.get(frame.day()))) throw new IOException("This photo has changed.");
+        Candidate photo = new Candidate(original(frame), "", frame.day(), frame.digest(), pose, false, false);
+        save(List.of(new Selection(photo, frame.day())), count -> {});
+    }
+
     void save(Collection<Selection> selections, Consumer<Integer> progress) throws Exception {
         TreeMap<LocalDate, Frame> updated = new TreeMap<>(frames);
         List<String> order = new ArrayList<>(customOrder);
@@ -258,7 +268,8 @@ final class ProjectStore {
             for (Selection selection : selections) {
                 Candidate photo = selection.photo();
                 Frame previous = updated.get(selection.day());
-                if (previous == null || !previous.digest().equals(photo.digest())) {
+                if (previous == null || !previous.digest().equals(photo.digest())
+                        || !java.util.Objects.equals(previous.pose(), photo.pose())) {
                     Frame frame = new Frame(selection.day(), UUID.randomUUID().toString(),
                             photo.digest(), photo.pose());
                     Files.copy(photo.file().toPath(), original(frame).toPath());

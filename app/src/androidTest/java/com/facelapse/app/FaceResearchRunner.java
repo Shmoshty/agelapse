@@ -1,0 +1,285 @@
+package com.facelapse.app;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.graphics.Bitmap;
+import android.graphics.Matrix;
+import android.os.Bundle;
+
+import com.google.mlkit.vision.face.FaceDetector;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+
+public final class FaceResearchRunner extends Instrumentation {
+    private String runId;
+    private boolean fill;
+    private boolean checkSelection;
+
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        runId = arguments.getString("run");
+        fill = "fill".equals(arguments.getString("alignment"));
+        checkSelection = "true".equals(arguments.getString("checkSelection"));
+        start();
+    }
+
+    @Override public void onStart() {
+        Bundle result = new Bundle();
+        try {
+            if (runId == null || !runId.matches("[0-9a-f]{32}")) throw new IOException("Invalid run ID");
+            evaluate(new File(getTargetContext().getCacheDir(), "face-research-" + runId), fill, checkSelection);
+            result.putString("stream", "Face research complete\n");
+            finish(Activity.RESULT_OK, result);
+        } catch (Exception error) {
+            result.putString("stream", "Face research failed: " + error + "\n");
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private static void evaluate(File directory, boolean fill, boolean checkSelection) throws Exception {
+        File baseplate = new File(directory, "baseplate.jpg");
+        File source = new File(directory, "archive.zip");
+        File photo = new File(directory, "photo.image");
+        File marks = new File(directory, "faces.json");
+        JSONObject selections = marks.isFile() ? new JSONObject(read(marks)) : new JSONObject();
+        int width = PhotoEngine.PREVIEW_WIDTH;
+        int height = PhotoEngine.PREVIEW_HEIGHT;
+
+        try (FaceDetector detector = PhotoEngine.detector();
+             ZipInputStream input = new ZipInputStream(Files.newInputStream(source.toPath()));
+             ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(
+                     new File(directory, "results.zip").toPath()))) {
+            PhotoEngine.Detection reference = PhotoEngine.detect(baseplate, detector);
+            PhotoEngine.Pose target = reference.baselinePose();
+            if (target == null) throw new IOException("Baseplate cannot align: " + reference.fallback());
+            PhotoEngine.DetectedFace referenceFace = reference.faces().get(0);
+            float aspect = target.widthOverHeight();
+            Matrix targetTransform = PhotoEngine.transform(target, target, aspect, 1, width, height);
+            float[] targetNose = project(referenceFace.nose(), targetTransform, aspect, 1);
+            float[] targetMouth = project(referenceFace.mouth(), targetTransform, aspect, 1);
+            float[] eyes = PhotoEngine.targetEyes(target, width, height);
+            double eyeSpan = Math.hypot(eyes[2] - eyes[0], eyes[3] - eyes[1]);
+
+            JSONArray alignment = new JSONArray();
+            Map<String, PhotoEngine.Choice> scores = new LinkedHashMap<>();
+            boolean selectionChecked = false;
+            ZipEntry entry;
+            int sequence = 0;
+            while ((entry = input.getNextEntry()) != null) {
+                String name = new File(entry.getName()).getName();
+                if (entry.isDirectory() || entry.getName().startsWith("__MACOSX/") || name.startsWith(".")
+                        || !name.toLowerCase(Locale.ROOT).matches(".+\\.(jpe?g|png|heic|heif|webp|avif|bmp)")) continue;
+                try (var file = Files.newOutputStream(photo.toPath())) {
+                    byte[] buffer = new byte[64 * 1024];
+                    int size;
+                    long total = 0;
+                    while ((size = input.read(buffer)) != -1) {
+                        total += size;
+                        if (total > 64L * 1024 * 1024) throw new IOException("Archive image exceeds 64 MiB");
+                        file.write(buffer, 0, size);
+                    }
+                }
+                JSONObject row = new JSONObject().put("entry", entry.getName()).put("sequence", ++sequence);
+                alignment.put(row);
+                if (scores.containsKey(entry.getName())) throw new IOException("Duplicate archive entry");
+                scores.put(entry.getName(), null);
+                PhotoEngine.Detection detection;
+                try {
+                    detection = PhotoEngine.detect(photo, detector);
+                } catch (IOException error) {
+                    row.put("fallback", "decode_error");
+                    continue;
+                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException error) {
+                    row.put("fallback", "detector_error");
+                    continue;
+                }
+                PhotoEngine.Pose baselinePose = detection.baselinePose();
+                scores.put(entry.getName(), PhotoEngine.score(photo, baselinePose, target, target));
+                List<PhotoEngine.DetectedFace> selectable = PhotoEngine.selectableFaces(detection);
+                PhotoEngine.DetectedFace face = baselinePose == null ? null : detection.faces().get(0);
+                JSONArray boxes = new JSONArray();
+                for (PhotoEngine.DetectedFace option : selectable) {
+                    JSONArray box = new JSONArray();
+                    for (float coordinate : option.bounds()) box.put(coordinate);
+                    boxes.put(box);
+                }
+                row.put("detected_faces", detection.faces().size()).put("selectable_faces", selectable.size())
+                        .put("face_boxes_left_to_right", boxes)
+                        .put("baseline_fallback", detection.fallback() == null ? JSONObject.NULL : detection.fallback());
+                boolean manual = selections.has(entry.getName());
+                if (manual) {
+                    Object value = selections.remove(entry.getName());
+                    if (!(value instanceof Integer index) || index < 1 || index > selectable.size()) {
+                        throw new IOException("Invalid selectable face number at image " + sequence);
+                    }
+                    face = selectable.get(index - 1);
+                    row.put("manual_face", index);
+                }
+                PhotoEngine.Pose pose = face == null ? null : face.pose();
+                row.put("fallback", pose == null ? detection.fallback() : JSONObject.NULL);
+                if (checkSelection && !selectionChecked && detection.faces().size() > 1 && !selectable.isEmpty()) {
+                    verifySelection(directory, photo, selectable, baseplate, target);
+                    selectionChecked = true;
+                }
+                Bitmap sourceImage = PhotoEngine.decode(photo, 2000);
+                try {
+                    int sw = sourceImage.getWidth();
+                    int sh = sourceImage.getHeight();
+                    Matrix transform = PhotoEngine.transform(pose, target, sw, sh, width, height);
+                    float zoom = fill ? PhotoEngine.fillCrop(transform, pose, sw, sh, width, height) : 1;
+                    row.put("crop_coverage", coverage(transform, sw, sh, width, height));
+                    if (face != null) {
+                        row.put("extra_zoom_factor", zoom);
+                        recordDrift(row, "nose", project(face.nose(), transform, sw, sh), targetNose, eyeSpan);
+                        recordDrift(row, "mouth", project(face.mouth(), transform, sw, sh), targetMouth, eyeSpan);
+                    }
+                    Bitmap rendered = PhotoEngine.render(sourceImage, transform, width, height);
+                    try {
+                        output.putNextEntry(new ZipEntry(String.format(Locale.ROOT, "frames/%06d.jpg", sequence)));
+                        if (!rendered.compress(Bitmap.CompressFormat.JPEG, 92, output)) {
+                            throw new IOException("Preview encoding failed");
+                        }
+                        output.closeEntry();
+                    } finally {
+                        rendered.recycle();
+                    }
+                } finally {
+                    sourceImage.recycle();
+                }
+            }
+            if (alignment.length() == 0) throw new IOException("Archive has no images");
+            if (selections.length() > 0) throw new IOException("Some face selections have no readable image");
+            if (checkSelection && !selectionChecked) throw new IOException("No selectable multi-face photo for store check");
+            File labels = new File(directory, "batches.json");
+            JSONArray ranking = labels.isFile() ? rank(new JSONArray(read(labels)), scores) : new JSONArray();
+            writeJson(output, "alignment.json", alignment);
+            writeJson(output, "ranking.json", ranking);
+        } finally {
+            Files.deleteIfExists(photo.toPath());
+        }
+    }
+
+    private static String read(File file) throws IOException {
+        return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
+    private static void verifySelection(File directory, File photo, List<PhotoEngine.DetectedFace> selectable,
+                                        File baseplate, PhotoEngine.Pose target) throws Exception {
+        File storage = new File(directory, "selection-check");
+        if (!storage.mkdir()) throw new IOException("Could not create temporary selection check");
+        ProjectStore store = new ProjectStore(storage);
+        var day = java.time.LocalDate.of(2000, 1, 1);
+        var candidate = ProjectStore.candidate(photo, "", day, null);
+        store.save(List.of(new ProjectStore.Selection(candidate, day)), count -> {});
+        ProjectStore.Frame before = store.snapshot().frames().get(0);
+        byte[] centered = Files.readAllBytes(store.preview(before).toPath());
+        PhotoEngine.Pose expected = selectable.get(selectable.size() - 1).pose();
+        store.selectFace(before, expected);
+        ProjectStore.Frame after = store.snapshot().frames().get(0);
+        if (java.util.Arrays.equals(centered, Files.readAllBytes(store.preview(after).toPath()))) {
+            throw new IOException("Face selection should update the centered crop");
+        }
+        var reference = ProjectStore.candidate(baseplate, "", null, target);
+        store.setReference(reference, count -> {});
+        store = new ProjectStore(storage);
+        ProjectStore.Frame reloaded = store.snapshot().frames().get(0);
+        if (!expected.equals(reloaded.pose()) || !target.equals(store.alignment())
+                || !store.preview(reloaded).isFile()) {
+            throw new IOException("Face selection should survive baseplate changes and store reload");
+        }
+    }
+
+    private static JSONArray rank(JSONArray batches, Map<String, PhotoEngine.Choice> scores) throws Exception {
+        JSONArray result = new JSONArray();
+        var seen = new HashSet<String>();
+        for (int index = 0; index < batches.length(); index++) {
+            JSONObject batch = batches.getJSONObject(index);
+            String preferred = batch.getString("preferred");
+            JSONArray entries = batch.getJSONArray("entries");
+            List<String> ranked = new ArrayList<>();
+            for (int i = 0; i < entries.length(); i++) {
+                String entry = entries.getString(i);
+                if (!scores.containsKey(entry) || !seen.add(entry)) {
+                    throw new IOException("Unknown or repeated entry in batch " + (index + 1));
+                }
+                ranked.add(entry);
+            }
+            if (ranked.size() < 2 || !ranked.contains(preferred)) {
+                throw new IOException("Batch " + (index + 1) + " needs two or more entries and a preferred pick");
+            }
+            boolean complete = ranked.stream().allMatch(entry -> scores.get(entry) != null);
+            JSONObject row = new JSONObject().put("batch", index + 1).put("candidates", ranked.size())
+                    .put("measurable", complete);
+            if (complete) {
+                var marked = new HashSet<>(ranked);
+                ranked = new ArrayList<>(scores.keySet());
+                ranked.removeIf(entry -> !marked.contains(entry));
+                ranked.sort(PhotoEngine.bestFirst(entry -> scores.get(entry).score()));
+                PhotoEngine.Choice first = scores.get(ranked.get(0));
+                PhotoEngine.Choice second = scores.get(ranked.get(1));
+                double gap = first.score() - second.score();
+                row.put("winner", ranked.get(0)).put("preferred_rank", ranked.indexOf(preferred) + 1)
+                        .put("score_gap", gap).put("agrees", ranked.get(0).equals(preferred))
+                        .put("top_tied", gap == 0)
+                        .put("close_winner_confirmation", PhotoEngine.needsWinnerConfirmation(first, second))
+                        .put("winner_has_quality_cue", first.cue() != null);
+            }
+            result.put(row);
+        }
+        return result;
+    }
+
+    private static double coverage(Matrix transform, int sourceWidth, int sourceHeight, int width, int height) {
+        Matrix inverse = new Matrix();
+        if (!transform.invert(inverse)) return 0;
+        int inside = 0;
+        int grid = 64;
+        float[] point = new float[2];
+        for (int y = 0; y < grid; y++) {
+            for (int x = 0; x < grid; x++) {
+                point[0] = width * (x + 0.5f) / grid;
+                point[1] = height * (y + 0.5f) / grid;
+                inverse.mapPoints(point);
+                if (point[0] >= 0 && point[0] < sourceWidth && point[1] >= 0 && point[1] < sourceHeight) inside++;
+            }
+        }
+        return inside / (double) (grid * grid);
+    }
+
+    private static float[] project(float[] normalized, Matrix transform, float width, float height) {
+        if (normalized == null) return null;
+        float[] point = {normalized[0] * width, normalized[1] * height};
+        transform.mapPoints(point);
+        return point;
+    }
+
+    private static void recordDrift(JSONObject row, String name, float[] point, float[] reference, double span)
+            throws Exception {
+        if (point != null && reference != null) {
+            row.put(name + "_offset", Math.hypot(point[0] - reference[0], point[1] - reference[1]) / span);
+            row.put(name + "_x", (point[0] - reference[0]) / span);
+            row.put(name + "_y", (point[1] - reference[1]) / span);
+        }
+    }
+
+    private static void writeJson(ZipOutputStream output, String name, JSONArray rows) throws Exception {
+        output.putNextEntry(new ZipEntry(name));
+        output.write(rows.toString().getBytes(StandardCharsets.UTF_8));
+        output.closeEntry();
+    }
+}

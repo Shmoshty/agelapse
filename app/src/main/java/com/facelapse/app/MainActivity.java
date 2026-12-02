@@ -57,7 +57,6 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.HashMap;
 import java.util.Map;
@@ -101,6 +100,7 @@ public final class MainActivity extends ComponentActivity {
     private ImageView batchThumb;
     private List<PhotoEngine.Choice> choices = List.of();
     private PhotoEngine.Choice savedChoice;
+    private boolean confirmBatchWinner;
 
     private List<ProjectStore.Frame> frames = List.of();
     private int selected;
@@ -120,6 +120,7 @@ public final class MainActivity extends ComponentActivity {
     private int alternatives;
     private boolean keepSavedOnConflict;
     private final Map<LocalDate, List<ProjectStore.Candidate>> importAlternatives = new HashMap<>();
+    private final LinkedHashSet<LocalDate> closeImportWinners = new LinkedHashSet<>();
     private int skipped;
     private ProjectStore.Candidate reviewing;
     private LocalDate reviewDate;
@@ -398,10 +399,10 @@ public final class MainActivity extends ComponentActivity {
         stopPlayback();
         ProjectStore.Frame frame = frames.get(selected);
         new AlertDialog.Builder(this).setTitle(dayLabel(frame.day()))
-                .setItems(new String[]{"Move to date", "Use as baseplate"}, (dialog, which) -> {
+                .setItems(new String[]{"Move to date", "Use as baseplate", "Choose face"}, (dialog, which) -> {
                     if (which == 0) moveToDate(frame);
-                    else if (frame.pose() == null) message("Choose a photo with one clearly visible face.");
-                    else previewBaseplate(frame, null);
+                    else if (which == 1) openFrameBaseplate(frame, this::showTimeline);
+                    else chooseFrameFace(frame, this::showTimeline);
                 }).show();
     }
 
@@ -462,9 +463,7 @@ public final class MainActivity extends ComponentActivity {
         File stage = baseplateStage;
         run("Opening baseplate", "Checking the photo…", () -> {
             var scan = ProjectStore.scan(getContentResolver(), List.of(uri), stage, snapshot.dayStart(), count -> {});
-            if (scan.ready().isEmpty() || scan.ready().get(0).pose() == null) {
-                throw new IOException("Choose a photo with one clearly visible face.");
-            }
+            if (scan.ready().isEmpty()) throw new IOException("Couldn’t read the baseplate photo.");
             return scan.ready().get(0);
         }, candidate -> previewBaseplate(null, candidate), error -> {
             clearBaseplate();
@@ -486,6 +485,11 @@ public final class MainActivity extends ComponentActivity {
         bar("Preview baseplate", this::showSettings, null, null);
         LinearLayout samples = line();
         addAlignmentSample(samples, "Baseplate", source, pose, pose);
+        if (pose == null && candidate != null) {
+            root.addView(samples, new LinearLayout.LayoutParams(-1, 0, 1));
+            offerBaseplateFace(candidate);
+            return;
+        }
         List<ProjectStore.Frame> available = snapshot.frames();
         if (!available.isEmpty()) {
             ProjectStore.Frame first = available.get(0);
@@ -511,6 +515,13 @@ public final class MainActivity extends ComponentActivity {
             previewBaseplate(frame, candidate);
             showError(error);
         }), 12);
+        if (candidate != null) offerBaseplateFace(candidate);
+    }
+
+    private void offerBaseplateFace(ProjectStore.Candidate candidate) {
+        addButton(candidate.pose() == null ? "Choose face" : "Change face", candidate.pose() == null,
+                () -> chooseFace(candidate.file(), null, true, () -> previewBaseplate(null, candidate),
+                        selectedPose -> previewBaseplate(null, candidate.withPose(selectedPose))), 8);
     }
 
     private void addAlignmentSample(LinearLayout row, String label, File file, PhotoEngine.Pose photo,
@@ -603,11 +614,11 @@ public final class MainActivity extends ComponentActivity {
 
     private void rowOptions(ProjectStore.Frame frame) {
         new AlertDialog.Builder(this).setTitle(dayLabel(frame.day()))
-                .setItems(new String[]{"Move to position", "Move to date", "Use as baseplate"}, (dialog, which) -> {
+                .setItems(new String[]{"Move to position", "Move to date", "Use as baseplate", "Choose face"}, (dialog, which) -> {
                     if (which == 0) moveToPosition(frame);
                     else if (which == 1) moveToDate(frame);
-                    else if (frame.pose() == null) message("Choose a photo with one clearly visible face.");
-                    else previewBaseplate(frame, null);
+                    else if (which == 2) openFrameBaseplate(frame, this::showEditor);
+                    else chooseFrameFace(frame, this::showEditor);
                 }).show();
     }
 
@@ -845,13 +856,14 @@ public final class MainActivity extends ComponentActivity {
                     ranked.add(PhotoEngine.score(file, pose, reference, target));
                 }
             }
-            ranked.sort(Comparator.comparingDouble(PhotoEngine.Choice::score).reversed());
+            ranked.sort(PhotoEngine.bestFirst(PhotoEngine.Choice::score));
             if (ranked.isEmpty()) throw new IOException("Couldn’t read the photos in this batch.");
             return ranked;
         }, ranked -> {
             choices = ranked;
             PhotoEngine.Choice best = ranked.get(0);
-            if (best.cue() == null) saveChoice(best);
+            confirmBatchWinner = ranked.size() > 1 && PhotoEngine.needsWinnerConfirmation(best, ranked.get(1));
+            if (best.cue() == null && !confirmBatchWinner) saveChoice(best);
             else showChoices(best.cue());
         }, error -> {
             showCamera(null);
@@ -868,6 +880,7 @@ public final class MainActivity extends ComponentActivity {
         }, updated -> {
             snapshot = updated;
             savedChoice = choice;
+            confirmBatchWinner = false;
             selectDay(day);
             showSaved();
         }, error -> {
@@ -893,10 +906,12 @@ public final class MainActivity extends ComponentActivity {
 
     private void showChoices(String cue) {
         page("choices");
-        bar(cue == null ? "Choose a photo" : "Try another shot",
-                cue == null ? this::showSaved : () -> showCamera(cue), null, null);
-        if (cue != null) {
-            TextView hint = text(cue, 17, ACCENT);
+        Runnable back = savedChoice == null ? () -> showCamera(cue) : this::showSaved;
+        bar(confirmBatchWinner ? "Confirm today’s photo" : cue == null ? "Choose a photo" : "Try another shot",
+                back, null, null);
+        String prompt = confirmBatchWinner ? "The top shots scored closely. Choose which photo to save." : cue;
+        if (prompt != null) {
+            TextView hint = text(prompt, 17, ACCENT);
             hint.setPadding(0, 0, 0, dp(10));
             root.addView(hint);
         }
@@ -909,10 +924,21 @@ public final class MainActivity extends ComponentActivity {
             String label = (i == 0 ? "Best match · " : "") + "Shot " + number;
             if (choice.equals(savedChoice)) label += " · Saved";
             addPhotoRow(list, choice.file(), choice.pose(), label, "Use photo", () -> saveChoice(choice));
+            if (choice.pose() == null) {
+                list.addView(button("Choose face in shot " + number, false, () -> chooseFace(
+                        choice.file(), store.alignment(), false, () -> showChoices(cue), selectedPose -> {
+                            PhotoEngine.Pose reference = snapshot.reference() == null
+                                    ? null : snapshot.reference().pose();
+                            List<PhotoEngine.Choice> updated = new ArrayList<>(choices);
+                            updated.set(updated.indexOf(choice),
+                                    PhotoEngine.score(choice.file(), selectedPose, reference, store.alignment()));
+                            choices = updated;
+                            showChoices(cue);
+                        })));
+            }
         }
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (cue != null) addButton("Keep shooting", true, () -> showCamera(cue), 10);
-        else addButton("Done", true, this::showSaved, 10);
+        addButton(savedChoice == null ? "Keep shooting" : "Done", true, back, 10);
     }
 
     private void pickDocuments() {
@@ -956,11 +982,11 @@ public final class MainActivity extends ComponentActivity {
         PhotoEngine.Pose target = store.alignment();
         for (var entry : days.entrySet()) {
             List<ProjectStore.Candidate> group = entry.getValue();
-            Map<ProjectStore.Candidate, Double> scores = new HashMap<>();
+            Map<ProjectStore.Candidate, PhotoEngine.Choice> scores = new HashMap<>();
             for (ProjectStore.Candidate photo : group) {
-                scores.put(photo, PhotoEngine.score(photo.file(), photo.pose(), reference, target).score());
+                scores.put(photo, PhotoEngine.score(photo.file(), photo.pose(), reference, target));
             }
-            group.sort(Comparator.comparingDouble((ProjectStore.Candidate photo) -> scores.get(photo)).reversed());
+            group.sort(PhotoEngine.bestFirst(photo -> scores.get(photo).score()));
             importAlternatives.put(entry.getKey(), group);
             alternatives += group.size() - 1;
             boolean ambiguous = group.stream().anyMatch(ProjectStore.Candidate::dateOnly)
@@ -969,7 +995,13 @@ public final class MainActivity extends ComponentActivity {
                 queue.add(group.stream().filter(photo -> !photo.shifted()).findFirst().orElseThrow());
                 queue.add(group.stream().filter(ProjectStore.Candidate::shifted).findFirst().orElseThrow());
                 alternatives--;
-            } else queue.add(group.get(0));
+            } else {
+                ProjectStore.Candidate first = group.get(0);
+                group.stream().filter(photo -> !first.digest().equals(photo.digest())).findFirst()
+                        .filter(second -> PhotoEngine.needsWinnerConfirmation(scores.get(first), scores.get(second)))
+                        .ifPresent(second -> closeImportWinners.add(entry.getKey()));
+                queue.add(first);
+            }
         }
         queue.addAll(unknown);
         importQueue = queue;
@@ -984,7 +1016,8 @@ public final class MainActivity extends ComponentActivity {
                 importPosition++;
                 continue;
             }
-            if (day == null || occupied(day) || (photo.pose() == null && !ProjectDay.isOrdered(day))) {
+            if (day == null || occupied(day) || closeImportWinners.contains(day)
+                    || (photo.pose() == null && !ProjectDay.isOrdered(day))) {
                 reviewing = photo;
                 reviewDate = day;
                 showImportReview();
@@ -1017,13 +1050,16 @@ public final class MainActivity extends ComponentActivity {
     private void showImportReview() {
         page("importReview");
         boolean conflict = occupied(reviewDate);
-        bar(reviewDate == null ? "Choose a date" : conflict ? "Review duplicate date" : "Review photo",
-                null, null, null);
+        boolean closeWinner = closeImportWinners.contains(reviewing.day());
+        bar(reviewDate == null ? "Choose a date" : conflict ? "Review duplicate date"
+                : closeWinner ? "Confirm batch photo" : "Review photo", null, null, null);
         TextView reason = text(reviewDate == null ? "We couldn’t find a capture date for this photo."
                 : conflict ? (reviewing.shifted() && incoming.containsKey(reviewDate)
                         ? "A late-night batch overlaps a photo with no capture time. Keep one or change its date."
                         : "There’s already a photo for this date.")
-                : "We couldn’t align a face in this photo. You can keep it centered.", 15, MUTED);
+                : closeWinner ? "The top shots scored closely. Review the crops and choose a photo."
+                : reviewing.pose() == null ? "Choose a face or keep this photo centered."
+                : "Review the updated crop before using this photo.", 15, MUTED);
         root.addView(reason);
         TextView fileName = text(reviewing.name(), 13, MUTED);
         fileName.setMaxLines(1);
@@ -1055,13 +1091,28 @@ public final class MainActivity extends ComponentActivity {
         previewRow.addView(candidate, new LinearLayout.LayoutParams(0, -1, 1));
         root.addView(previewRow, new LinearLayout.LayoutParams(-1, 0, 1));
         List<ProjectStore.Candidate> group = importAlternatives.getOrDefault(reviewing.day(), List.of());
-        if (group.size() > 1) addButton("Choose another from batch", false, () -> {
-            String[] labels = group.stream().map(ProjectStore.Candidate::name).toArray(String[]::new);
-            new AlertDialog.Builder(this).setTitle("Choose a shot").setItems(labels, (dialog, which) -> {
-                reviewing = group.get(which);
-                showImportReview();
-            }).show();
+        if (group.size() > 1) addButton("Compare batch photos", false, () -> {
+            ScrollView scroll = new ScrollView(this);
+            LinearLayout list = column();
+            scroll.addView(list);
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Choose a shot")
+                    .setView(scroll).setNegativeButton("Cancel", null).create();
+            for (ProjectStore.Candidate photo : group) {
+                addPhotoRow(list, photo.file(), photo.pose(), photo.name(), "Review", () -> {
+                    reviewing = photo;
+                    dialog.dismiss();
+                    showImportReview();
+                });
+            }
+            dialog.show();
         }, 8);
+        if (reviewing.pose() == null) {
+            addButton("Choose face", false, () -> chooseFace(reviewing.file(), store.alignment(), false,
+                    this::showImportReview, selectedPose -> {
+                        reviewing = reviewing.withPose(selectedPose);
+                        showImportReview();
+                    }), 8);
+        }
 
         addButton(reviewDate == null ? "Set photo date" : dayLabel(reviewDate) + " · Change date", false,
                 () -> pickDate(reviewDate == null ? LocalDate.now() : reviewDate, date -> {
@@ -1155,6 +1206,7 @@ public final class MainActivity extends ComponentActivity {
         alternatives = 0;
         keepSavedOnConflict = false;
         importAlternatives.clear();
+        closeImportWinners.clear();
         importQueue = List.of();
         incoming.clear();
         reviewing = null;
@@ -1291,6 +1343,7 @@ public final class MainActivity extends ComponentActivity {
         batch.clear();
         choices = List.of();
         savedChoice = null;
+        confirmBatchWinner = false;
     }
 
     private <T> void run(String title, String status, Callable<T> operation, Consumer<T> complete) {
@@ -1515,6 +1568,112 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = dp(8);
         list.addView(row, params);
+    }
+
+    private void openFrameBaseplate(ProjectStore.Frame frame, Runnable returnTo) {
+        if (frame.pose() != null) {
+            previewBaseplate(frame, null);
+        } else {
+            File source = store.original(frame);
+            chooseFace(source, null, true, returnTo, selectedPose -> previewBaseplate(null,
+                    new ProjectStore.Candidate(source, "", frame.day(), frame.digest(), selectedPose, false, false)));
+        }
+    }
+
+    private void chooseFrameFace(ProjectStore.Frame frame, Runnable returnTo) {
+        chooseFace(store.original(frame), store.alignment(), false, returnTo,
+                selectedPose -> run("Updating face", "Saving the new crop…", () -> {
+                    store.selectFace(frame, selectedPose);
+                    return store.snapshot();
+                }, updated -> {
+                    snapshot = updated;
+                    thumbnails.evictAll();
+                    selectDay(frame.day());
+                    ProjectStore.Frame replacement = updated.frames().get(selected);
+                    if (draftOrder.contains(frame)) draftOrder.set(draftOrder.indexOf(frame), replacement);
+                    returnTo.run();
+                }, error -> {
+                    returnTo.run();
+                    showError(error);
+                }));
+    }
+
+    private record FaceOption(PhotoEngine.Pose pose, Bitmap thumbnail) {}
+
+    private void chooseFace(File file, PhotoEngine.Pose target, boolean isBaseplate,
+                            Runnable returnTo, Consumer<PhotoEngine.Pose> complete) {
+        run("Choose face", "Finding faces with visible eyes…", () -> {
+            try (FaceDetector detector = PhotoEngine.detector()) {
+                List<PhotoEngine.DetectedFace> faces = PhotoEngine.selectableFaces(PhotoEngine.detect(file, detector));
+                if (faces.isEmpty()) throw new IOException("No face has two usable eye landmarks.");
+                Bitmap source = PhotoEngine.decode(file, 540);
+                List<FaceOption> options = new ArrayList<>();
+                for (PhotoEngine.DetectedFace face : faces) {
+                    float[] bounds = face.bounds();
+                    int width = source.getWidth();
+                    int height = source.getHeight();
+                    int left = Math.max(0, Math.min(width - 1, (int) (bounds[0] * width)));
+                    int top = Math.max(0, Math.min(height - 1, (int) (bounds[1] * height)));
+                    int right = Math.min(width, Math.max(left + 1, (int) Math.ceil(bounds[2] * width)));
+                    int bottom = Math.min(height, Math.max(top + 1, (int) Math.ceil(bounds[3] * height)));
+                    options.add(new FaceOption(face.pose(), Bitmap.createBitmap(source, left, top,
+                            right - left, bottom - top)));
+                }
+                if (options.stream().noneMatch(option -> option.thumbnail() == source)) source.recycle();
+                return options;
+            }
+        }, options -> {
+            returnTo.run();
+            showFacePicker(file, target, isBaseplate, options, complete);
+        }, error -> {
+            returnTo.run();
+            showError(error);
+        });
+    }
+
+    private void showFacePicker(File file, PhotoEngine.Pose target, boolean isBaseplate,
+                                List<FaceOption> options, Consumer<PhotoEngine.Pose> complete) {
+        LinearLayout content = column();
+        content.setPadding(dp(16), 0, dp(16), 0);
+        ImageView preview = imagePanel();
+        preview.setContentDescription("Aligned crop preview");
+        content.addView(preview, new LinearLayout.LayoutParams(-1, dp(220)));
+        android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(this);
+        LinearLayout faces = line();
+        scroll.addView(faces);
+        content.addView(scroll);
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Choose face to align").setView(content)
+                .setNegativeButton("Cancel", null).setPositiveButton("Use face", null).create();
+        FaceOption[] selection = {options.get(0)};
+        List<ImageView> thumbnails = new ArrayList<>();
+        Consumer<FaceOption> update = option -> {
+            selection[0] = option;
+            for (int index = 0; index < thumbnails.size(); index++) {
+                ImageView thumbnail = thumbnails.get(index);
+                boolean active = options.get(index) == option;
+                thumbnail.setSelected(active);
+                thumbnail.setBackground(background(PANEL, 10, active ? ACCENT : BORDER));
+            }
+            showRendered(preview, file, option.pose(), isBaseplate ? option.pose() : target);
+        };
+        for (FaceOption option : options) {
+            ImageView thumbnail = imagePanel();
+            thumbnails.add(thumbnail);
+            thumbnail.setContentDescription("Face " + thumbnails.size());
+            thumbnail.setImageBitmap(option.thumbnail());
+            thumbnail.setPadding(dp(3), dp(3), dp(3), dp(3));
+            thumbnail.setOnClickListener(view -> update.accept(option));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(72), dp(72));
+            params.setMargins(0, dp(8), dp(8), 0);
+            faces.addView(thumbnail, params);
+        }
+        dialog.show();
+        update.accept(selection[0]);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            dialog.dismiss();
+            complete.accept(selection[0].pose());
+        });
     }
 
     private void showRendered(ImageView image, File file, PhotoEngine.Pose pose) {

@@ -21,6 +21,9 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.function.ToDoubleFunction;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -60,41 +63,80 @@ final class PhotoEngine {
         });
     }
 
+    record DetectedFace(Pose pose, float[] bounds, float[] nose, float[] mouth) {}
+
+    record Detection(List<DetectedFace> faces, String fallback) {
+        Pose baselinePose() {
+            return fallback == null ? faces.get(0).pose() : null;
+        }
+    }
+
+    static List<DetectedFace> selectableFaces(Detection detection) {
+        return detection.faces().stream().filter(face -> face.pose() != null)
+                .sorted(Comparator.comparingDouble(face -> face.bounds()[0]))
+                .collect(java.util.stream.Collectors.toList());
+    }
+
     static Pose analyze(File file, FaceDetector detector) throws Exception {
+        return detect(file, detector).baselinePose();
+    }
+
+    static Detection detect(File file, FaceDetector detector) throws Exception {
         Bitmap bitmap = decode(file, 1100);
         try {
             List<Face> faces = Tasks.await(detector.process(InputImage.fromBitmap(bitmap, 0)),
                     12, TimeUnit.SECONDS);
-            if (faces.size() != 1) return null;
-
-            Face face = faces.get(0);
-            FaceLandmark first = face.getLandmark(FaceLandmark.LEFT_EYE);
-            FaceLandmark second = face.getLandmark(FaceLandmark.RIGHT_EYE);
-            if (first == null || second == null) return null;
-
-            PointF left = first.getPosition();
-            PointF right = second.getPosition();
-            if (left.x > right.x) {
-                PointF swap = left;
-                left = right;
-                right = swap;
-            }
-            if (right.x - left.x < 15) return null;
-
-            Float leftOpen = face.getLeftEyeOpenProbability();
-            Float rightOpen = face.getRightEyeOpenProbability();
-            float openness = leftOpen == null || rightOpen == null ? 0.6f : Math.min(leftOpen, rightOpen);
-            float midX = (left.x + right.x) / 2;
-            float midY = (left.y + right.y) / 2;
-            float sharpness = sharpness(bitmap, midX, midY, right.x - left.x);
+            List<DetectedFace> detected = new ArrayList<>();
+            String fallback = faces.isEmpty() ? "no_face" : faces.size() > 1 ? "multiple_faces" : null;
             int width = bitmap.getWidth();
             int height = bitmap.getHeight();
-            return new Pose(left.x / width, left.y / height, right.x / width, right.y / height,
-                    face.getHeadEulerAngleY(), face.getHeadEulerAngleX(), openness, sharpness,
-                    width / (float) height);
+            for (Face face : faces) {
+                float[] bounds = {face.getBoundingBox().left / (float) width,
+                        face.getBoundingBox().top / (float) height,
+                        face.getBoundingBox().right / (float) width,
+                        face.getBoundingBox().bottom / (float) height};
+                float[] nose = landmark(face, FaceLandmark.NOSE_BASE, width, height);
+                float[] mouth = landmark(face, FaceLandmark.MOUTH_BOTTOM, width, height);
+                FaceLandmark first = face.getLandmark(FaceLandmark.LEFT_EYE);
+                FaceLandmark second = face.getLandmark(FaceLandmark.RIGHT_EYE);
+                Pose pose = null;
+                if (first == null || second == null) {
+                    if (faces.size() == 1) fallback = "missing_eye_landmarks";
+                } else {
+                    PointF left = first.getPosition();
+                    PointF right = second.getPosition();
+                    if (left.x > right.x) {
+                        PointF swap = left;
+                        left = right;
+                        right = swap;
+                    }
+                    if (right.x - left.x < 15) {
+                        if (faces.size() == 1) fallback = "eye_span_too_small";
+                    } else {
+                        Float leftOpen = face.getLeftEyeOpenProbability();
+                        Float rightOpen = face.getRightEyeOpenProbability();
+                        float openness = leftOpen == null || rightOpen == null
+                                ? 0.6f : Math.min(leftOpen, rightOpen);
+                        float sharpness = sharpness(bitmap, (left.x + right.x) / 2,
+                                (left.y + right.y) / 2, right.x - left.x);
+                        pose = new Pose(left.x / width, left.y / height, right.x / width, right.y / height,
+                                face.getHeadEulerAngleY(), face.getHeadEulerAngleX(), openness, sharpness,
+                                width / (float) height);
+                    }
+                }
+                detected.add(new DetectedFace(pose, bounds, nose, mouth));
+            }
+            return new Detection(List.copyOf(detected), fallback);
         } finally {
             bitmap.recycle();
         }
+    }
+
+    private static float[] landmark(Face face, int type, int width, int height) {
+        FaceLandmark landmark = face.getLandmark(type);
+        if (landmark == null) return null;
+        PointF position = landmark.getPosition();
+        return new float[]{position.x / width, position.y / height};
     }
 
     static FaceDetector detector() {
@@ -132,6 +174,15 @@ final class PhotoEngine {
 
     private static int luma(int rgb) {
         return (77 * Color.red(rgb) + 150 * Color.green(rgb) + 29 * Color.blue(rgb)) >> 8;
+    }
+
+    static <T> Comparator<T> bestFirst(ToDoubleFunction<T> score) {
+        return Comparator.comparingDouble(score).reversed();
+    }
+
+    static boolean needsWinnerConfirmation(Choice first, Choice second) {
+        // Initial review threshold in score points. Calibrate against marked competing shots.
+        return first.cue() == null && second.cue() == null && first.score() - second.score() <= 3;
     }
 
     static Choice score(File file, Pose pose, Pose reference) {
@@ -186,19 +237,52 @@ final class PhotoEngine {
 
     static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit) throws IOException {
         Bitmap source = decode(file, decodeLimit);
+        try {
+            Matrix alignment = transform(pose, target, source.getWidth(), source.getHeight(), width, height);
+            return render(source, alignment, width, height);
+        } finally {
+            source.recycle();
+        }
+    }
+
+    static Bitmap render(Bitmap source, Matrix alignment, int width, int height) {
         Bitmap result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         try {
             Canvas canvas = new Canvas(result);
             canvas.drawColor(Color.BLACK);
-            canvas.drawBitmap(source, transform(pose, target, source.getWidth(), source.getHeight(), width, height),
-                    new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG));
+            canvas.drawBitmap(source, alignment, new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG));
             return result;
         } catch (RuntimeException error) {
             result.recycle();
             throw error;
-        } finally {
-            source.recycle();
         }
+    }
+
+    static float fillCrop(Matrix alignment, Pose pose, float sourceWidth, float sourceHeight,
+                          int width, int height) {
+        if (pose == null) return 1;
+        Matrix inverse = new Matrix();
+        if (!alignment.invert(inverse)) return 1;
+        float sourceX = (pose.leftX + pose.rightX) * sourceWidth / 2;
+        float sourceY = (pose.leftY + pose.rightY) * sourceHeight / 2;
+        if (sourceX <= 0 || sourceX >= sourceWidth || sourceY <= 0 || sourceY >= sourceHeight) return 1;
+        float[] corners = {0, 0, width, 0, width, height, 0, height};
+        inverse.mapPoints(corners);
+        float zoom = 1;
+        for (int i = 0; i < corners.length; i += 2) {
+            float dx = corners[i] - sourceX;
+            float dy = corners[i + 1] - sourceY;
+            zoom = Math.max(zoom, dx < 0 ? -dx / sourceX : dx / (sourceWidth - sourceX));
+            zoom = Math.max(zoom, dy < 0 ? -dy / sourceY : dy / (sourceHeight - sourceY));
+        }
+        // Keep the eye midpoint during experimental zoom, with a cap on apparent face size.
+        zoom = Math.min(zoom, 1.25f);
+        if (zoom > 1) {
+            float[] pivot = {sourceX, sourceY};
+            alignment.mapPoints(pivot);
+            alignment.postScale(zoom, zoom, pivot[0], pivot[1]);
+        }
+        return zoom;
     }
 
     static float[] targetEyes(Pose target, int width, int height) {
@@ -215,7 +299,7 @@ final class PhotoEngine {
                 (width + span) / 2, height * 0.42f};
     }
 
-    private static Matrix transform(Pose pose, Pose target, float sw, float sh, int width, int height) {
+    static Matrix transform(Pose pose, Pose target, float sw, float sh, int width, int height) {
         Matrix matrix = new Matrix();
         if (pose == null) {
             float scale = Math.max(width / sw, height / sh);
