@@ -180,10 +180,9 @@ public final class MainActivity extends ComponentActivity {
             if (!playing || !screen.equals("timeline")) return;
             long elapsed = android.os.SystemClock.uptimeMillis() - playbackStartTime;
             long advance = elapsed * presentation.speed() / 1000;
-            int position = (int) Math.min(frames.size() - 1, playbackStartFrame + advance);
+            int position = (int) ((playbackStartFrame + advance) % frames.size());
             if (position != selected) selectFrame(position);
-            if (position == frames.size() - 1) stopPlayback();
-            else scheduleNextFrame();
+            scheduleNextFrame(advance);
         }
     };
 
@@ -762,7 +761,6 @@ public final class MainActivity extends ComponentActivity {
             stopPlayback();
             return;
         }
-        if (selected == frames.size() - 1) selectFrame(0);
         playing = true;
         playButton.setText("Pause");
         restartPlaybackClock();
@@ -772,11 +770,11 @@ public final class MainActivity extends ComponentActivity {
         main.removeCallbacks(playback);
         playbackStartFrame = selected;
         playbackStartTime = android.os.SystemClock.uptimeMillis();
-        scheduleNextFrame();
+        scheduleNextFrame(0);
     }
 
-    private void scheduleNextFrame() {
-        long offset = (selected - playbackStartFrame + 1L) * 1000;
+    private void scheduleNextFrame(long advance) {
+        long offset = (advance + 1) * 1000;
         long nextAt = playbackStartTime + (offset + presentation.speed() - 1) / presentation.speed();
         main.postAtTime(playback, nextAt);
     }
