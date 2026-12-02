@@ -6,4 +6,5 @@
     <string name="timeline_horizontal">Horizontal · %1$d%%</string>
     <string name="timeline_vertical">Vertical · %1$d%%</string>
     <string name="batch_shot_suggestion">%1$d taken · %2$d suggested</string>
+    <string name="facelapse_icon_path" translatable="false">M17,11h-6v6M31,11h6v6M11,31v6h6M37,31v6h-6M18,21h0.5M29.5,21h0.5M19,28Q24,33 29,28</string>
 </resources>

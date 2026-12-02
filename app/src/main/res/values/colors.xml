@@ -1,3 +1,4 @@
 <resources>
     <color name="facelapse_icon_background">#18181A</color>
+    <color name="facelapse_icon_foreground">#C8D1F5</color>
 </resources>

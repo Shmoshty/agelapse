@@ -49,6 +49,7 @@ public final class FaceResearchRunner extends Instrumentation {
             if (checkSelection) {
                 verifyTimelinePan();
                 verifyBatchShotAdvice();
+                verifyIconBadge();
             }
             evaluate(new File(getTargetContext().getCacheDir(), "face-research-" + runId), fill, checkSelection);
             result.putString("stream", "Face research complete\n");
@@ -200,6 +201,24 @@ public final class FaceResearchRunner extends Instrumentation {
 
     private static String read(File file) throws IOException {
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
+    private void verifyIconBadge() throws IOException {
+        var badge = getTargetContext().getDrawable(R.drawable.ic_facelapse_badge);
+        Bitmap rendered = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888);
+        try {
+            badge.setBounds(0, 0, 72, 72);
+            badge.draw(new Canvas(rendered));
+            if (rendered.getPixel(0, 0) != 0 || rendered.getPixel(71, 71) != 0
+                    || rendered.getPixel(36, 5) != 0xFF18181A
+                    || rendered.getPixel(36, 47) != 0xFFC8D1F5) {
+                throw new IOException(String.format("Round badge corners, background and smile: %08x %08x %08x %08x",
+                        rendered.getPixel(0, 0), rendered.getPixel(71, 71),
+                        rendered.getPixel(36, 5), rendered.getPixel(36, 47)));
+            }
+        } finally {
+            rendered.recycle();
+        }
     }
 
     private static void verifyBatchShotAdvice() throws IOException {
