@@ -88,3 +88,8 @@ python3 -B research/demo.py /private/runs/hermes-batch /private/batch.zip \
 The report embeds the original and aligned photos. Open it locally and select a
 shot to compare it with the baseplate, inspect the weights and deductions, and
 see the margin to the top score.
+
+Use the shot buttons to choose the top photo and the **Bottom photo** menu to
+choose another aligned shot or the baseplate. The opacity slider blends the two
+in the same crop coordinates. The feature weights and deductions always describe
+the selected top shot against the baseplate.

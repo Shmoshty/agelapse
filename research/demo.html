@@ -13,6 +13,17 @@
 #facelapse-demo strong,#facelapse-demo td{font-variant-numeric:tabular-nums}
 #facelapse-demo .photos{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 #facelapse-demo .photos img{display:block;width:100%;height:clamp(160px,35vw,240px);object-fit:contain;border-radius:8px;background:var(--card,#20252d)}
+#facelapse-demo .photos.overlay{grid-template-columns:1fr;isolation:isolate}
+#facelapse-demo .photos.overlay figure{grid-area:1/1}
+#facelapse-demo .photos.overlay figcaption{display:none}
+#facelapse-demo .photos.overlay img{height:clamp(220px,42vw,320px);background:none}
+#facelapse-demo .photos.overlay{background:var(--card,#20252d);border-radius:8px}
+#facelapse-demo .compare-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
+#facelapse-demo .compare-controls label{display:flex;align-items:center;gap:7px}
+#facelapse-demo .compare-controls select{font:inherit;color:inherit;background:var(--card,#20252d);border:1px solid var(--border,#555d69);border-radius:6px;padding:4px 7px}
+#facelapse-demo .opacity[hidden]{display:none}
+#facelapse-demo .opacity input{width:clamp(85px,21vw,180px);accent-color:var(--chart-1,#93baff)}
+#facelapse-demo .opacity output{min-width:3em;text-align:right;font-variant-numeric:tabular-nums}
 #facelapse-demo figcaption{font-size:12px;margin-top:4px}
 #facelapse-demo .section-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
 #facelapse-demo .toggle{border:1px solid var(--border,#555d69);padding:4px 9px;border-radius:6px;background:var(--card,#20252d)}
@@ -27,20 +38,28 @@
 <section id="facelapse-demo" aria-labelledby="facelapse-demo-title">
   <header>
     <h2 id="facelapse-demo-title">How Facelapse picks a shot</h2>
-    <p class="muted">Three archive photos grouped for this demo. Select a shot to inspect its score.</p>
+    <p class="muted">Select a top photo to inspect its score. These archive shots were grouped for the demo.</p>
   </header>
-  <div class="candidates" role="group" aria-label="Ranked shots"></div>
+  <div class="candidates" role="group" aria-label="Top photo and ranking"></div>
   <div class="section-head">
-    <h3>Compare with the baseplate</h3>
-    <button type="button" class="toggle" aria-pressed="false">Show original</button>
+    <h3>Compare two photos</h3>
+    <div>
+      <button type="button" class="toggle view-toggle" aria-pressed="true">Side by side</button>
+      <button type="button" class="toggle source-toggle" aria-pressed="false">Show original</button>
+    </div>
   </div>
-  <div class="photos">
-    <figure><img class="reference" alt="Baseplate crop"><figcaption>Baseplate</figcaption></figure>
+  <div class="compare-controls">
+    <label>Bottom photo <select class="bottom-picker"><option value="baseplate">Baseplate</option></select></label>
+    <label class="opacity">Top opacity <input type="range" min="0" max="100" value="50"><output>50%</output></label>
+  </div>
+  <div class="photos overlay">
+    <figure><img class="reference" alt=""><figcaption class="reference-caption"></figcaption></figure>
     <figure><img class="selected" alt=""><figcaption class="caption"></figcaption></figure>
   </div>
   <div class="score-line" aria-live="polite">
     <strong class="score"></strong><span class="margin"></span><span class="coverage muted"></span>
   </div>
+  <h3>Facial feature weights and deductions</h3>
   <table aria-label="Regional score deductions">
     <thead><tr><th scope="col">Region</th><th scope="col">Weight</th><th scope="col">Mean miss</th><th scope="col">Points lost</th><th class="bar-cell" scope="col">Share</th></tr></thead>
     <tbody></tbody>
@@ -58,16 +77,44 @@
   const buttons = [];
   let selected = data.shots[0];
   let original = false;
-  find(".reference").src = data.reference;
-  const toggle = find(".toggle");
-  function render() {
-    const rank = data.shots.indexOf(selected) + 1;
-    buttons.forEach((button, index) => button.setAttribute("aria-pressed", String(index === rank - 1)));
-    toggle.textContent = original ? "Show alignment" : "Show original";
-    toggle.setAttribute("aria-pressed", String(original));
+  let overlay = true;
+  const bottomPicker = find(".bottom-picker");
+  const opacity = find(".opacity input");
+  const sourceToggle = find(".source-toggle");
+  const viewToggle = find(".view-toggle");
+
+  function renderOpacity() {
+    find(".opacity output").textContent = opacity.value + "%";
+    find(".selected").style.opacity = overlay ? Number(opacity.value) / 100 : 1;
+  }
+
+  function renderPhotos() {
+    const selectedIndex = data.shots.indexOf(selected);
+    if (bottomPicker.value === String(selectedIndex)) bottomPicker.value = "baseplate";
+    Array.from(bottomPicker.options).slice(1).forEach((option) => {
+      option.disabled = Number(option.value) === selectedIndex;
+    });
+    const bottom = data.shots[bottomPicker.value];
+    const bottomLabel = bottom ? bottom.label + " · aligned" : "Baseplate";
+    find(".reference").src = bottom ? bottom.aligned : data.reference;
+    find(".reference").alt = bottomLabel;
+    find(".reference-caption").textContent = bottomLabel;
+
+    find(".photos").classList.toggle("overlay", overlay);
+    find(".opacity").hidden = !overlay;
+    viewToggle.textContent = overlay ? "Side by side" : "Overlay";
+    viewToggle.setAttribute("aria-pressed", String(overlay));
+    sourceToggle.textContent = original ? "Show alignment" : "Show original";
+    sourceToggle.setAttribute("aria-pressed", String(original));
     find(".selected").src = original ? selected.original : selected.aligned;
     find(".selected").alt = selected.label + (original ? ", original photo" : ", aligned crop");
     find(".caption").textContent = selected.label + (original ? " · original" : " · aligned");
+    renderOpacity();
+  }
+  function render() {
+    const rank = data.shots.indexOf(selected) + 1;
+    buttons.forEach((button, index) => button.setAttribute("aria-pressed", String(index === rank - 1)));
+    renderPhotos();
     find(".score").textContent = percent(selected.score) + " / 100";
     find(".margin").textContent = rank === 1
       ? percent(data.shots[0].score - data.shots[1].score) + " points ahead of second"
@@ -114,8 +161,15 @@
     button.onclick = () => { selected = shot; render(); };
     find(".candidates").append(button);
     buttons.push(button);
+    const option = document.createElement("option");
+    option.value = String(index);
+    option.textContent = shot.label;
+    bottomPicker.append(option);
   });
-  toggle.onclick = () => { original = !original; render(); };
+  sourceToggle.onclick = () => { original = !original; renderPhotos(); };
+  viewToggle.onclick = () => { overlay = !overlay; renderPhotos(); };
+  bottomPicker.onchange = renderPhotos;
+  opacity.oninput = renderOpacity;
   render();
 })();
 </script>
