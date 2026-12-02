@@ -46,7 +46,10 @@ public final class FaceResearchRunner extends Instrumentation {
         Bundle result = new Bundle();
         try {
             if (runId == null || !runId.matches("[0-9a-f]{32}")) throw new IOException("Invalid run ID");
-            if (checkSelection) verifyTimelinePan();
+            if (checkSelection) {
+                verifyTimelinePan();
+                verifyBatchShotAdvice();
+            }
             evaluate(new File(getTargetContext().getCacheDir(), "face-research-" + runId), fill, checkSelection);
             result.putString("stream", "Face research complete\n");
             finish(Activity.RESULT_OK, result);
@@ -197,6 +200,22 @@ public final class FaceResearchRunner extends Instrumentation {
 
     private static String read(File file) throws IOException {
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
+    private static void verifyBatchShotAdvice() throws IOException {
+        String history = "[]";
+        if (BatchShotAdvice.suggest(history) != 4
+                || BatchShotAdvice.suggest("[1,2]") != 4
+                || BatchShotAdvice.suggest("[1,2,2,3,9]") != 3
+                || BatchShotAdvice.suggest("[1,1,1]") != 2
+                || BatchShotAdvice.suggest("[14,14,14]") != 12) {
+            throw new IOException("Unexpected batch shot suggestion");
+        }
+        for (int i = 0; i < 20; i++) history = BatchShotAdvice.record(history, 9);
+        for (int i = 0; i < 20; i++) history = BatchShotAdvice.record(history, 3);
+        if (BatchShotAdvice.suggest(history) != 3) {
+            throw new IOException("Older picks should roll out of batch advice");
+        }
     }
 
     private void verifyTimelinePan() throws IOException {

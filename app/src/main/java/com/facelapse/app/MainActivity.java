@@ -94,6 +94,7 @@ public final class MainActivity extends ComponentActivity {
     private Button shutter;
     private Button finish;
     private TextView photoCount;
+    private static final String BATCH_SHOT_HISTORY = "batchShotHistory";
     private ImageView batchThumb;
     private List<PhotoEngine.Choice> choices = List.of();
     private boolean confirmBatchWinner;
@@ -1138,7 +1139,7 @@ public final class MainActivity extends ComponentActivity {
         shutter.setContentDescription("Take selfie");
         shutter.setEnabled(false);
         captureColumn.addView(shutter, new LinearLayout.LayoutParams(dp(68), dp(68)));
-        photoCount = text(shotCount(), 13, MUTED);
+        photoCount = text(shotCountWithSuggestion(), 13, MUTED);
         photoCount.setGravity(Gravity.CENTER);
         photoCount.setPadding(0, dp(4), 0, 0);
         photoCount.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -1193,7 +1194,7 @@ public final class MainActivity extends ComponentActivity {
                 }
                 shooting = false;
                 batch.add(file);
-                photoCount.setText(shotCount());
+                photoCount.setText(shotCountWithSuggestion());
                 updateBatchThumb();
                 shutter.setEnabled(true);
                 finish.setEnabled(true);
@@ -1212,6 +1213,11 @@ public final class MainActivity extends ComponentActivity {
 
     private String shotCount() {
         return batch.size() + (batch.size() == 1 ? " photo" : " photos");
+    }
+
+    private String shotCountWithSuggestion() {
+        String history = getPreferences(MODE_PRIVATE).getString(BATCH_SHOT_HISTORY, "[]");
+        return getString(R.string.batch_shot_suggestion, batch.size(), BatchShotAdvice.suggest(history));
     }
 
     private void updateBatchThumb() {
@@ -1285,6 +1291,12 @@ public final class MainActivity extends ComponentActivity {
         run("Saving today’s photo", "Aligning the selected shot…", () -> {
             ProjectStore.Candidate candidate = ProjectStore.candidate(choice.file(), "Today’s photo", day, choice.pose());
             store.save(List.of(new ProjectStore.Selection(candidate, day)), count -> {});
+            if (choice.pose() != null) {
+                var preferences = getPreferences(MODE_PRIVATE);
+                int pickedShot = submitted.indexOf(choice.file()) + 1;
+                String history = preferences.getString(BATCH_SHOT_HISTORY, "[]");
+                preferences.edit().putString(BATCH_SHOT_HISTORY, BatchShotAdvice.record(history, pickedShot)).apply();
+            }
             ProjectStore.discardDrafts(submitted);
             ProjectStore.Snapshot updated = store.snapshot();
             ProjectStore.Frame winner = updated.frames().stream()
