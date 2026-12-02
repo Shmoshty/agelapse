@@ -72,7 +72,7 @@ final class VideoExporter {
                 for (int i = 0; i < frames.size(); i++) {
                     ProjectStore.Frame frame = frames.get(i);
                     Bitmap bitmap = PhotoEngine.render(store.original(frame), frame.pose(), store.alignment(), framing.width,
-                            framing.height, 6000);
+                            framing.height, 6000, store.timelineFraming());
                     try {
                         renderer.load(bitmap);
                     } finally {

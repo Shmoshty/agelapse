@@ -210,7 +210,7 @@ public final class MainActivity extends ComponentActivity {
                                 showTimeline();
                             }).show();
                     case "baseplate" -> showSettings();
-                    case "export", "settings", "editor" -> showTimeline();
+                    case "export", "settings", "editor", "framing" -> showTimeline();
                     default -> finish();
                 }
             }
@@ -339,16 +339,177 @@ public final class MainActivity extends ComponentActivity {
         addButton("Shoot batch", true, this::startBatch, 14);
         LinearLayout actions = line();
         addAction(actions, "Import photos", this::pickDocuments);
-        if (!frames.isEmpty()) addAction(actions, "Edit timeline", this::openEditor);
+        if (!frames.isEmpty()) {
+            addAction(actions, "Edit timeline", this::openEditor);
+            addAction(actions, "Framing", () -> new FramingEditor().show());
+        }
         LinearLayout.LayoutParams controls = new LinearLayout.LayoutParams(-1, -2);
         controls.topMargin = dp(8);
         root.addView(actions, controls);
     }
 
+    private final class FramingEditor {
+        private final int generation = pageGeneration + 1;
+        private final List<ProjectStore.Frame> available = snapshot.frames();
+        private final PhotoEngine.Pose target = store.alignment();
+        private final TimelineFraming saved = store.timelineFraming();
+        private ImageView preview;
+        private SeekBar zoom;
+        private SeekBar horizontal;
+        private SeekBar vertical;
+        private SeekBar sample;
+        private int previewRequest;
+        private final Runnable draw = this::renderPreview;
+
+        void show() {
+            page("framing");
+            bar("Timeline framing", MainActivity.this::showTimeline, null, null);
+            FrameLayout holder = new FrameLayout(MainActivity.this);
+            holder.setBackground(background(PANEL, 20, BORDER));
+            holder.setClipToOutline(true);
+            preview = imagePanel();
+            holder.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+            FramingGrid grid = new FramingGrid();
+            holder.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+            root.addView(holder, new LinearLayout.LayoutParams(-1, 0, 1));
+
+            ScrollView controls = new ScrollView(MainActivity.this);
+            LinearLayout sliders = column();
+            controls.addView(sliders);
+            sample = slider(sliders, "Preview frame", 0, available.size() - 1, selected,
+                    index -> dayLabel(available.get(index).day()));
+            sample.setEnabled(available.size() > 1);
+            zoom = slider(sliders, "Zoom", TimelineFraming.MIN_ZOOM, TimelineFraming.MAX_ZOOM,
+                    saved.zoom(), value -> value + "%");
+            horizontal = slider(sliders, "Horizontal offset", -TimelineFraming.MAX_SHIFT,
+                    TimelineFraming.MAX_SHIFT, saved.x(), value -> value + "%");
+            vertical = slider(sliders, "Vertical offset", -TimelineFraming.MAX_SHIFT,
+                    TimelineFraming.MAX_SHIFT, saved.y(), value -> value + "%");
+            root.addView(controls, new LinearLayout.LayoutParams(-1, dp(224)));
+
+            LinearLayout tools = line();
+            addAction(tools, "Reset framing", () -> {
+                zoom.setProgress(TimelineFraming.DEFAULT.zoom() - TimelineFraming.MIN_ZOOM);
+                horizontal.setProgress(TimelineFraming.MAX_SHIFT);
+                vertical.setProgress(TimelineFraming.MAX_SHIFT);
+            });
+            Button guides = button("Show grid", false, () -> {});
+            guides.setOnClickListener(view -> {
+                boolean show = grid.getVisibility() != View.VISIBLE;
+                grid.setVisibility(show ? View.VISIBLE : View.GONE);
+                guides.setText(show ? "Hide grid" : "Show grid");
+            });
+            LinearLayout.LayoutParams guideParams = new LinearLayout.LayoutParams(0, dp(50), 1);
+            guideParams.leftMargin = dp(8);
+            tools.addView(guides, guideParams);
+            root.addView(tools);
+            addButton("Apply to timeline", true, () -> {
+                TimelineFraming view = framing();
+                run("Applying framing", "Preparing timeline previews…", () -> {
+                    store.setTimelineFraming(view, count ->
+                            progress("Prepared " + count + " of " + available.size() + " photos…"));
+                    return store.snapshot();
+                }, updated -> {
+                    snapshot = updated;
+                    thumbnails.evictAll();
+                    notice = "Timeline framing updated";
+                    showTimeline();
+                });
+            }, 8);
+            schedulePreview();
+        }
+
+        private SeekBar slider(LinearLayout sliders, String label, int min, int max, int value,
+                               java.util.function.IntFunction<String> format) {
+            LinearLayout row = line();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView caption = text(label, 13, INK);
+            row.addView(caption, new LinearLayout.LayoutParams(dp(106), -2));
+            SeekBar control = new SeekBar(MainActivity.this);
+            control.setContentDescription(label);
+            control.setMax(max - min);
+            control.setProgress(value - min);
+            control.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            control.setThumbTintList(ColorStateList.valueOf(ACCENT));
+            row.addView(control, new LinearLayout.LayoutParams(0, dp(52), 1));
+            TextView readout = text(format.apply(value), 13, MUTED);
+            readout.setGravity(Gravity.END);
+            row.addView(readout, new LinearLayout.LayoutParams(dp(88), -2));
+            control.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onStartTrackingTouch(SeekBar bar) {}
+                @Override public void onStopTrackingTouch(SeekBar bar) {}
+                @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                    readout.setText(format.apply(progress + min));
+                    schedulePreview();
+                }
+            });
+            sliders.addView(row);
+            return control;
+        }
+
+        private TimelineFraming framing() {
+            return new TimelineFraming(zoom.getProgress() + TimelineFraming.MIN_ZOOM,
+                    horizontal.getProgress() - TimelineFraming.MAX_SHIFT,
+                    vertical.getProgress() - TimelineFraming.MAX_SHIFT);
+        }
+
+        private void schedulePreview() {
+            previewRequest++;
+            main.removeCallbacks(draw);
+            main.postDelayed(draw, 50);
+        }
+
+        private void renderPreview() {
+            if (pageGeneration != generation || isDestroyed()) return;
+            int request = previewRequest;
+            ProjectStore.Frame frame = available.get(sample.getProgress());
+            TimelineFraming view = framing();
+            File original = store.original(frame);
+            worker.execute(() -> {
+                try {
+                    Bitmap bitmap = PhotoEngine.render(original, frame.pose(), target, 405, 540, 2000, view);
+                    main.post(() -> {
+                        if (pageGeneration == generation && !isDestroyed() && request == previewRequest) {
+                            preview.setImageBitmap(bitmap);
+                            preview.setContentDescription("Framing preview for " + dayLabel(frame.day()));
+                        } else bitmap.recycle();
+                    });
+                } catch (IOException unreadable) {
+                    android.util.Log.w("Facelapse", "Framing preview unavailable", unreadable);
+                }
+            });
+        }
+    }
+
+    private final class FramingGrid extends View {
+        private final Paint lines = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        FramingGrid() {
+            super(MainActivity.this);
+            setVisibility(View.GONE);
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            lines.setColor(0xAAFFFFFF);
+            lines.setStrokeWidth(dp(1));
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float width = Math.min(getWidth(), getHeight() * 0.75f);
+            float height = width / 0.75f;
+            float left = (getWidth() - width) / 2;
+            float top = (getHeight() - height) / 2;
+            for (int i = 1; i < 3; i++) {
+                float x = left + width * i / 3;
+                float y = top + height * i / 3;
+                canvas.drawLine(x, top, x, top + height, lines);
+                canvas.drawLine(left, y, left + width, y, lines);
+            }
+        }
+    }
+
     private void selectFrame(int position) {
         selected = position;
         ProjectStore.Frame frame = frames.get(position);
-        File previewFile = store.preview(frame);
+        File previewFile = store.timelinePreview(frame);
         Bitmap bitmap = thumbnails.get(previewFile.getName());
         if (bitmap == null) {
             bitmap = android.graphics.BitmapFactory.decodeFile(previewFile.getAbsolutePath());

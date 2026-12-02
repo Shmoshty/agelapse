@@ -43,6 +43,12 @@ when preparing an archive from an export.
 The timeline and its original photos are stored in the app's private storage. Keep any
 source archive separately because uninstalling the app removes its local project.
 
+On the timeline, **Framing** lets you preview a different frame, zoom, and move
+the image horizontally or vertically. Use the optional grid to check placement,
+then apply the same framing across the timeline and exports. Zooming out or
+moving a photo past the edge can reveal black padding. **Reset framing**
+restores the default crop.
+
 ## Face matching research
 
 See [the research harness](research/README.md) for headless archive evaluation and

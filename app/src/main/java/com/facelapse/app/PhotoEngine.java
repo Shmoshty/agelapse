@@ -281,9 +281,15 @@ final class PhotoEngine {
     }
 
     static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit) throws IOException {
+        return render(file, pose, target, width, height, decodeLimit, TimelineFraming.DEFAULT);
+    }
+
+    static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit,
+                         TimelineFraming framing) throws IOException {
         Bitmap source = decode(file, decodeLimit);
         try {
             Matrix alignment = transform(pose, target, source.getWidth(), source.getHeight(), width, height);
+            framing.apply(alignment, width, height);
             return render(source, alignment, width, height);
         } finally {
             source.recycle();

@@ -219,6 +219,42 @@ public final class FaceResearchRunner extends Instrumentation {
                 || !store.preview(reloaded).isFile()) {
             throw new IOException("Face selection should survive baseplate changes and store reload");
         }
+
+        TimelineFraming view = new TimelineFraming(70, 12, -8);
+        byte[] original = Files.readAllBytes(store.preview(reloaded).toPath());
+        store.setTimelineFraming(view, count -> {});
+        File adjusted = store.timelinePreview(reloaded);
+        if (java.util.Arrays.equals(original, Files.readAllBytes(adjusted.toPath()))
+                || !java.util.Arrays.equals(original, Files.readAllBytes(store.preview(reloaded).toPath()))) {
+            throw new IOException("Timeline framing should change only the timeline crop");
+        }
+        store = new ProjectStore(storage);
+        if (!view.equals(store.timelineFraming()) || !adjusted.equals(store.timelinePreview(reloaded))
+                || !adjusted.isFile()) {
+            throw new IOException("Timeline framing should survive project reload");
+        }
+        store.setReference(reference, count -> {});
+        if (!view.equals(store.timelineFraming()) || !store.timelinePreview(reloaded).isFile()) {
+            throw new IOException("Timeline framing should survive a baseplate change");
+        }
+        store.save(List.of(new ProjectStore.Selection(candidate, day.plusDays(1))), count -> {});
+        for (var frame : store.snapshot().frames()) {
+            if (!store.timelinePreview(frame).isFile()) {
+                throw new IOException("New photos should use saved timeline framing");
+            }
+        }
+        store.setTimelineFraming(TimelineFraming.DEFAULT, count -> {});
+        if (!store.timelinePreview(reloaded).equals(store.preview(reloaded))) {
+            throw new IOException("Reset should restore the default crop");
+        }
+
+        Matrix matrix = new Matrix();
+        view.apply(matrix, 600, 800);
+        float[] center = {300, 400};
+        matrix.mapPoints(center);
+        if (Math.abs(center[0] - 372) > 0.001 || Math.abs(center[1] - 336) > 0.001) {
+            throw new IOException("Timeline zoom should keep the center fixed before applying the offset");
+        }
     }
 
     private static JSONArray rank(JSONArray batches, Map<String, PhotoEngine.Choice> scores) throws Exception {
