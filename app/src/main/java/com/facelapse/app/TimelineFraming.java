@@ -17,11 +17,13 @@ record TimelineFraming(int zoom, int x, int y) {
         y = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, y));
     }
 
-    void apply(Matrix transform, float width, float height) {
+    void apply(Matrix transform, float width, float height, float focusX, float focusY) {
         if (equals(DEFAULT)) return;
         float scale = zoom / 100f;
-        transform.postScale(scale, scale, width / 2f, height / 2f);
-        transform.postTranslate(x * width / 100f, y * height / 100f);
+        transform.postScale(scale, scale, focusX, focusY);
+        float centerBlend = scale > 1 ? 1 - 1 / scale : 0;
+        transform.postTranslate((width / 2f - focusX) * centerBlend + x * width / 100f,
+                (height / 2f - focusY) * centerBlend + y * height / 100f);
     }
 
     JSONObject toJson() throws JSONException {

@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PointF;
 import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
@@ -35,6 +36,7 @@ final class TimelinePreview extends View {
     private Bitmap bitmap;
     private Bitmap backdrop;
     private float[] photoCorners;
+    private PointF faceFocus;
 
     TimelinePreview(Context context) {
         super(context);
@@ -104,6 +106,7 @@ final class TimelinePreview extends View {
         if (this.bitmap == bitmap) return;
         this.bitmap = bitmap;
         backdrop = bitmap == null ? null : PhotoBackdrop.create(bitmap, null, bitmap.getWidth(), bitmap.getHeight());
+        faceFocus = bitmap == null ? null : PhotoEngine.timelineFocus(pose, target, bitmap.getWidth(), bitmap.getHeight());
         photoCorners = pose == null || bitmap == null ? null :
                 PhotoEngine.alignedCorners(pose, target, bitmap.getWidth(), bitmap.getHeight());
         invalidate();
@@ -131,7 +134,7 @@ final class TimelinePreview extends View {
         float left = (getWidth() - width) / 2f;
         float top = (getHeight() - height) / 2f;
         viewport.set(left, top, left + width, top + height);
-        presentation.mapAlignedFrame(transform, bitmap.getWidth(), bitmap.getHeight(), width, height);
+        presentation.mapAlignedFrame(transform, bitmap.getWidth(), bitmap.getHeight(), width, height, faceFocus);
         transform.postTranslate(left, top);
         int state = canvas.save();
         canvas.clipRect(viewport);

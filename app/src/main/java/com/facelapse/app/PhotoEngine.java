@@ -317,7 +317,8 @@ final class PhotoEngine {
             } finally {
                 backdrop.recycle();
             }
-            presentation.mapAlignedFrame(framing, PREVIEW_WIDTH, PREVIEW_HEIGHT, width, height);
+            presentation.mapAlignedFrame(framing, PREVIEW_WIDTH, PREVIEW_HEIGHT, width, height,
+                    timelineFocus(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT));
             android.graphics.RectF alignedArea = new android.graphics.RectF(0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT);
             framing.mapRect(alignedArea);
             canvas.clipRect(alignedArea);
@@ -377,6 +378,14 @@ final class PhotoEngine {
         float[] corners = {0, 0, sourceWidth, 0, sourceWidth, 1, 0, 1};
         transform(pose, target, sourceWidth, 1, width, height).mapPoints(corners);
         return corners;
+    }
+
+    static PointF timelineFocus(Pose pose, Pose target, int width, int height) {
+        if (pose == null && target == null) return null;
+        float[] eyes = targetEyes(target, width, height);
+        // Move half an interocular span down the face, perpendicular to the eye line.
+        return new PointF((eyes[0] + eyes[2] - (eyes[3] - eyes[1])) / 2,
+                (eyes[1] + eyes[3] + (eyes[2] - eyes[0])) / 2);
     }
 
     static float[] targetEyes(Pose target, int width, int height) {

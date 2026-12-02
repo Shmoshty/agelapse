@@ -5,6 +5,7 @@ import android.app.Instrumentation;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.PointF;
 import android.os.Bundle;
 import android.view.MotionEvent;
 
@@ -262,11 +263,26 @@ public final class FaceResearchRunner extends Instrumentation {
         TimelineFraming view = new TimelineFraming(70, 12, -8);
         var presentation = new TimelinePresentation(VideoExporter.Framing.PORTRAIT, 6, view);
         Matrix matrix = new Matrix();
-        presentation.mapAlignedFrame(matrix, 540, 720, 600, 800);
+        presentation.mapAlignedFrame(matrix, 540, 720, 600, 800, null);
         float[] center = {270, 360};
         matrix.mapPoints(center);
         if (Math.abs(center[0] - 372) > 0.001 || Math.abs(center[1] - 336) > 0.001) {
             throw new IOException("Timeline zoom should keep the center fixed before applying the offset");
+        }
+        PointF focus = new PointF(180, 300);
+        new TimelinePresentation(VideoExporter.Framing.PORTRAIT, 6, new TimelineFraming(400, 0, 0))
+                .mapAlignedFrame(matrix, 540, 720, 540, 720, focus);
+        float[] face = {focus.x, focus.y};
+        matrix.mapPoints(face);
+        if (Math.abs(face[0] - 247.5) > 0.001 || Math.abs(face[1] - 345) > 0.001) {
+            throw new IOException("Zoom should pull the face toward the center of the frame");
+        }
+        TimelinePresentation.DEFAULT.mapAlignedFrame(matrix, 540, 720, 540, 720, focus);
+        face[0] = focus.x;
+        face[1] = focus.y;
+        matrix.mapPoints(face);
+        if (face[0] != focus.x || face[1] != focus.y) {
+            throw new IOException("The face focus should leave the 100% crop unchanged");
         }
         Bitmap adjusted = PhotoEngine.renderTimeline(store.original(reloaded), reloaded.pose(), target,
                 presentation, 2000);

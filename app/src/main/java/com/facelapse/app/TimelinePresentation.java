@@ -1,6 +1,7 @@
 package com.facelapse.app;
 
 import android.graphics.Matrix;
+import android.graphics.PointF;
 
 record TimelinePresentation(VideoExporter.Framing framing, int speed, TimelineFraming crop) {
     static final int MIN_SPEED = 1;
@@ -16,9 +17,16 @@ record TimelinePresentation(VideoExporter.Framing framing, int speed, TimelineFr
         return crop.zoom();
     }
 
-    void mapAlignedFrame(Matrix matrix, float sourceWidth, float sourceHeight, float width, float height) {
+    void mapAlignedFrame(Matrix matrix, float sourceWidth, float sourceHeight, float width, float height,
+                         PointF focus) {
         mapAlignedFrame(matrix, sourceWidth, sourceHeight, width, height, 100);
-        crop.apply(matrix, width, height);
+        if (focus == null) {
+            crop.apply(matrix, width, height, width / 2f, height / 2f);
+        } else {
+            float[] point = {focus.x, focus.y};
+            matrix.mapPoints(point);
+            crop.apply(matrix, width, height, point[0], point[1]);
+        }
     }
 
     static VideoExporter.Framing readFraming(String value) {
