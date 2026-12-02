@@ -376,7 +376,7 @@ public final class MainActivity extends ComponentActivity {
         addButton("Shoot batch", true, this::startBatch, 14);
         LinearLayout actions = line();
         addAction(actions, "Import", this::pickDocuments);
-        if (!frames.isEmpty()) addAction(actions, "Edit timeline", this::openEditor);
+        if (!frames.isEmpty()) addAction(actions, "Edit", this::openEditor);
         if (frames.size() > 1) addAction(actions, "Compare", this::showCompare);
         LinearLayout.LayoutParams controls = new LinearLayout.LayoutParams(-1, -2);
         controls.topMargin = dp(8);
@@ -953,7 +953,31 @@ public final class MainActivity extends ComponentActivity {
     private final class TimelineEditor {
         private final int generation = pageGeneration;
         private final int tileWidth = dp(73);
-        private final android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(MainActivity.this);
+        private final android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(MainActivity.this) {
+            @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int space = Math.max(0, MeasureSpec.getSize(widthMeasureSpec) - tileWidth);
+                int left = space / 2;
+                int right = space - left;
+                if (tiles.getPaddingLeft() != left || tiles.getPaddingRight() != right) {
+                    tiles.setPadding(left, 0, right, 0);
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+            }
+
+            @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                    touchingStrip = true;
+                    main.removeCallbacks(settleStrip);
+                }
+                boolean handled = super.dispatchTouchEvent(event);
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_UP
+                        || event.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) {
+                    touchingStrip = false;
+                    queueSettle();
+                }
+                return handled;
+            }
+        };
         private final LinearLayout tiles = line();
         private final FrameLayout stage = new FrameLayout(MainActivity.this);
         private final FrameLayout faceTargets = new FrameLayout(MainActivity.this);
@@ -967,10 +991,15 @@ public final class MainActivity extends ComponentActivity {
         private Bitmap cropped;
         private boolean showingFaces;
         private boolean loading;
+        private boolean touchingStrip;
+        private boolean reordering;
+        private boolean stripReady;
         private int request;
+        private int loadedRequest = -1;
+        private final Runnable settleStrip = this::settle;
 
         void show() {
-            bar("Edit timeline", MainActivity.this::showTimeline, "Options",
+            bar("Edit", MainActivity.this::showTimeline, "Options",
                     () -> rowOptions(draftOrder.get(editorPosition)));
             root.addView(title);
             root.addView(hint);
@@ -984,17 +1013,45 @@ public final class MainActivity extends ComponentActivity {
             previewParams.topMargin = dp(8);
             root.addView(stage, previewParams);
 
-            cropToggle.setVisibility(View.GONE);
+            cropToggle.setVisibility(View.INVISIBLE);
             root.addView(cropToggle, new LinearLayout.LayoutParams(-1, dp(42)));
-            strip.setContentDescription("Timeline filmstrip");
+            strip.setContentDescription("Slide the filmstrip to select a frame");
+            strip.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
             strip.setHorizontalScrollBarEnabled(false);
             strip.addView(tiles, new FrameLayout.LayoutParams(-2, -1));
-            strip.setOnScrollChangeListener((view, x, y, oldX, oldY) -> loadVisibleThumbnails());
+            strip.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+                if (!stripReady) return;
+                loadVisibleThumbnails();
+                if (!reordering) {
+                    selectUnderSlot();
+                    queueSettle();
+                }
+            });
             strip.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
-                if (r - l != oldR - oldL) centerSelectedTile();
+                if (r - l == oldR - oldL || r <= l) return;
+                stripReady = false;
+                strip.post(() -> {
+                    if (!isCurrent()) return;
+                    strip.scrollTo(editorPosition * tileWidth, 0);
+                    stripReady = true;
+                    loadVisibleThumbnails();
+                    queueSettle();
+                });
             });
             strip.setOnDragListener((view, event) -> reorder(event));
-            root.addView(strip, new LinearLayout.LayoutParams(-1, dp(114)));
+
+            FrameLayout filmstrip = new FrameLayout(MainActivity.this);
+            filmstrip.addView(strip, new FrameLayout.LayoutParams(-1, -1));
+            View slot = new View(MainActivity.this);
+            slot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            GradientDrawable highlight = background(Color.TRANSPARENT, 11, ACCENT);
+            highlight.setStroke(dp(2), ACCENT);
+            slot.setBackground(highlight);
+            FrameLayout.LayoutParams slotLayout = new FrameLayout.LayoutParams(tileWidth, -1, Gravity.CENTER);
+            slotLayout.topMargin = dp(1);
+            slotLayout.bottomMargin = dp(1);
+            filmstrip.addView(slot, slotLayout);
+            root.addView(filmstrip, new LinearLayout.LayoutParams(-1, dp(114)));
             buildStrip();
 
             LinearLayout actions = line();
@@ -1024,8 +1081,9 @@ public final class MainActivity extends ComponentActivity {
                 day.setMaxLines(1);
                 day.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 tile.addView(day, new LinearLayout.LayoutParams(-1, dp(25)));
-                tile.setContentDescription("Preview " + dayLabel(frame.day()));
-                tile.setOnClickListener(view -> select(draftOrder.indexOf(frame)));
+                tile.setContentDescription("Scroll to " + dayLabel(frame.day()));
+                tile.setBackground(background(PANEL, 11, BORDER));
+                tile.setOnClickListener(view -> strip.smoothScrollTo(draftOrder.indexOf(frame) * tileWidth, 0));
                 tile.setOnLongClickListener(view -> tile.startDragAndDrop(null,
                         new View.DragShadowBuilder(tile), frame, 0));
                 tiles.addView(tile, new LinearLayout.LayoutParams(tileWidth, -1));
@@ -1033,16 +1091,32 @@ public final class MainActivity extends ComponentActivity {
             }
         }
 
-        private void centerSelectedTile() {
-            if (strip.getWidth() == 0) return;
-            strip.scrollTo(Math.max(0, editorPosition * tileWidth - (strip.getWidth() - tileWidth) / 2), 0);
-            loadVisibleThumbnails();
+        private void selectUnderSlot() {
+            int position = Math.max(0, Math.min(draftOrder.size() - 1, Math.round(strip.getScrollX() / (float) tileWidth)));
+            if (position != editorPosition) select(position);
+        }
+
+        private void queueSettle() {
+            main.removeCallbacks(settleStrip);
+            if (stripReady && !touchingStrip && !reordering) main.postDelayed(settleStrip, 110);
+        }
+
+        private void settle() {
+            if (!isCurrent() || touchingStrip || reordering) return;
+            selectUnderSlot();
+            int target = editorPosition * tileWidth;
+            if (strip.getScrollX() != target) {
+                strip.smoothScrollTo(target, 0);
+            } else if (!loading && loadedRequest != request) {
+                loadFrame();
+            }
         }
 
         private void loadVisibleThumbnails() {
             if (!isCurrent() || strip.getWidth() == 0) return;
-            int first = Math.max(0, strip.getScrollX() / tileWidth - 1);
-            int end = Math.min(draftOrder.size(), (strip.getScrollX() + strip.getWidth()) / tileWidth + 2);
+            int offset = strip.getScrollX() - tiles.getPaddingLeft();
+            int first = Math.max(0, Math.floorDiv(offset, tileWidth) - 1);
+            int end = Math.min(draftOrder.size(), (offset + strip.getWidth()) / tileWidth + 2);
             for (int index = 0; index < thumbs.size(); index++) {
                 ImageView thumbnail = thumbs.get(index);
                 if (index < first || index >= end) {
@@ -1061,6 +1135,9 @@ public final class MainActivity extends ComponentActivity {
                         if (isCurrent() && thumbnail.getTag() == file
                                 && thumbnail.getParent() instanceof View tile && tile.getParent() == tiles) {
                             thumbnail.setImageBitmap(bitmap);
+                            if (thumbs.get(editorPosition) == thumbnail && cropped == null && source == null) {
+                                photo.setImageBitmap(bitmap);
+                            }
                         } else if (bitmap != null) bitmap.recycle();
                     });
                 });
@@ -1069,47 +1146,49 @@ public final class MainActivity extends ComponentActivity {
 
         private boolean reorder(android.view.DragEvent event) {
             if (!(event.getLocalState() instanceof ProjectStore.Frame frame)) return false;
-            if (event.getAction() == android.view.DragEvent.ACTION_DRAG_LOCATION) {
+            if (event.getAction() == android.view.DragEvent.ACTION_DRAG_STARTED) {
+                reordering = true;
+                main.removeCallbacks(settleStrip);
+            } else if (event.getAction() == android.view.DragEvent.ACTION_DRAG_LOCATION) {
                 if (event.getX() < dp(35)) strip.scrollBy(-dp(12), 0);
                 else if (event.getX() > strip.getWidth() - dp(35)) strip.scrollBy(dp(12), 0);
             } else if (event.getAction() == android.view.DragEvent.ACTION_DROP) {
-                int position = Math.min(draftOrder.size() - 1,
-                        Math.max(0, (strip.getScrollX() + (int) event.getX()) / tileWidth));
+                int position = Math.min(draftOrder.size() - 1, Math.max(0, Math.floorDiv(
+                        strip.getScrollX() + (int) event.getX() - tiles.getPaddingLeft(), tileWidth)));
                 if (draftOrder.remove(frame)) {
                     draftOrder.add(position, frame);
                     buildStrip();
                     select(position);
+                    strip.scrollTo(position * tileWidth, 0);
+                    loadVisibleThumbnails();
                 }
+            } else if (event.getAction() == android.view.DragEvent.ACTION_DRAG_ENDED) {
+                reordering = false;
+                touchingStrip = false;
+                queueSettle();
             }
             return true;
         }
 
         private void select(int index) {
+            tiles.getChildAt(editorPosition).setSelected(false);
             editorPosition = index;
-            int currentRequest = ++request;
+            request++;
             ProjectStore.Frame frame = draftOrder.get(index);
             title.setText(dayLabel(frame.day()) + "  ·  " + (index + 1) + " / " + draftOrder.size());
-            hint.setText("Checking for faces…");
-            photo.setImageDrawable(null);
+            hint.setText("Swipe to browse. Touch and hold to reorder.");
+            photo.setImageDrawable(thumbs.get(index).getDrawable());
             photo.setContentDescription("Photo for " + dayLabel(frame.day()));
             faceTargets.removeAllViews();
-            cropToggle.setVisibility(View.GONE);
+            cropToggle.setVisibility(View.INVISIBLE);
             source = null;
             cropped = null;
-            for (int i = 0; i < tiles.getChildCount(); i++) {
-                View tile = tiles.getChildAt(i);
-                tile.setSelected(i == index);
-                tile.setBackground(background(PANEL, 11, i == index ? ACCENT : BORDER));
-            }
-            strip.post(() -> {
-                if (!isCurrent() || currentRequest != request) return;
-                centerSelectedTile();
-            });
-            if (!loading) loadFrame();
+            tiles.getChildAt(index).setSelected(true);
         }
 
         private void loadFrame() {
             loading = true;
+            hint.setText("Checking for faces…");
             int requested = request;
             var frame = draftOrder.get(editorPosition);
             File original = store.original(frame);
@@ -1136,16 +1215,18 @@ public final class MainActivity extends ComponentActivity {
                 main.post(() -> {
                     if (!isCurrent() || requested != request) {
                         if (facePhoto != null) facePhoto.recycle();
-                        if (isCurrent()) loadFrame();
+                        loading = false;
+                        if (isCurrent()) queueSettle();
                         return;
                     }
                     loading = false;
+                    loadedRequest = requested;
                     faces = options;
                     source = facePhoto;
                     showingFaces = source != null;
                     photo.setImageBitmap(showingFaces ? source : cropped);
                     cropToggle.setText("Show crop");
-                    cropToggle.setVisibility(showingFaces && frame.pose() != null ? View.VISIBLE : View.GONE);
+                    cropToggle.setVisibility(showingFaces && frame.pose() != null ? View.VISIBLE : View.INVISIBLE);
                     hint.setText(showingFaces ? "Tap a face to use it for alignment."
                             : "Touch and hold a frame to reorder.");
                     layoutFaces();

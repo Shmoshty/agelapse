@@ -40,8 +40,8 @@ when launching the emulator. Use a physical phone to check real capture framing 
 - **Settings** lets you change the project day start and choose a timeline or standalone
   baseplate. Preview a few frames before applying it to the original photos. If
   upgrading an older project, reselect its baseplate to enable mesh ranking.
-- **Edit timeline** shows a filmstrip you can swipe through. Tap a frame to preview
-  it. When it has multiple usable faces, tap the face you want to align.
+- **Edit** shows a filmstrip you can swipe through. The frame in the highlighted
+  center slot is active. When it has multiple usable faces, tap the face you want to align.
   Touch and hold a frame to reorder it, or use **Options** to move or swap photos by date.
   The most recent order or date edit can be undone while the app is open.
 - **Compare** shows any two frames side by side or overlaid with adjustable opacity.
