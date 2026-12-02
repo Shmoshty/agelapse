@@ -6,7 +6,6 @@ import android.graphics.Bitmap;
 import android.graphics.Matrix;
 import android.os.Bundle;
 
-import com.google.mlkit.vision.face.FaceDetector;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -28,12 +27,14 @@ import java.util.zip.ZipOutputStream;
 public final class FaceResearchRunner extends Instrumentation {
     private String runId;
     private boolean fill;
+    private String expectedMethod;
     private boolean checkSelection;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         runId = arguments.getString("run");
         fill = "fill".equals(arguments.getString("alignment"));
+        expectedMethod = arguments.getString("method");
         checkSelection = "true".equals(arguments.getString("checkSelection"));
         start();
     }
@@ -51,7 +52,7 @@ public final class FaceResearchRunner extends Instrumentation {
         }
     }
 
-    private static void evaluate(File directory, boolean fill, boolean checkSelection) throws Exception {
+    private void evaluate(File directory, boolean fill, boolean checkSelection) throws Exception {
         File baseplate = new File(directory, "baseplate.jpg");
         File source = new File(directory, "archive.zip");
         File photo = new File(directory, "photo.image");
@@ -60,13 +61,17 @@ public final class FaceResearchRunner extends Instrumentation {
         int width = PhotoEngine.PREVIEW_WIDTH;
         int height = PhotoEngine.PREVIEW_HEIGHT;
 
-        try (FaceDetector detector = PhotoEngine.detector();
+        try (PhotoEngine.Detector detector = PhotoEngine.detector(getTargetContext());
              ZipInputStream input = new ZipInputStream(Files.newInputStream(source.toPath()));
              ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(
                      new File(directory, "results.zip").toPath()))) {
             PhotoEngine.Detection reference = PhotoEngine.detect(baseplate, detector);
             PhotoEngine.Pose target = reference.baselinePose();
             if (target == null) throw new IOException("Baseplate cannot align: " + reference.fallback());
+            String method = target.anchors() == null ? "mlkit" : "hermes";
+            if (expectedMethod != null && !expectedMethod.equals(method)) {
+                throw new IOException("Requested " + expectedMethod + " but the build used " + method);
+            }
             PhotoEngine.DetectedFace referenceFace = reference.faces().get(0);
             float aspect = target.widthOverHeight();
             Matrix targetTransform = PhotoEngine.transform(target, target, aspect, 1, width, height);
@@ -109,7 +114,9 @@ public final class FaceResearchRunner extends Instrumentation {
                     continue;
                 }
                 PhotoEngine.Pose baselinePose = detection.baselinePose();
-                scores.put(entry.getName(), PhotoEngine.score(photo, baselinePose, target, target));
+                PhotoEngine.Choice score = PhotoEngine.score(photo, baselinePose, target, target);
+                scores.put(entry.getName(), score);
+                if (score.weighted()) row.put("hermes_score", score.score());
                 List<PhotoEngine.DetectedFace> selectable = PhotoEngine.selectableFaces(detection);
                 PhotoEngine.DetectedFace face = baselinePose == null ? null : detection.faces().get(0);
                 JSONArray boxes = new JSONArray();

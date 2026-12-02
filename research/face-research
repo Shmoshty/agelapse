@@ -30,8 +30,14 @@ package=com.facelapse.app.research
 run=$(python3 -c 'from uuid import uuid4; print(uuid4().hex)')
 remote=cache/face-research-$run
 
+gradle_args=()
+method=mlkit
+if [[ -n "${FACELAPSE_HERMES_MODEL:-}" ]]; then
+    gradle_args+=("-PhermesModel=$(realpath -e -- "$FACELAPSE_HERMES_MODEL")")
+    method=hermes
+fi
 cd "$repo"
-./gradlew :app:assembleResearch :app:assembleResearchAndroidTest
+./gradlew :app:assembleResearch :app:assembleResearchAndroidTest "${gradle_args[@]}"
 "${adb[@]}" install -r app/build/outputs/apk/research/app-research.apk
 "${adb[@]}" install -r app/build/outputs/apk/androidTest/research/app-research-androidTest.apk
 "${adb[@]}" shell run-as "$package" mkdir -m 700 "$remote"
@@ -45,10 +51,10 @@ stage "$baseplate" baseplate.jpg
 if (( $# == 5 )); then stage "$(realpath -e -- "$5")" batches.json; fi
 if [[ -n "${FACETIME_FACES:-}" ]]; then stage "$(realpath -e -- "$FACETIME_FACES")" faces.json; fi
 
-result=$("${adb[@]}" shell am instrument -w -e run "$run" -e alignment "$alignment" \
+result=$("${adb[@]}" shell am instrument -w -e run "$run" -e alignment "$alignment" -e method "$method" \
     -e checkSelection "${FACETIME_CHECK_SELECTION:-false}" \
     "$package.test/com.facelapse.app.FaceResearchRunner")
 printf '%s\n' "$result"
 if [[ "$result" != *'Face research complete'* ]]; then exit 1; fi
 "${adb[@]}" exec-out run-as "$package" cat "$remote/results.zip" > "$output/results.zip"
-python3 "$repo/research/report.py" summarize "$output" --archive "$archive" --baseplate "$baseplate" --alignment "$alignment"
+python3 "$repo/research/report.py" summarize "$output" --archive "$archive" --baseplate "$baseplate" --alignment "$alignment" --method "$method"

@@ -1,6 +1,6 @@
-# FaceTime face matching and alignment research
+# Facelapse face matching and alignment research
 
-The Android instrumentation runner calls the app’s ML Kit detector, shot scorer, alignment transform, and renderer. It installs a separate `com.facelapse.app.research` package and runs headlessly. Its cache is independent of the existing FaceTime timeline. Each run stages inputs in a temporary package-private directory and removes it on exit.
+The Android instrumentation runner calls the app’s ML Kit detector, shot scorer, alignment transform, and renderer. It installs a separate `com.facelapse.app.research` package and runs headlessly. Its cache is independent of the existing Facelapse timeline. Each run stages inputs in a temporary package-private directory and removes it on exit.
 
 ## Run the alignment baseline
 
@@ -39,4 +39,36 @@ The historical preselected archive measures alignment. It has one previously cho
 
 The runner reports agreement among unique top scores, exact ties, and batches eligible for close-winner confirmation. The ranker keeps archive order for exact ties. A batch with a decode or detector failure is excluded from agreement. Manual face labels affect alignment evaluation only.
 
-The app currently requests winner confirmation when the two best distinct import shots or the two best capture shots both pass the quality cues and their scores differ by at most three points. This cutoff is provisional. With marked batches, compare how often confirmations catch a disagreement and how many extra reviews they require.
+In the ML Kit baseline, the app requests winner confirmation when the two best distinct import shots or the two best capture shots both pass the quality cues and their scores differ by at most three points. This cutoff is provisional. With marked batches, compare how often confirmations catch a disagreement and how many extra reviews they require.
+
+## Run the Hermes method
+
+Supply the original Hermes MediaPipe face-landmarker model. The build checks its
+SHA-256 and stages it in ignored build output. Use an Android target that supports
+ARM64 libraries. The debug Hermes APK has its own `com.facelapse.app.hermes`
+application ID and the headless runner uses `com.facelapse.app.research`.
+
+```sh
+FACELAPSE_HERMES_MODEL=/private/face_landmarker.task \
+  research/face-research SERIAL /private/archive.zip /private/baseplate.jpg /private/runs/hermes
+./gradlew :app:assembleDebug -PhermesModel=/private/face_landmarker.task
+```
+
+In the Hermes build, import or select a newly analyzed baseplate so the app has
+its mesh anchors. Existing saves keep their eye anchors and remain readable.
+Competing shots require a manual pick until a mesh baseplate is available.
+
+Hermes aligns the midpoints of the inner and outer eye corners by translation,
+rotation, and uniform scale. It scores facial regions after alignment, using
+each region's mean distance from the reference and normalizing by reference
+eye distance. The weights are **central face 40%, mouth 20%, eyelids 18%,
+brows 12%, and jaw 10%**. The highest similarity wins. Similarity is one minus
+the original Hermes weighted error. Scores within one millionth in these units
+go to the confirmation screen. The headless report includes the scores for
+aligned frames and ranking agreement for explicitly marked batches.
+
+The Android path uses the pinned Hermes model with the app's preview canvas and
+image decoder. Images are capped at 2,000 pixels on the long side for inference.
+The Android and desktop crops can differ at the pixel level. When comparing with
+the ML Kit baseline, the nose and mouth drift estimates use different detectors'
+landmarks. Treat the resulting differences as detector-dependent proxies.

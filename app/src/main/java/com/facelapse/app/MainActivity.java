@@ -45,7 +45,6 @@ import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
 
 import com.google.common.util.concurrent.ListenableFuture;
-import com.google.mlkit.vision.face.FaceDetector;
 
 import java.io.File;
 import java.io.IOException;
@@ -216,7 +215,7 @@ public final class MainActivity extends ComponentActivity {
                 }
             }
         });
-        run("Opening FaceTime", "Loading your timeline…",
+        run("Opening Facelapse", "Loading your timeline…",
                 () -> {
                     ProjectStore loaded = new ProjectStore(getFilesDir());
                     store = loaded;
@@ -253,13 +252,13 @@ public final class MainActivity extends ComponentActivity {
     private void showTimeline() {
         if (snapshot == null) {
             page("unavailable");
-            bar("FaceTime", null, null, null);
-            root.addView(text("Couldn’t open the timeline. Reopen FaceTime to try again.", 17, MUTED));
+            bar("Facelapse", null, null, null);
+            root.addView(text("Couldn’t open the timeline. Reopen Facelapse to try again.", 17, MUTED));
             return;
         }
         frames = snapshot.frames();
         page("timeline");
-        bar("FaceTime", null, frames.isEmpty() ? null : "Export", this::showExport);
+        bar("Facelapse", null, frames.isEmpty() ? null : "Export", this::showExport);
         if (notice != null || store.canUndo()) {
             LinearLayout statusBar = line();
             statusBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -462,7 +461,7 @@ public final class MainActivity extends ComponentActivity {
         baseplateStage = new File(getCacheDir(), "baseplate-" + UUID.randomUUID());
         File stage = baseplateStage;
         run("Opening baseplate", "Checking the photo…", () -> {
-            var scan = ProjectStore.scan(getContentResolver(), List.of(uri), stage, snapshot.dayStart(), count -> {});
+            var scan = ProjectStore.scan(this, List.of(uri), stage, snapshot.dayStart(), count -> {});
             if (scan.ready().isEmpty()) throw new IOException("Couldn’t read the baseplate photo.");
             return scan.ready().get(0);
         }, candidate -> previewBaseplate(null, candidate), error -> {
@@ -845,7 +844,7 @@ public final class MainActivity extends ComponentActivity {
         PhotoEngine.Pose target = store.alignment();
         run("Picking today’s photo", "Checking " + shotCount() + "…", () -> {
             List<PhotoEngine.Choice> ranked = new ArrayList<>();
-            try (FaceDetector detector = PhotoEngine.detector()) {
+            try (PhotoEngine.Detector detector = PhotoEngine.detector(this)) {
                 for (File file : submitted) {
                     PhotoEngine.Pose pose = null;
                     try {
@@ -957,7 +956,7 @@ public final class MainActivity extends ComponentActivity {
         importStage = new File(getCacheDir(), "import-" + UUID.randomUUID());
         File stage = importStage;
         run("Preparing your photos", "Reading photos and capture dates…",
-                () -> ProjectStore.scan(getContentResolver(), uris, stage, snapshot.dayStart(),
+                () -> ProjectStore.scan(this, uris, stage, snapshot.dayStart(),
                         count -> progress("Checked " + count + (count == 1 ? " photo…" : " photos…"))),
                 scan -> {
                     unreadable = scan.unreadable();
@@ -998,13 +997,18 @@ public final class MainActivity extends ComponentActivity {
             } else {
                 ProjectStore.Candidate first = group.get(0);
                 group.stream().filter(photo -> !first.digest().equals(photo.digest())).findFirst()
-                        .filter(second -> PhotoEngine.needsWinnerConfirmation(scores.get(first), scores.get(second)))
+                        .filter(second -> PhotoEngine.needsWinnerConfirmation(scores.get(first), scores.get(second))
+                                || needsMeshBaseplate(first.pose(), reference))
                         .ifPresent(second -> closeImportWinners.add(entry.getKey()));
                 queue.add(first);
             }
         }
         queue.addAll(unknown);
         importQueue = queue;
+    }
+
+    private static boolean needsMeshBaseplate(PhotoEngine.Pose pose, PhotoEngine.Pose reference) {
+        return pose != null && pose.anchors() != null && (reference == null || reference.anchors() == null);
     }
 
     private void advanceImport() {
@@ -1051,13 +1055,16 @@ public final class MainActivity extends ComponentActivity {
         page("importReview");
         boolean conflict = occupied(reviewDate);
         boolean closeWinner = closeImportWinners.contains(reviewing.day());
+        PhotoEngine.Pose reference = snapshot.reference() == null ? null : snapshot.reference().pose();
+        boolean missingBaseplate = needsMeshBaseplate(reviewing.pose(), reference);
         bar(reviewDate == null ? "Choose a date" : conflict ? "Review duplicate date"
                 : closeWinner ? "Confirm batch photo" : "Review photo", null, null, null);
         TextView reason = text(reviewDate == null ? "We couldn’t find a capture date for this photo."
                 : conflict ? (reviewing.shifted() && incoming.containsKey(reviewDate)
                         ? "A late-night batch overlaps a photo with no capture time. Keep one or change its date."
                         : "There’s already a photo for this date.")
-                : closeWinner ? "The top shots scored closely. Review the crops and choose a photo."
+                : closeWinner ? (missingBaseplate ? "Set a baseplate to rank future batches by facial anchors. Choose a photo for this batch."
+                        : "The top shots scored closely. Review the crops and choose a photo.")
                 : reviewing.pose() == null ? "Choose a face or keep this photo centered."
                 : "Review the updated crop before using this photo.", 15, MUTED);
         root.addView(reason);
@@ -1272,7 +1279,7 @@ public final class MainActivity extends ComponentActivity {
             }
             pendingExport = new ExportSpec(dates[0], dates[1], (VideoExporter.Framing) frame.getSelectedItem(),
                     speeds[speed.getSelectedItemPosition()]);
-            videoDestination.launch("FaceTime-" + LocalDate.now() + ".mp4");
+            videoDestination.launch("Facelapse-" + LocalDate.now() + ".mp4");
         }, 12);
     }
 
@@ -1375,7 +1382,7 @@ public final class MainActivity extends ComponentActivity {
                     complete.accept(result);
                 });
             } catch (Exception error) {
-                android.util.Log.e("FaceTime", title, error);
+                android.util.Log.e("Facelapse", title, error);
                 main.post(() -> {
                     if (isDestroyed()) return;
                     busy = false;
@@ -1443,7 +1450,7 @@ public final class MainActivity extends ComponentActivity {
             params.rightMargin = dp(10);
             header.addView(up, params);
         }
-        TextView heading = text(title, title.equals("FaceTime") ? 32 : 25, INK);
+        TextView heading = text(title, title.equals("Facelapse") ? 32 : 25, INK);
         heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         heading.setLetterSpacing(-0.025f);
         heading.setAccessibilityHeading(true);
@@ -1603,7 +1610,7 @@ public final class MainActivity extends ComponentActivity {
     private void chooseFace(File file, PhotoEngine.Pose target, boolean isBaseplate,
                             Runnable returnTo, Consumer<PhotoEngine.Pose> complete) {
         run("Choose face", "Finding faces with visible eyes…", () -> {
-            try (FaceDetector detector = PhotoEngine.detector()) {
+            try (PhotoEngine.Detector detector = PhotoEngine.detector(this)) {
                 List<PhotoEngine.DetectedFace> faces = PhotoEngine.selectableFaces(PhotoEngine.detect(file, detector));
                 if (faces.isEmpty()) throw new IOException("No face has two usable eye landmarks.");
                 Bitmap source = PhotoEngine.decode(file, 540);
@@ -1690,7 +1697,7 @@ public final class MainActivity extends ComponentActivity {
                     else bitmap.recycle();
                 });
             } catch (IOException unreadable) {
-                android.util.Log.w("FaceTime", "Preview unavailable", unreadable);
+                android.util.Log.w("Facelapse", "Preview unavailable", unreadable);
             }
         });
     }

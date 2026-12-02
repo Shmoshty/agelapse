@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize or compare private FaceTime research runs."""
+"""Summarize or compare private Facelapse research runs."""
 import argparse
 from collections import Counter
 import hashlib
@@ -133,6 +133,7 @@ def main():
     summary.add_argument("--archive", required=True, type=Path)
     summary.add_argument("--baseplate", required=True, type=Path)
     summary.add_argument("--alignment", default="eyes", choices=("eyes", "fill"))
+    summary.add_argument("--method", default="mlkit", choices=("mlkit", "hermes"))
     compare = actions.add_parser("compare")
     compare.add_argument("before", type=Path)
     compare.add_argument("after", type=Path)
@@ -144,7 +145,7 @@ def main():
         (args.run / "summary.json").write_text(result + "\n")
         (args.run / "inputs.json").write_text(json.dumps({
             "archive_sha256": sha256(args.archive), "baseplate_sha256": sha256(args.baseplate),
-            "alignment": args.alignment
+            "alignment": args.alignment, "method": args.method
         }, indent=2) + "\n")
         print(result)
     else:

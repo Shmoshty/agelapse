@@ -1,6 +1,7 @@
 package com.facelapse.app;
 
 import android.content.ContentResolver;
+import android.content.Context;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.net.Uri;
@@ -10,7 +11,6 @@ import android.util.AtomicFile;
 
 import androidx.exifinterface.media.ExifInterface;
 
-import com.google.mlkit.vision.face.FaceDetector;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -345,13 +345,14 @@ final class ProjectStore {
         }
     }
 
-    static Scan scan(ContentResolver resolver, List<Uri> uris, File stage, int dayStart, Consumer<Integer> progress)
+    static Scan scan(Context context, List<Uri> uris, File stage, int dayStart, Consumer<Integer> progress)
             throws IOException {
+        ContentResolver resolver = context.getContentResolver();
         directory(stage.getParentFile(), stage.getName());
         List<Candidate> result = new ArrayList<>();
         int skipped = 0;
         int count = 0;
-        try (FaceDetector detector = PhotoEngine.detector()) {
+        try (PhotoEngine.Detector detector = PhotoEngine.detector(context)) {
             for (Uri uri : uris) {
                 String name = displayName(resolver, uri);
                 try (InputStream input = resolver.openInputStream(uri)) {
@@ -387,7 +388,7 @@ final class ProjectStore {
     }
 
     private static Candidate stagePhoto(InputStream input, File stage, String name, LocalDateTime fallback,
-                                        int dayStart, FaceDetector detector) throws Exception {
+                                        int dayStart, PhotoEngine.Detector detector) throws Exception {
         File output = File.createTempFile("photo-", ".image", stage);
         try {
             try (FileOutputStream file = new FileOutputStream(output)) {

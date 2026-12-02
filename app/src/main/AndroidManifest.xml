@@ -4,9 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
-    <application android:label="FaceTime" android:allowBackup="false"
+    <application android:label="Facelapse" android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:icon="@drawable/ic_facelapse" android:theme="@style/Theme.FaceTime">
+        android:icon="@drawable/ic_facelapse" android:theme="@style/Theme.Facelapse">
         <activity android:name=".MainActivity" android:exported="true"
             android:screenOrientation="portrait">
             <intent-filter>

@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# FaceTime
+# Facelapse
 
 Created in [T3 Code](https://t3.codes).
 
@@ -16,7 +16,7 @@ open the project in Android Studio.
 ```sh
 ./gradlew :app:assembleDebug :app:lintDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.facelapse.app/.MainActivity
+adb shell am start -n com.facelapse.app.experiment/com.facelapse.app.MainActivity
 ```
 
 On an Android emulator, configure a front camera or pass `-camera-front imagefile:/path/to/photo.jpg`
@@ -24,7 +24,7 @@ when launching the emulator. Use a physical phone to check real capture framing 
 
 ## Import and capture
 
-- **Import photos** accepts images and ZIP archives. FaceTime groups timed photos by project
+- **Import photos** accepts images and ZIP archives. Facelapse groups timed photos by project
   day, which starts at 4 a.m. by default, and picks the best candidate for each day.
   Photos with only a date keep that date. Imports ask before replacing a saved frame.
 - **Shoot batch** opens the front camera with an eye guide and a baseplate overlay.

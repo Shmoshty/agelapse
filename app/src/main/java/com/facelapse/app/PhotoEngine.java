@@ -1,5 +1,6 @@
 package com.facelapse.app;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -15,7 +16,9 @@ import com.google.mlkit.vision.face.FaceDetection;
 import com.google.mlkit.vision.face.FaceDetector;
 import com.google.mlkit.vision.face.FaceDetectorOptions;
 import com.google.mlkit.vision.face.FaceLandmark;
+import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -32,24 +35,37 @@ final class PhotoEngine {
     static final int PREVIEW_HEIGHT = 720;
 
     record Pose(float leftX, float leftY, float rightX, float rightY, float yaw, float pitch,
-                float openness, float sharpness, float widthOverHeight) {
+                float openness, float sharpness, float widthOverHeight, List<Float> anchors) {
         JSONObject toJson() throws JSONException {
-            return new JSONObject().put("lx", leftX).put("ly", leftY).put("rx", rightX)
+            JSONObject json = new JSONObject().put("lx", leftX).put("ly", leftY).put("rx", rightX)
                     .put("ry", rightY).put("yaw", yaw).put("pitch", pitch)
                     .put("open", openness).put("sharp", sharpness).put("aspect", widthOverHeight);
+            if (anchors != null) json.put("anchors", new JSONArray(anchors));
+            return json;
         }
 
         static Pose fromJson(JSONObject json) throws JSONException {
             if (json == null) return null;
+            List<Float> anchors = null;
+            JSONArray serialized = json.optJSONArray("anchors");
+            if (serialized != null && serialized.length() == HermesAlignment.COORDINATE_COUNT) {
+                List<Float> coordinates = new ArrayList<>();
+                for (int i = 0; i < serialized.length(); i++) coordinates.add((float) serialized.getDouble(i));
+                anchors = List.copyOf(coordinates);
+            }
             return new Pose((float) json.getDouble("lx"), (float) json.getDouble("ly"),
                     (float) json.getDouble("rx"), (float) json.getDouble("ry"),
                     (float) json.getDouble("yaw"), (float) json.getDouble("pitch"),
                     (float) json.getDouble("open"), (float) json.getDouble("sharp"),
-                    (float) json.getDouble("aspect"));
+                    (float) json.getDouble("aspect"), anchors);
         }
     }
 
-    record Choice(File file, Pose pose, String cue, double score) {}
+    record Choice(File file, Pose pose, String cue, double score, boolean weighted) {
+        Choice(File file, Pose pose, String cue, double score) {
+            this(file, pose, cue, score, false);
+        }
+    }
 
     static Bitmap decode(File file, int maxSide) throws IOException {
         return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file), (decoder, info, source) -> {
@@ -77,14 +93,15 @@ final class PhotoEngine {
                 .collect(java.util.stream.Collectors.toList());
     }
 
-    static Pose analyze(File file, FaceDetector detector) throws Exception {
+    static Pose analyze(File file, Detector detector) throws Exception {
         return detect(file, detector).baselinePose();
     }
 
-    static Detection detect(File file, FaceDetector detector) throws Exception {
-        Bitmap bitmap = decode(file, 1100);
+    static Detection detect(File file, Detector detector) throws Exception {
+        Bitmap bitmap = decode(file, detector.hermes == null ? 1100 : 2000);
         try {
-            List<Face> faces = Tasks.await(detector.process(InputImage.fromBitmap(bitmap, 0)),
+            if (detector.hermes != null) return HermesAlignment.detect(bitmap, detector.hermes);
+            List<Face> faces = Tasks.await(detector.legacy.process(InputImage.fromBitmap(bitmap, 0)),
                     12, TimeUnit.SECONDS);
             List<DetectedFace> detected = new ArrayList<>();
             String fallback = faces.isEmpty() ? "no_face" : faces.size() > 1 ? "multiple_faces" : null;
@@ -121,7 +138,7 @@ final class PhotoEngine {
                                 (left.y + right.y) / 2, right.x - left.x);
                         pose = new Pose(left.x / width, left.y / height, right.x / width, right.y / height,
                                 face.getHeadEulerAngleY(), face.getHeadEulerAngleX(), openness, sharpness,
-                                width / (float) height);
+                                width / (float) height, null);
                     }
                 }
                 detected.add(new DetectedFace(pose, bounds, nose, mouth));
@@ -139,13 +156,31 @@ final class PhotoEngine {
         return new float[]{position.x / width, position.y / height};
     }
 
-    static FaceDetector detector() {
-        return FaceDetection.getClient(new FaceDetectorOptions.Builder()
+    static final class Detector implements AutoCloseable {
+        private final FaceDetector legacy;
+        private final FaceLandmarker hermes;
+
+        private Detector(FaceDetector legacy, FaceLandmarker hermes) {
+            this.legacy = legacy;
+            this.hermes = hermes;
+        }
+
+        @Override public void close() {
+            if (hermes != null) hermes.close();
+            else legacy.close();
+        }
+    }
+
+    static Detector detector(Context context) throws IOException {
+        if (java.util.Arrays.asList(context.getAssets().list("")).contains(HermesAlignment.MODEL)) {
+            return new Detector(null, HermesAlignment.detector(context));
+        }
+        return new Detector(FaceDetection.getClient(new FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
                 .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
                 .setMinFaceSize(0.10f)
-                .build());
+                .build()), null);
     }
 
     private static float sharpness(Bitmap bitmap, float midX, float midY, float eyeSpan) {
@@ -181,8 +216,9 @@ final class PhotoEngine {
     }
 
     static boolean needsWinnerConfirmation(Choice first, Choice second) {
-        // Initial review threshold in score points. Calibrate against marked competing shots.
-        return first.cue() == null && second.cue() == null && first.score() - second.score() <= 3;
+        // Weighted similarity uses interocular units. The older heuristic uses score points.
+        double threshold = first.weighted() ? 1e-6 : 3;
+        return first.cue() == null && second.cue() == null && first.score() - second.score() <= threshold;
     }
 
     static Choice score(File file, Pose pose, Pose reference) {
@@ -191,6 +227,15 @@ final class PhotoEngine {
 
     static Choice score(File file, Pose pose, Pose reference, Pose target) {
         if (pose == null) return new Choice(file, null, "Get one face clearly in the frame.", -1000);
+
+        if (reference != null && reference.anchors() != null) {
+            if (pose.anchors() == null) return new Choice(file, pose, "This photo needs mesh landmarks.", -1000, true);
+            return new Choice(file, pose, null, 1 - HermesAlignment.residual(pose, reference), true);
+        }
+
+        if (pose.anchors() != null) {
+            return new Choice(file, pose, "Set a baseplate to rank these shots by facial anchors.", 0, true);
+        }
 
         float turn = Math.abs(pose.yaw - (reference == null ? 0 : reference.yaw));
         float tilt = Math.abs(pose.pitch - (reference == null ? 0 : reference.pitch));
