@@ -210,11 +210,11 @@ public final class FaceResearchRunner extends Instrumentation {
             badge.setBounds(0, 0, 72, 72);
             badge.draw(new Canvas(rendered));
             if (rendered.getPixel(0, 0) != 0 || rendered.getPixel(71, 71) != 0
-                    || rendered.getPixel(36, 5) != 0xFF18181A
-                    || rendered.getPixel(36, 45) != 0xFFC8D1F5) {
-                throw new IOException(String.format("Round badge corners, background and smile: %08x %08x %08x %08x",
+                    || rendered.getPixel(36, 5) != 0xFF243C39
+                    || rendered.getPixel(17, 38) != 0xFFB7EBD5) {
+                throw new IOException(String.format("Round badge corners, background and frame: %08x %08x %08x %08x",
                         rendered.getPixel(0, 0), rendered.getPixel(71, 71),
-                        rendered.getPixel(36, 5), rendered.getPixel(36, 45)));
+                        rendered.getPixel(36, 5), rendered.getPixel(17, 38)));
             }
         } finally {
             rendered.recycle();
