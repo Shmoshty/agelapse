@@ -41,8 +41,10 @@ when launching the emulator. Use a physical phone to check real capture framing 
 - **Compare** shows any two frames side by side or overlaid with adjustable opacity.
   Scrub each photo independently, step through adjacent frames, or jump to a date.
 - Open the main menu and choose **Customize timeline** to adjust zoom, horizontal
-  and vertical position, playback speed, and aspect ratio live. Use the optional
-  grid or reset the crop. **Export** uses those settings with the chosen date range.
+  and vertical position, playback speed, and aspect ratio live. Zoom from 50% to
+  400% and drag the photo to pan while the controls are open. Reset either offset
+  separately, reset the whole crop, or turn on the grid. **Export** uses those
+  settings with the chosen date range.
 
 An archive named with sequential entries such as `undated-000001.jpg` preserves the
 order of preselected photos without assigning capture dates. Entries named

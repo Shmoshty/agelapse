@@ -7,8 +7,8 @@ import org.json.JSONObject;
 
 record TimelineFraming(int zoom, int x, int y) {
     static final int MIN_ZOOM = 50;
-    static final int MAX_ZOOM = 250;
-    static final int MAX_SHIFT = 50;
+    static final int MAX_ZOOM = 400;
+    static final int MAX_SHIFT = 150;
     static final TimelineFraming DEFAULT = new TimelineFraming(100, 0, 0);
 
     TimelineFraming {

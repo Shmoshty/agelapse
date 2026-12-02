@@ -400,6 +400,7 @@ public final class MainActivity extends ComponentActivity {
         customizeOpen = visible;
         customization.setVisibility(visible ? View.VISIBLE : View.GONE);
         timelinePhoto.setShowGrid(visible && showFramingGrid);
+        timelinePhoto.setPanEnabled(visible);
     }
 
     private LinearLayout timelineCustomization() {
@@ -439,6 +440,28 @@ public final class MainActivity extends ComponentActivity {
                     applyCrop(new TimelineFraming(presentation.zoom(), presentation.crop().x(), value));
                     vertical.setText(offsetLabel(false, value));
                 });
+        Runnable refreshOffsets = () -> {
+            int x = presentation.crop().x();
+            int y = presentation.crop().y();
+            xSlider.setProgress(x + TimelineFraming.MAX_SHIFT);
+            ySlider.setProgress(y + TimelineFraming.MAX_SHIFT);
+            horizontal.setText(offsetLabel(true, x));
+            vertical.setText(offsetLabel(false, y));
+        };
+        addOffsetReset(xSlider, "Reset horizontal offset", () -> {
+            applyCrop(new TimelineFraming(presentation.zoom(), 0, presentation.crop().y()));
+            refreshOffsets.run();
+        });
+        addOffsetReset(ySlider, "Reset vertical offset", () -> {
+            applyCrop(new TimelineFraming(presentation.zoom(), presentation.crop().x(), 0));
+            refreshOffsets.run();
+        });
+        timelinePhoto.setPanListener((x, y) -> {
+            if (playing) stopPlayback();
+            applyCrop(new TimelineFraming(presentation.zoom(), x, y));
+            refreshOffsets.run();
+        });
+
         TextView speed = text(getString(R.string.timeline_speed, presentation.speed()), 14, INK);
         addTimelineSlider(panel, speed, "Timeline playback speed", TimelinePresentation.MIN_SPEED,
                 TimelinePresentation.MAX_SPEED, presentation.speed(), value -> {
@@ -449,11 +472,8 @@ public final class MainActivity extends ComponentActivity {
         addAction(options, "Reset crop", () -> {
             applyCrop(TimelineFraming.DEFAULT);
             zoomSlider.setProgress(TimelineFraming.DEFAULT.zoom() - TimelineFraming.MIN_ZOOM);
-            xSlider.setProgress(TimelineFraming.MAX_SHIFT);
-            ySlider.setProgress(TimelineFraming.MAX_SHIFT);
             zoom.setText(getString(R.string.timeline_zoom, presentation.zoom()));
-            horizontal.setText(offsetLabel(true, 0));
-            vertical.setText(offsetLabel(false, 0));
+            refreshOffsets.run();
         });
         addAction(options, showFramingGrid ? "Hide grid" : "Show grid", () -> {
             showFramingGrid = !showFramingGrid;
@@ -466,6 +486,14 @@ public final class MainActivity extends ComponentActivity {
 
     private String aspectLabel() {
         return getString(R.string.timeline_aspect, presentation.framing().label);
+    }
+
+    private void addOffsetReset(SeekBar slider, String description, Runnable reset) {
+        Button button = button("Reset", false, reset);
+        button.setContentDescription(description);
+        button.setPadding(dp(6), 0, dp(6), 0);
+        LinearLayout row = (LinearLayout) slider.getParent();
+        row.addView(button, new LinearLayout.LayoutParams(dp(62), dp(40)));
     }
 
     private String offsetLabel(boolean horizontal, int value) {
@@ -500,6 +528,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void applyPresentation(TimelinePresentation updated) {
+        if (presentation.equals(updated)) return;
         boolean speedChanged = presentation.speed() != updated.speed();
         presentation = updated;
         timelinePhoto.setPresentation(updated);

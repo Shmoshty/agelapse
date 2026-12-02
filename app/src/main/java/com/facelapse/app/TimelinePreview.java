@@ -8,9 +8,23 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 
 final class TimelinePreview extends View {
+    interface PanListener {
+        void moveTo(int x, int y);
+    }
+
+    private PanListener panListener;
+    private boolean panEnabled;
+    private int pointer = MotionEvent.INVALID_POINTER_ID;
+    private float startX;
+    private float startY;
+    private TimelineFraming startCrop;
+    private final int touchSlop;
+    private boolean dragging;
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF viewport = new RectF();
     private final Matrix transform = new Matrix();
@@ -24,6 +38,66 @@ final class TimelinePreview extends View {
 
     TimelinePreview(Context context) {
         super(context);
+        touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+    }
+
+    void setPanListener(PanListener listener) {
+        panListener = listener;
+    }
+
+    void setPanEnabled(boolean enabled) {
+        panEnabled = enabled;
+        if (!enabled) pointer = MotionEvent.INVALID_POINTER_ID;
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent event) {
+        if (!panEnabled || panListener == null || bitmap == null || viewport.isEmpty()) {
+            return super.onTouchEvent(event);
+        }
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN -> {
+                if (!viewport.contains(event.getX(), event.getY())) return false;
+                pointer = event.getPointerId(0);
+                startX = event.getX();
+                startY = event.getY();
+                startCrop = presentation.crop();
+                dragging = false;
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE -> {
+                int index = event.findPointerIndex(pointer);
+                if (index < 0) return true;
+                float dx = event.getX(index) - startX;
+                float dy = event.getY(index) - startY;
+                if (!dragging && Math.hypot(dx, dy) < touchSlop) return true;
+                dragging = true;
+                panListener.moveTo(startCrop.x() + Math.round(100 * dx / viewport.width()),
+                        startCrop.y() + Math.round(100 * dy / viewport.height()));
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.getActionIndex()) == pointer) {
+                    pointer = MotionEvent.INVALID_POINTER_ID;
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP -> {
+                if (!dragging && pointer != MotionEvent.INVALID_POINTER_ID) performClick();
+                pointer = MotionEvent.INVALID_POINTER_ID;
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL -> {
+                pointer = MotionEvent.INVALID_POINTER_ID;
+                return true;
+            }
+            default -> {
+                return true;
+            }
+        }
+    }
+
+    @Override public boolean performClick() {
+        return super.performClick();
     }
 
     void setPhoto(Bitmap bitmap, PhotoEngine.Pose pose, PhotoEngine.Pose target) {

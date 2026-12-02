@@ -3,8 +3,10 @@ package com.facelapse.app;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.os.Bundle;
+import android.view.MotionEvent;
 
 
 import org.json.JSONArray;
@@ -43,6 +45,7 @@ public final class FaceResearchRunner extends Instrumentation {
         Bundle result = new Bundle();
         try {
             if (runId == null || !runId.matches("[0-9a-f]{32}")) throw new IOException("Invalid run ID");
+            if (checkSelection) verifyTimelinePan();
             evaluate(new File(getTargetContext().getCacheDir(), "face-research-" + runId), fill, checkSelection);
             result.putString("stream", "Face research complete\n");
             finish(Activity.RESULT_OK, result);
@@ -193,6 +196,42 @@ public final class FaceResearchRunner extends Instrumentation {
 
     private static String read(File file) throws IOException {
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
+    private void verifyTimelinePan() throws IOException {
+        int[] offset = new int[2];
+        runOnMainSync(() -> {
+            var preview = new TimelinePreview(getTargetContext());
+            Bitmap image = Bitmap.createBitmap(300, 400, Bitmap.Config.ARGB_8888);
+            Bitmap surface = Bitmap.createBitmap(300, 400, Bitmap.Config.ARGB_8888);
+            try {
+                preview.layout(0, 0, 300, 400);
+                preview.setPhoto(image, null, null);
+                preview.setPresentation(new TimelinePresentation(VideoExporter.Framing.PORTRAIT, 6,
+                        new TimelineFraming(400, 10, -5)));
+                preview.draw(new Canvas(surface));
+                preview.setPanEnabled(true);
+                preview.setPanListener((x, y) -> { offset[0] = x; offset[1] = y; });
+                timelineTouch(preview, MotionEvent.ACTION_DOWN, 150, 200);
+                timelineTouch(preview, MotionEvent.ACTION_MOVE, 210, 160);
+                timelineTouch(preview, MotionEvent.ACTION_UP, 210, 160);
+            } finally {
+                surface.recycle();
+                image.recycle();
+            }
+        });
+        if (offset[0] != 30 || offset[1] != -15 || new TimelineFraming(401, 0, 0).zoom() != 400) {
+            throw new IOException("Timeline drag or 400% zoom limit failed");
+        }
+    }
+
+    private static void timelineTouch(TimelinePreview preview, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(0, 1, action, x, y, 0);
+        try {
+            preview.onTouchEvent(event);
+        } finally {
+            event.recycle();
+        }
     }
 
     private static void verifySelection(File directory, File photo, List<PhotoEngine.DetectedFace> selectable,
