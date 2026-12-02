@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# FaceTime
+# Facelapse
 
 Created in [T3 Code](https://t3.codes).
 
@@ -24,16 +24,21 @@ when launching the emulator. Use a physical phone to check real capture framing 
 
 ## Import and capture
 
-- **Import photos** accepts images and ZIP archives. FaceTime groups timed photos by project
+- **Import photos** accepts images and ZIP archives. Facelapse groups timed photos by project
   day, which starts at 4 a.m. by default, and picks the best candidate for each day.
   Photos with only a date keep that date. Imports ask before replacing a saved frame.
 - **Shoot batch** opens the front camera with an eye guide and a baseplate overlay.
-  **Finish batch** picks and aligns one shot, and you can choose a different candidate.
+  **Finish batch** picks and aligns one shot. Tap the batch thumbnail to review candidates
+  before saving. When the selected photo is saved, Facelapse deletes the temporary batch.
+  The chosen full-resolution photo is automatically copied to `Pictures/Facelapse`.
 - **Settings** lets you change the project day start and choose a timeline or standalone
   baseplate. Preview a few frames before applying it to the original photos.
 - **Edit timeline** supports drag-and-drop playback order and moving or swapping photos by date.
   The most recent timeline edit can be undone while the app is open.
-- **Export** saves an MP4 in playback order with the selected framing, date range, and speed.
+- **Compare** shows any two frames side by side or overlaid with adjustable opacity.
+  Scrub each photo independently, step through adjacent frames, or jump to a date.
+- Open the main menu and choose **Customize timeline** to change zoom, playback speed, or
+  aspect ratio live. **Export** uses those settings and lets you choose a date range.
 
 An archive named with sequential entries such as `undated-000001.jpg` preserves the
 order of preselected photos without assigning capture dates. Entries named

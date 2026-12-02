@@ -185,13 +185,40 @@ final class PhotoEngine {
     }
 
     static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit) throws IOException {
+        return render(file, pose, target, width, height, decodeLimit, null);
+    }
+
+    static Bitmap renderTimeline(File file, Pose pose, Pose target, TimelinePresentation presentation,
+                                 int decodeLimit) throws IOException {
+        return render(file, pose, target, presentation.framing().width, presentation.framing().height,
+                decodeLimit, presentation);
+    }
+
+    private static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit,
+                                 TimelinePresentation presentation) throws IOException {
         Bitmap source = decode(file, decodeLimit);
         Bitmap result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         try {
             Canvas canvas = new Canvas(result);
             canvas.drawColor(Color.BLACK);
-            canvas.drawBitmap(source, transform(pose, target, source.getWidth(), source.getHeight(), width, height),
-                    new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG));
+            int alignedWidth = presentation == null ? width : PREVIEW_WIDTH;
+            int alignedHeight = presentation == null ? height : PREVIEW_HEIGHT;
+            Matrix alignment = transform(pose, target, source.getWidth(), source.getHeight(),
+                    alignedWidth, alignedHeight);
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+            if (presentation != null) {
+                Bitmap backdrop = PhotoBackdrop.create(source, alignment, alignedWidth, alignedHeight);
+                Matrix framing = new Matrix();
+                PhotoBackdrop.draw(canvas, backdrop, width, height, framing, paint);
+                backdrop.recycle();
+                TimelinePresentation.mapAlignedFrame(framing, alignedWidth, alignedHeight,
+                        width, height, presentation.zoom());
+                android.graphics.RectF alignedArea = new android.graphics.RectF(0, 0, alignedWidth, alignedHeight);
+                framing.mapRect(alignedArea);
+                canvas.clipRect(alignedArea);
+                alignment.postConcat(framing);
+            }
+            canvas.drawBitmap(source, alignment, paint);
             return result;
         } catch (RuntimeException error) {
             result.recycle();
@@ -199,6 +226,13 @@ final class PhotoEngine {
         } finally {
             source.recycle();
         }
+    }
+
+    static float[] alignedCorners(Pose pose, Pose target, int width, int height) {
+        float sourceWidth = pose.widthOverHeight;
+        float[] corners = {0, 0, sourceWidth, 0, sourceWidth, 1, 0, 1};
+        transform(pose, target, sourceWidth, 1, width, height).mapPoints(corners);
+        return corners;
     }
 
     static float[] targetEyes(Pose target, int width, int height) {

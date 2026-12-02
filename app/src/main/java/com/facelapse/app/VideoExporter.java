@@ -45,8 +45,9 @@ final class VideoExporter {
         @Override public String toString() { return label; }
     }
 
-    static void export(ProjectStore store, List<ProjectStore.Frame> frames, Framing framing,
-                       int photosPerSecond, File output, Consumer<Integer> progress) throws Exception {
+    static void export(ProjectStore store, List<ProjectStore.Frame> frames, TimelinePresentation presentation,
+                       File output, Consumer<Integer> progress) throws Exception {
+        Framing framing = presentation.framing();
         if (frames.isEmpty()) throw new IOException("There are no photos in that range.");
         MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
                 framing.width, framing.height);
@@ -71,14 +72,14 @@ final class VideoExporter {
                 int videoFrame = 0;
                 for (int i = 0; i < frames.size(); i++) {
                     ProjectStore.Frame frame = frames.get(i);
-                    Bitmap bitmap = PhotoEngine.render(store.original(frame), frame.pose(), store.alignment(), framing.width,
-                            framing.height, 6000);
+                    Bitmap bitmap = PhotoEngine.renderTimeline(store.original(frame), frame.pose(), store.alignment(),
+                            presentation, 6000);
                     try {
                         renderer.load(bitmap);
                     } finally {
                         bitmap.recycle();
                     }
-                    int next = (int) Math.round((i + 1) * (double) OUTPUT_FPS / photosPerSecond);
+                    int next = (int) Math.round((i + 1) * (double) OUTPUT_FPS / presentation.speed());
                     while (videoFrame < next) {
                         drain.read(false);
                         renderer.frame(videoFrame * 1_000_000_000L / OUTPUT_FPS, framing.width, framing.height);

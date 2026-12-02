@@ -62,7 +62,7 @@ final class ProjectStore {
     private static final DateTimeFormatter ARCHIVE_FORMAT = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss");
     private static final DateTimeFormatter EXIF_FORMAT = DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss");
 
-    final File drafts;
+    private final File drafts;
     private final File originals;
     private final File previews;
     private final AtomicFile index;
@@ -98,6 +98,16 @@ final class ProjectStore {
             }
         }
         removeUnusedFiles();
+        File[] oldDrafts = drafts.listFiles(File::isFile);
+        if (oldDrafts != null) discardDrafts(java.util.Arrays.asList(oldDrafts));
+    }
+
+    static void discardDrafts(Collection<File> files) {
+        for (File file : files) {
+            if (!file.delete() && file.exists()) {
+                android.util.Log.w("Facelapse", "Couldn’t delete camera draft " + file.getName());
+            }
+        }
     }
 
     private static File directory(File parent, String name) throws IOException {
