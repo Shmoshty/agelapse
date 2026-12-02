@@ -33,7 +33,7 @@ when launching the emulator. Use a physical phone to check real capture framing 
   **Finish batch** picks and aligns one shot. Tap the batch thumbnail to review candidates.
   The suggested batch size starts at four and adapts after three saved, aligned
   picks. It aims to cover the shot number of 80% of your last 20 saved picks.
-  You can finish earlier or take more photos.
+  The suggestion ranges from two to 24. You can finish earlier or take more photos.
   Before saving a capture or import, use **Review alignment** to compare the crop
   with the baseplate at adjustable opacity. After saving a capture, Facelapse deletes the temporary batch.
   The chosen full-resolution photo is automatically copied to `Pictures/Facelapse`.

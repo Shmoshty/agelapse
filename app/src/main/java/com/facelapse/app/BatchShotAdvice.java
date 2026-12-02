@@ -9,7 +9,7 @@ final class BatchShotAdvice {
     private static final int HISTORY_LIMIT = 20;
     private static final int STARTING_SUGGESTION = 4;
     private static final int MIN_SUGGESTION = 2;
-    private static final int MAX_SUGGESTION = 12;
+    private static final int MAX_SUGGESTION = 24;
 
     static int suggest(String saved) {
         JSONArray history = read(saved);

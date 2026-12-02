@@ -208,7 +208,8 @@ public final class FaceResearchRunner extends Instrumentation {
                 || BatchShotAdvice.suggest("[1,2]") != 4
                 || BatchShotAdvice.suggest("[1,2,2,3,9]") != 3
                 || BatchShotAdvice.suggest("[1,1,1]") != 2
-                || BatchShotAdvice.suggest("[14,14,14]") != 12) {
+                || BatchShotAdvice.suggest("[14,14,14]") != 14
+                || BatchShotAdvice.suggest("[32,32,32]") != 24) {
             throw new IOException("Unexpected batch shot suggestion");
         }
         for (int i = 0; i < 20; i++) history = BatchShotAdvice.record(history, 9);
