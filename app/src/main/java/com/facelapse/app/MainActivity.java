@@ -981,12 +981,14 @@ public final class MainActivity extends ComponentActivity {
         private final LinearLayout tiles = line();
         private final FrameLayout stage = new FrameLayout(MainActivity.this);
         private final FrameLayout faceTargets = new FrameLayout(MainActivity.this);
+        private final LinearLayout faceChoices = line();
         private final ImageView photo = new ImageView(MainActivity.this);
         private final List<ImageView> thumbs = new ArrayList<>();
         private final TextView title = text("", 18, INK);
         private final TextView hint = text("", 13, MUTED);
         private final Button cropToggle = button("Show crop", false, this::toggleCrop);
         private List<PhotoEngine.DetectedFace> faces = List.of();
+        private int activeFace = -1;
         private Bitmap source;
         private Bitmap cropped;
         private boolean showingFaces;
@@ -1013,8 +1015,14 @@ public final class MainActivity extends ComponentActivity {
             previewParams.topMargin = dp(8);
             root.addView(stage, previewParams);
 
+            LinearLayout faceControls = line();
+            android.widget.HorizontalScrollView choicesScroll = new android.widget.HorizontalScrollView(MainActivity.this);
+            choicesScroll.setHorizontalScrollBarEnabled(false);
+            choicesScroll.addView(faceChoices, new FrameLayout.LayoutParams(-2, -1));
+            faceControls.addView(choicesScroll, new LinearLayout.LayoutParams(0, -1, 1));
             cropToggle.setVisibility(View.INVISIBLE);
-            root.addView(cropToggle, new LinearLayout.LayoutParams(-1, dp(42)));
+            faceControls.addView(cropToggle, new LinearLayout.LayoutParams(-2, -1));
+            root.addView(faceControls, new LinearLayout.LayoutParams(-1, dp(44)));
             strip.setContentDescription("Slide the filmstrip to select a frame");
             strip.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
             strip.setHorizontalScrollBarEnabled(false);
@@ -1180,6 +1188,7 @@ public final class MainActivity extends ComponentActivity {
             photo.setImageDrawable(thumbs.get(index).getDrawable());
             photo.setContentDescription("Photo for " + dayLabel(frame.day()));
             faceTargets.removeAllViews();
+            faceChoices.removeAllViews();
             cropToggle.setVisibility(View.INVISIBLE);
             source = null;
             cropped = null;
@@ -1204,11 +1213,15 @@ public final class MainActivity extends ComponentActivity {
                 Bitmap fullPhoto = null;
                 try (PhotoEngine.Detector detector = PhotoEngine.detector(MainActivity.this)) {
                     detected = PhotoEngine.selectableFaces(PhotoEngine.detect(original, detector));
-                    if (detected.size() > 1 || (frame.pose() == null && !detected.isEmpty())) {
-                        fullPhoto = PhotoEngine.decode(original, 1200);
-                    }
                 } catch (Exception unavailable) {
-                    android.util.Log.w("Facelapse", "Face selection preview unavailable", unavailable);
+                    android.util.Log.w("Facelapse", "Face detection unavailable", unavailable);
+                }
+                if (frame.pose() != null || !detected.isEmpty()) {
+                    try {
+                        fullPhoto = PhotoEngine.decode(original, 1200);
+                    } catch (IOException unavailable) {
+                        android.util.Log.w("Facelapse", "Face selection preview unavailable", unavailable);
+                    }
                 }
                 Bitmap facePhoto = fullPhoto;
                 List<PhotoEngine.DetectedFace> options = detected;
@@ -1221,14 +1234,30 @@ public final class MainActivity extends ComponentActivity {
                     }
                     loading = false;
                     loadedRequest = requested;
-                    faces = options;
+                    activeFace = PhotoEngine.activeFaceIndex(frame.pose(), options);
+                    if (frame.pose() != null && activeFace < 0) {
+                        List<PhotoEngine.DetectedFace> withSavedFace = new ArrayList<>(options);
+                        activeFace = withSavedFace.size();
+                        withSavedFace.add(PhotoEngine.savedFace(frame.pose()));
+                        faces = withSavedFace;
+                    } else {
+                        faces = options;
+                    }
                     source = facePhoto;
                     showingFaces = source != null;
                     photo.setImageBitmap(showingFaces ? source : cropped);
                     cropToggle.setText("Show crop");
                     cropToggle.setVisibility(showingFaces && frame.pose() != null ? View.VISIBLE : View.INVISIBLE);
-                    hint.setText(showingFaces ? "Tap a face to use it for alignment."
-                            : "Touch and hold a frame to reorder.");
+                    if (faces.isEmpty()) {
+                        hint.setText("Centered crop · No selectable face");
+                    } else if (activeFace < 0) {
+                        hint.setText("Centered crop · Tap a face to align");
+                    } else if (faces.size() == 1) {
+                        hint.setText("Face 1 is active · No alternatives");
+                    } else {
+                        hint.setText("Face " + (activeFace + 1) + " is active · Tap another face to switch");
+                    }
+                    buildFaceChoices(frame);
                     layoutFaces();
                 });
             });
@@ -1240,6 +1269,22 @@ public final class MainActivity extends ComponentActivity {
             photo.setImageBitmap(showingFaces ? source : cropped);
             cropToggle.setText(showingFaces ? "Show crop" : "Show faces");
             layoutFaces();
+        }
+
+        private void buildFaceChoices(ProjectStore.Frame frame) {
+            faceChoices.removeAllViews();
+            for (int index = 0; index < faces.size(); index++) {
+                boolean active = index == activeFace;
+                PhotoEngine.Pose pose = faces.get(index).pose();
+                Button choice = button((active ? "✓ " : "") + "Face " + (index + 1), active, () -> {
+                    if (!active) saveFrameFace(frame, pose, MainActivity.this::showEditor);
+                });
+                choice.setSelected(active);
+                choice.setContentDescription("Face " + (index + 1) + (active ? ", active" : ", use for alignment"));
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -1);
+                params.rightMargin = dp(4);
+                faceChoices.addView(choice, params);
+            }
         }
 
         private void layoutFaces() {
@@ -1260,11 +1305,14 @@ public final class MainActivity extends ComponentActivity {
                 int right = Math.min(stage.getWidth(), Math.round(left + box[2] * width));
                 int bottom = Math.min(stage.getHeight(), Math.round(top + box[3] * height));
                 if (right <= x || bottom <= y) continue;
-                boolean active = face.pose().equals(frame.pose());
-                TextView target = text(active ? "Active" : String.valueOf(i + 1), 12, INK);
+                boolean active = i == activeFace;
+                TextView target = text(active ? "✓ " + (i + 1) : String.valueOf(i + 1), 13, INK);
                 target.setPadding(dp(5), dp(3), 0, 0);
                 target.setShadowLayer(dp(2), 0, dp(1), Color.BLACK);
-                target.setBackground(background(active ? 0x30C8D1F5 : 0x20000000, 8, active ? ACCENT : Color.WHITE));
+                GradientDrawable outline = background(active ? 0x30C8D1F5 : 0x20000000,
+                        8, active ? ACCENT : Color.WHITE);
+                outline.setStroke(dp(active ? 3 : 2), active ? ACCENT : Color.WHITE);
+                target.setBackground(outline);
                 target.setContentDescription("Face " + (i + 1) + (active ? ", active" : ", use for alignment"));
                 target.setSelected(active);
                 target.setOnClickListener(view -> {

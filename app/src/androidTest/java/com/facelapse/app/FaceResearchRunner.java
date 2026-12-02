@@ -284,7 +284,16 @@ public final class FaceResearchRunner extends Instrumentation {
         store.save(List.of(new ProjectStore.Selection(candidate, day)), count -> {});
         ProjectStore.Frame before = store.snapshot().frames().get(0);
         byte[] centered = Files.readAllBytes(store.preview(before).toPath());
-        PhotoEngine.Pose expected = selectable.get(selectable.size() - 1).pose();
+        int faceIndex = selectable.size() - 1;
+        PhotoEngine.Pose expected = selectable.get(faceIndex).pose();
+        var olderPose = new PhotoEngine.Pose(expected.leftX() + 0.002f, expected.leftY(),
+                expected.rightX() + 0.002f, expected.rightY(), 0, 0, 1, 0,
+                expected.widthOverHeight(), null);
+        if (PhotoEngine.activeFaceIndex(expected, selectable) != faceIndex
+                || PhotoEngine.activeFaceIndex(olderPose, selectable) != faceIndex
+                || PhotoEngine.activeFaceIndex(null, selectable) != -1) {
+            throw new IOException("The editor must identify both saved and legacy face choices");
+        }
         store.selectFace(before, expected);
         ProjectStore.Frame after = store.snapshot().frames().get(0);
         if (java.util.Arrays.equals(centered, Files.readAllBytes(store.preview(after).toPath()))) {

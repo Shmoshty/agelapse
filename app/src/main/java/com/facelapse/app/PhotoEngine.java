@@ -93,6 +93,39 @@ final class PhotoEngine {
                 .collect(java.util.stream.Collectors.toList());
     }
 
+    static int activeFaceIndex(Pose saved, List<DetectedFace> faces) {
+        if (saved == null) return -1;
+        float aspect = saved.widthOverHeight();
+        double span = Math.hypot((saved.rightX() - saved.leftX()) * aspect, saved.rightY() - saved.leftY());
+        double bestDistance = span * 0.35;
+        int best = -1;
+        for (int i = 0; i < faces.size(); i++) {
+            Pose candidate = faces.get(i).pose();
+            if (saved.equals(candidate)) return i;
+            double left = Math.hypot((candidate.leftX() - saved.leftX()) * aspect,
+                    candidate.leftY() - saved.leftY());
+            double right = Math.hypot((candidate.rightX() - saved.rightX()) * aspect,
+                    candidate.rightY() - saved.rightY());
+            double mean = (left + right) / 2;
+            if (mean < bestDistance) {
+                bestDistance = mean;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    // Older projects may have a saved face that the current detector misses.
+    static DetectedFace savedFace(Pose pose) {
+        float x = (pose.leftX() + pose.rightX()) / 2;
+        float y = (pose.leftY() + pose.rightY()) / 2;
+        float span = (float) Math.hypot((pose.rightX() - pose.leftX()) * pose.widthOverHeight(),
+                pose.rightY() - pose.leftY());
+        float halfWidth = span / pose.widthOverHeight();
+        return new DetectedFace(pose, new float[]{x - halfWidth, y - span * 0.75f,
+                x + halfWidth, y + span * 1.4f}, null, null);
+    }
+
     static Pose analyze(File file, Detector detector) throws Exception {
         return detect(file, detector).baselinePose();
     }
