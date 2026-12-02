@@ -6,7 +6,8 @@
     <path
         android:fillColor="@color/facelapse_icon_background"
         android:pathData="M20,0A20,20 0,1 1,20 40A20,20 0,1 1,20 0Z" />
-    <group android:translateX="-4" android:translateY="-4">
+    <group android:pivotX="24" android:pivotY="24"
+        android:scaleX="0.8" android:scaleY="0.8" android:translateX="-4" android:translateY="-4">
         <path
             android:strokeColor="@color/facelapse_icon_foreground"
             android:strokeWidth="2.6"

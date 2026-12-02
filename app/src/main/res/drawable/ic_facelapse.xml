@@ -3,7 +3,8 @@
     android:height="108dp"
     android:viewportWidth="60"
     android:viewportHeight="60">
-    <group android:translateX="6" android:translateY="6">
+    <group android:pivotX="24" android:pivotY="24"
+        android:scaleX="0.8" android:scaleY="0.8" android:translateX="6" android:translateY="6">
         <path
             android:strokeColor="@color/facelapse_icon_foreground"
             android:strokeWidth="2.6"
