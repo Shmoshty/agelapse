@@ -17,7 +17,7 @@ record TimelineFraming(int zoom, int x, int y) {
         y = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, y));
     }
 
-    void apply(Matrix transform, int width, int height) {
+    void apply(Matrix transform, float width, float height) {
         if (equals(DEFAULT)) return;
         float scale = zoom / 100f;
         transform.postScale(scale, scale, width / 2f, height / 2f);

@@ -66,7 +66,7 @@ final class ProjectStore {
     private static final DateTimeFormatter ARCHIVE_FORMAT = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss");
     private static final DateTimeFormatter EXIF_FORMAT = DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss");
 
-    final File drafts;
+    private final File drafts;
     private final File originals;
     private final File previews;
     private final AtomicFile index;
@@ -104,6 +104,16 @@ final class ProjectStore {
             }
         }
         removeUnusedFiles();
+        File[] oldDrafts = drafts.listFiles(File::isFile);
+        if (oldDrafts != null) discardDrafts(java.util.Arrays.asList(oldDrafts));
+    }
+
+    static void discardDrafts(Collection<File> files) {
+        for (File file : files) {
+            if (!file.delete() && file.exists()) {
+                android.util.Log.w("Facelapse", "Couldn’t delete camera draft " + file.getName());
+            }
+        }
     }
 
     private static File directory(File parent, String name) throws IOException {
@@ -141,37 +151,9 @@ final class ProjectStore {
         return timelineFraming;
     }
 
-    File timelinePreview(Frame frame) {
-        return preview(frame, framed ? reference : null, timelineFraming);
-    }
-
     private File preview(Frame frame, Frame baseplate) {
-        return preview(frame, baseplate, TimelineFraming.DEFAULT);
-    }
-
-    private File preview(Frame frame, Frame baseplate, TimelineFraming view) {
         String suffix = baseplate == null ? "" : "-" + baseplate.id();
-        if (!view.equals(TimelineFraming.DEFAULT)) {
-            suffix += "_crop_" + view.zoom() + "_" + view.x() + "_" + view.y();
-        }
         return new File(previews, frame.id() + suffix + ".jpg");
-    }
-
-    void setTimelineFraming(TimelineFraming view, Consumer<Integer> progress) throws Exception {
-        if (view.equals(timelineFraming)) return;
-        try {
-            if (!view.equals(TimelineFraming.DEFAULT)) {
-                int count = 0;
-                for (Frame frame : frames.values()) {
-                    savePreview(frame, framed ? reference : null, view);
-                    progress.accept(++count);
-                }
-            }
-            writeIndex(frames, reference, framed, dayStart, customOrder, view);
-            timelineFraming = view;
-        } finally {
-            removeUnusedFiles();
-        }
     }
 
     File newDraft() {
@@ -243,10 +225,10 @@ final class ProjectStore {
         try {
             int count = 0;
             for (Frame existing : frames.values()) {
-                saveTimelinePreviews(existing, frame);
+                savePreview(existing, frame);
                 progress.accept(++count);
             }
-            savePreview(frame, frame, TimelineFraming.DEFAULT);
+            savePreview(frame, frame);
             writeIndex(frames, frame, true, dayStart, customOrder);
             reference = frame;
             framed = true;
@@ -265,17 +247,12 @@ final class ProjectStore {
         }
     }
 
-    private void saveTimelinePreviews(Frame frame, Frame baseplate) throws IOException {
-        savePreview(frame, baseplate, TimelineFraming.DEFAULT);
-        if (!timelineFraming.equals(TimelineFraming.DEFAULT)) savePreview(frame, baseplate, timelineFraming);
-    }
-
-    private void savePreview(Frame frame, Frame baseplate, TimelineFraming view) throws IOException {
-        File output = preview(frame, baseplate, view);
+    private void savePreview(Frame frame, Frame baseplate) throws IOException {
+        File output = preview(frame, baseplate);
         if (output.isFile()) return;
         Bitmap bitmap = PhotoEngine.render(original(frame), frame.pose(),
                 baseplate == null ? null : baseplate.pose(), PhotoEngine.PREVIEW_WIDTH,
-                PhotoEngine.PREVIEW_HEIGHT, 2000, view);
+                PhotoEngine.PREVIEW_HEIGHT, 2000);
         AtomicFile preview = new AtomicFile(output);
         FileOutputStream stream = null;
         try {
@@ -312,7 +289,7 @@ final class ProjectStore {
                     Frame frame = new Frame(selection.day(), UUID.randomUUID().toString(),
                             photo.digest(), photo.pose());
                     Files.copy(photo.file().toPath(), original(frame).toPath());
-                    saveTimelinePreviews(frame, framed ? reference : null);
+                    savePreview(frame, framed ? reference : null);
                     updated.put(frame.day(), frame);
                     if (!customOrder.isEmpty()) {
                         int slot = previous == null ? -1 : order.indexOf(previous.id());
@@ -341,16 +318,11 @@ final class ProjectStore {
 
     private void writeIndex(Map<LocalDate, Frame> updated, Frame newReference, boolean newFramed,
                             int newStart, List<String> order) throws Exception {
-        writeIndex(updated, newReference, newFramed, newStart, order, timelineFraming);
-    }
-
-    private void writeIndex(Map<LocalDate, Frame> updated, Frame newReference, boolean newFramed,
-                            int newStart, List<String> order, TimelineFraming view) throws Exception {
         JSONArray days = new JSONArray();
         for (Frame frame : updated.values()) days.put(writeFrame(frame));
         JSONObject json = new JSONObject().put("frames", days).put("framed", newFramed)
                 .put("dayStart", newStart).put("customOrder", new JSONArray(order))
-                .put("timelineFraming", view.toJson());
+                .put("timelineFraming", timelineFraming.toJson());
         if (newReference != null) json.put("reference", writeFrame(newReference));
         FileOutputStream output = index.startWrite();
         try {
@@ -384,7 +356,6 @@ final class ProjectStore {
         }
         LinkedHashSet<String> retained = new LinkedHashSet<>();
         for (Frame frame : keep.values()) retained.add(preview(frame).getName());
-        for (Frame frame : frames.values()) retained.add(timelinePreview(frame).getName());
         File[] thumbnails = previews.listFiles();
         if (thumbnails != null) {
             for (File file : thumbnails) if (!retained.contains(file.getName())) file.delete();

@@ -1,0 +1,8 @@
+<resources>
+    <string name="compare_opacity">Opacity · %1$d%%</string>
+    <string name="timeline_zoom">Zoom · %1$d%%</string>
+    <string name="timeline_speed">Speed · %1$d photos/s</string>
+    <string name="timeline_aspect">Aspect ratio · %1$s</string>
+    <string name="timeline_horizontal">Horizontal · %1$d%%</string>
+    <string name="timeline_vertical">Vertical · %1$d%%</string>
+</resources>

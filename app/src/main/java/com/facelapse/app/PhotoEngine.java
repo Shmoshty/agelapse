@@ -171,8 +171,16 @@ final class PhotoEngine {
         }
     }
 
-    static Detector detector(Context context) throws IOException {
-        if (java.util.Arrays.asList(context.getAssets().list("")).contains(HermesAlignment.MODEL)) {
+    static boolean usesHermes(Context context) {
+        try {
+            return java.util.Arrays.asList(context.getAssets().list("")).contains(HermesAlignment.MODEL);
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    static Detector detector(Context context) {
+        if (usesHermes(context)) {
             return new Detector(null, HermesAlignment.detector(context));
         }
         return new Detector(FaceDetection.getClient(new FaceDetectorOptions.Builder()
@@ -281,16 +289,44 @@ final class PhotoEngine {
     }
 
     static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit) throws IOException {
-        return render(file, pose, target, width, height, decodeLimit, TimelineFraming.DEFAULT);
-    }
-
-    static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit,
-                         TimelineFraming framing) throws IOException {
         Bitmap source = decode(file, decodeLimit);
         try {
             Matrix alignment = transform(pose, target, source.getWidth(), source.getHeight(), width, height);
-            framing.apply(alignment, width, height);
             return render(source, alignment, width, height);
+        } finally {
+            source.recycle();
+        }
+    }
+
+    static Bitmap renderTimeline(File file, Pose pose, Pose target, TimelinePresentation presentation,
+                                 int decodeLimit) throws IOException {
+        Bitmap source = decode(file, decodeLimit);
+        int width = presentation.framing().width;
+        int height = presentation.framing().height;
+        Bitmap result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(result);
+            canvas.drawColor(Color.BLACK);
+            Matrix alignment = transform(pose, target, source.getWidth(), source.getHeight(),
+                    PREVIEW_WIDTH, PREVIEW_HEIGHT);
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+            Bitmap backdrop = PhotoBackdrop.create(source, alignment, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+            Matrix framing = new Matrix();
+            try {
+                PhotoBackdrop.draw(canvas, backdrop, width, height, framing, paint);
+            } finally {
+                backdrop.recycle();
+            }
+            presentation.mapAlignedFrame(framing, PREVIEW_WIDTH, PREVIEW_HEIGHT, width, height);
+            android.graphics.RectF alignedArea = new android.graphics.RectF(0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+            framing.mapRect(alignedArea);
+            canvas.clipRect(alignedArea);
+            alignment.postConcat(framing);
+            canvas.drawBitmap(source, alignment, paint);
+            return result;
+        } catch (RuntimeException error) {
+            result.recycle();
+            throw error;
         } finally {
             source.recycle();
         }
@@ -334,6 +370,13 @@ final class PhotoEngine {
             alignment.postScale(zoom, zoom, pivot[0], pivot[1]);
         }
         return zoom;
+    }
+
+    static float[] alignedCorners(Pose pose, Pose target, int width, int height) {
+        float sourceWidth = pose.widthOverHeight;
+        float[] corners = {0, 0, sourceWidth, 0, sourceWidth, 1, 0, 1};
+        transform(pose, target, sourceWidth, 1, width, height).mapPoints(corners);
+        return corners;
     }
 
     static float[] targetEyes(Pose target, int width, int height) {

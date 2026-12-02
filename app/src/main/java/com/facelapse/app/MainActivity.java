@@ -21,7 +21,6 @@ import android.view.Gravity;
 import android.view.Surface;
 import android.view.View;
 import android.view.WindowInsets;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -29,7 +28,6 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Spinner;
 import android.widget.TextView;
 
 import androidx.activity.ComponentActivity;
@@ -98,13 +96,18 @@ public final class MainActivity extends ComponentActivity {
     private TextView photoCount;
     private ImageView batchThumb;
     private List<PhotoEngine.Choice> choices = List.of();
-    private PhotoEngine.Choice savedChoice;
     private boolean confirmBatchWinner;
 
     private List<ProjectStore.Frame> frames = List.of();
     private int selected;
     private boolean playing;
-    private ImageView timelinePhoto;
+    private int playbackStartFrame;
+    private long playbackStartTime;
+    private TimelinePresentation presentation = TimelinePresentation.DEFAULT;
+    private boolean customizeOpen;
+    private boolean showFramingGrid;
+    private View customization;
+    private TimelinePreview timelinePhoto;
     private TextView timelineDate;
     private TextView timelineCounter;
     private SeekBar scrub;
@@ -137,7 +140,9 @@ public final class MainActivity extends ComponentActivity {
                 else loadBaseplate(uri);
             });
 
-    private record ExportSpec(LocalDate from, LocalDate through, VideoExporter.Framing framing, int speed) {}
+    private record BatchSave(ProjectStore.Snapshot snapshot, boolean gallerySaved) {}
+
+    private record ExportSpec(LocalDate from, LocalDate through, TimelinePresentation presentation) {}
 
     private final ActivityResultLauncher<String> cameraPermission =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), allowed -> {
@@ -173,22 +178,34 @@ public final class MainActivity extends ComponentActivity {
     private final Runnable playback = new Runnable() {
         @Override public void run() {
             if (!playing || !screen.equals("timeline")) return;
-            if (selected + 1 >= frames.size()) {
-                stopPlayback();
-                return;
-            }
-            selectFrame(selected + 1);
-            main.postDelayed(this, 167);
+            long elapsed = android.os.SystemClock.uptimeMillis() - playbackStartTime;
+            long advance = elapsed * presentation.speed() / 1000;
+            int position = (int) Math.min(frames.size() - 1, playbackStartFrame + advance);
+            if (position != selected) selectFrame(position);
+            if (position == frames.size() - 1) stopPlayback();
+            else scheduleNextFrame();
         }
     };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        var preferences = getPreferences(MODE_PRIVATE);
+        presentation = new TimelinePresentation(
+                TimelinePresentation.readFraming(preferences.getString("timelineFraming", null)),
+                preferences.getInt("timelineSpeed", TimelinePresentation.DEFAULT.speed()),
+                new TimelineFraming(preferences.getInt("timelineZoom", TimelineFraming.DEFAULT.zoom()),
+                        preferences.getInt("timelineX", 0), preferences.getInt("timelineY", 0)));
+        if (state != null) {
+            customizeOpen = state.getBoolean("customizeOpen");
+            showFramingGrid = state.getBoolean("showFramingGrid");
+        }
         if (state != null && state.containsKey("exportFrom")) {
             pendingExport = new ExportSpec(LocalDate.parse(state.getString("exportFrom")),
                     LocalDate.parse(state.getString("exportThrough")),
-                    VideoExporter.Framing.valueOf(state.getString("exportFraming")),
-                    state.getInt("exportSpeed"));
+                    new TimelinePresentation(TimelinePresentation.readFraming(state.getString("exportFraming")),
+                            state.getInt("exportSpeed", 6),
+                            new TimelineFraming(state.getInt("exportZoom", 100),
+                                    state.getInt("exportX"), state.getInt("exportY"))));
         }
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -197,10 +214,7 @@ public final class MainActivity extends ComponentActivity {
                 switch (screen) {
                     case "camera" -> leaveCamera();
                     case "saved" -> showTimeline();
-                    case "choices" -> {
-                        if (savedChoice == null) showCamera(null);
-                        else showSaved();
-                    }
+                    case "choices" -> showCamera(null);
                     case "importReview", "importSummary" -> new AlertDialog.Builder(MainActivity.this)
                             .setTitle("Cancel this import?")
                             .setMessage("Your existing timeline will stay as it is.")
@@ -210,7 +224,11 @@ public final class MainActivity extends ComponentActivity {
                                 showTimeline();
                             }).show();
                     case "baseplate" -> showSettings();
-                    case "export", "settings", "editor", "framing" -> showTimeline();
+                    case "export", "settings", "editor", "compare" -> showTimeline();
+                    case "timeline" -> {
+                        if (customizeOpen && customization != null) setCustomizationVisible(false);
+                        else finish();
+                    }
                     default -> finish();
                 }
             }
@@ -222,6 +240,11 @@ public final class MainActivity extends ComponentActivity {
                     return loaded.snapshot();
                 }, loaded -> {
                     snapshot = loaded;
+                    if (!preferences.contains("timelineZoom") && !store.timelineFraming().equals(TimelineFraming.DEFAULT)) {
+                        presentation = new TimelinePresentation(presentation.framing(), presentation.speed(),
+                                store.timelineFraming());
+                        savePresentation();
+                    }
                     selected = Math.max(0, snapshot.frames().size() - 1);
                     if (pendingBaseplate != null) {
                         Uri uri = pendingBaseplate;
@@ -241,11 +264,16 @@ public final class MainActivity extends ComponentActivity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        state.putBoolean("customizeOpen", customizeOpen);
+        state.putBoolean("showFramingGrid", showFramingGrid);
         if (pendingExport != null) {
             state.putString("exportFrom", pendingExport.from().toString());
             state.putString("exportThrough", pendingExport.through().toString());
-            state.putString("exportFraming", pendingExport.framing().name());
-            state.putInt("exportSpeed", pendingExport.speed());
+            state.putString("exportFraming", pendingExport.presentation().framing().name());
+            state.putInt("exportSpeed", pendingExport.presentation().speed());
+            state.putInt("exportZoom", pendingExport.presentation().zoom());
+            state.putInt("exportX", pendingExport.presentation().crop().x());
+            state.putInt("exportY", pendingExport.presentation().crop().y());
         }
     }
 
@@ -258,6 +286,7 @@ public final class MainActivity extends ComponentActivity {
         }
         frames = snapshot.frames();
         page("timeline");
+        customization = null;
         bar("Facelapse", null, frames.isEmpty() ? null : "Export", this::showExport);
         if (notice != null || store.canUndo()) {
             LinearLayout statusBar = line();
@@ -290,8 +319,8 @@ public final class MainActivity extends ComponentActivity {
             FrameLayout imageCard = new FrameLayout(this);
             imageCard.setBackground(background(PANEL, 24, BORDER));
             imageCard.setClipToOutline(true);
-            timelinePhoto = new ImageView(this);
-            timelinePhoto.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            timelinePhoto = new TimelinePreview(this);
+            timelinePhoto.setPresentation(presentation);
             timelinePhoto.setContentDescription("Aligned timeline photo");
             imageCard.addView(timelinePhoto, new FrameLayout.LayoutParams(-1, -1));
             root.addView(imageCard, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -333,196 +362,184 @@ public final class MainActivity extends ComponentActivity {
             options.setContentDescription("Photo options");
             controls.addView(options, new LinearLayout.LayoutParams(dp(44), dp(46)));
             root.addView(controls);
+            ScrollView controlsScroll = new ScrollView(this);
+            controlsScroll.addView(timelineCustomization());
+            customization = controlsScroll;
+            root.addView(customization, new LinearLayout.LayoutParams(-1, dp(234)));
+            setCustomizationVisible(customizeOpen);
             selectFrame(Math.max(0, Math.min(selected, frames.size() - 1)));
         }
 
         addButton("Shoot batch", true, this::startBatch, 14);
         LinearLayout actions = line();
         addAction(actions, "Import photos", this::pickDocuments);
-        if (!frames.isEmpty()) {
-            addAction(actions, "Edit timeline", this::openEditor);
-            addAction(actions, "Framing", () -> new FramingEditor().show());
-        }
+        if (!frames.isEmpty()) addAction(actions, "Edit timeline", this::openEditor);
+        if (frames.size() > 1) addAction(actions, "Compare", this::showCompare);
         LinearLayout.LayoutParams controls = new LinearLayout.LayoutParams(-1, -2);
         controls.topMargin = dp(8);
         root.addView(actions, controls);
     }
 
-    private final class FramingEditor {
-        private final int generation = pageGeneration + 1;
-        private final List<ProjectStore.Frame> available = snapshot.frames();
-        private final PhotoEngine.Pose target = store.alignment();
-        private final TimelineFraming saved = store.timelineFraming();
-        private ImageView preview;
-        private SeekBar zoom;
-        private SeekBar horizontal;
-        private SeekBar vertical;
-        private SeekBar sample;
-        private int previewRequest;
-        private final Runnable draw = this::renderPreview;
-
-        void show() {
-            page("framing");
-            bar("Timeline framing", MainActivity.this::showTimeline, null, null);
-            FrameLayout holder = new FrameLayout(MainActivity.this);
-            holder.setBackground(background(PANEL, 20, BORDER));
-            holder.setClipToOutline(true);
-            preview = imagePanel();
-            holder.addView(preview, new FrameLayout.LayoutParams(-1, -1));
-            FramingGrid grid = new FramingGrid();
-            holder.addView(grid, new FrameLayout.LayoutParams(-1, -1));
-            root.addView(holder, new LinearLayout.LayoutParams(-1, 0, 1));
-
-            ScrollView controls = new ScrollView(MainActivity.this);
-            LinearLayout sliders = column();
-            controls.addView(sliders);
-            sample = slider(sliders, "Preview frame", 0, available.size() - 1, selected,
-                    index -> dayLabel(available.get(index).day()));
-            sample.setEnabled(available.size() > 1);
-            zoom = slider(sliders, "Zoom", TimelineFraming.MIN_ZOOM, TimelineFraming.MAX_ZOOM,
-                    saved.zoom(), value -> value + "%");
-            horizontal = slider(sliders, "Horizontal offset", -TimelineFraming.MAX_SHIFT,
-                    TimelineFraming.MAX_SHIFT, saved.x(), value -> value + "%");
-            vertical = slider(sliders, "Vertical offset", -TimelineFraming.MAX_SHIFT,
-                    TimelineFraming.MAX_SHIFT, saved.y(), value -> value + "%");
-            root.addView(controls, new LinearLayout.LayoutParams(-1, dp(224)));
-
-            LinearLayout tools = line();
-            addAction(tools, "Reset framing", () -> {
-                zoom.setProgress(TimelineFraming.DEFAULT.zoom() - TimelineFraming.MIN_ZOOM);
-                horizontal.setProgress(TimelineFraming.MAX_SHIFT);
-                vertical.setProgress(TimelineFraming.MAX_SHIFT);
-            });
-            Button guides = button("Show grid", false, () -> {});
-            guides.setOnClickListener(view -> {
-                boolean show = grid.getVisibility() != View.VISIBLE;
-                grid.setVisibility(show ? View.VISIBLE : View.GONE);
-                guides.setText(show ? "Hide grid" : "Show grid");
-            });
-            LinearLayout.LayoutParams guideParams = new LinearLayout.LayoutParams(0, dp(50), 1);
-            guideParams.leftMargin = dp(8);
-            tools.addView(guides, guideParams);
-            root.addView(tools);
-            addButton("Apply to timeline", true, () -> {
-                TimelineFraming view = framing();
-                run("Applying framing", "Preparing timeline previews…", () -> {
-                    store.setTimelineFraming(view, count ->
-                            progress("Prepared " + count + " of " + available.size() + " photos…"));
-                    return store.snapshot();
-                }, updated -> {
-                    snapshot = updated;
-                    thumbnails.evictAll();
-                    notice = "Timeline framing updated";
-                    showTimeline();
-                });
-            }, 8);
-            schedulePreview();
-        }
-
-        private SeekBar slider(LinearLayout sliders, String label, int min, int max, int value,
-                               java.util.function.IntFunction<String> format) {
-            LinearLayout row = line();
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            TextView caption = text(label, 13, INK);
-            row.addView(caption, new LinearLayout.LayoutParams(dp(106), -2));
-            SeekBar control = new SeekBar(MainActivity.this);
-            control.setContentDescription(label);
-            control.setMax(max - min);
-            control.setProgress(value - min);
-            control.setProgressTintList(ColorStateList.valueOf(ACCENT));
-            control.setThumbTintList(ColorStateList.valueOf(ACCENT));
-            row.addView(control, new LinearLayout.LayoutParams(0, dp(52), 1));
-            TextView readout = text(format.apply(value), 13, MUTED);
-            readout.setGravity(Gravity.END);
-            row.addView(readout, new LinearLayout.LayoutParams(dp(88), -2));
-            control.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                @Override public void onStartTrackingTouch(SeekBar bar) {}
-                @Override public void onStopTrackingTouch(SeekBar bar) {}
-                @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                    readout.setText(format.apply(progress + min));
-                    schedulePreview();
-                }
-            });
-            sliders.addView(row);
-            return control;
-        }
-
-        private TimelineFraming framing() {
-            return new TimelineFraming(zoom.getProgress() + TimelineFraming.MIN_ZOOM,
-                    horizontal.getProgress() - TimelineFraming.MAX_SHIFT,
-                    vertical.getProgress() - TimelineFraming.MAX_SHIFT);
-        }
-
-        private void schedulePreview() {
-            previewRequest++;
-            main.removeCallbacks(draw);
-            main.postDelayed(draw, 50);
-        }
-
-        private void renderPreview() {
-            if (pageGeneration != generation || isDestroyed()) return;
-            int request = previewRequest;
-            ProjectStore.Frame frame = available.get(sample.getProgress());
-            TimelineFraming view = framing();
-            File original = store.original(frame);
-            worker.execute(() -> {
-                try {
-                    Bitmap bitmap = PhotoEngine.render(original, frame.pose(), target, 405, 540, 2000, view);
-                    main.post(() -> {
-                        if (pageGeneration == generation && !isDestroyed() && request == previewRequest) {
-                            preview.setImageBitmap(bitmap);
-                            preview.setContentDescription("Framing preview for " + dayLabel(frame.day()));
-                        } else bitmap.recycle();
-                    });
-                } catch (IOException unreadable) {
-                    android.util.Log.w("Facelapse", "Framing preview unavailable", unreadable);
-                }
+    private void showMainMenu(View anchor) {
+        android.widget.PopupMenu menu = new android.widget.PopupMenu(this, anchor);
+        if (customization != null) {
+            String label = customizeOpen ? "Hide timeline controls" : "Customize timeline";
+            menu.getMenu().add(label).setOnMenuItemClickListener(item -> {
+                setCustomizationVisible(!customizeOpen);
+                return true;
             });
         }
+        menu.getMenu().add("Settings").setOnMenuItemClickListener(item -> {
+            showSettings();
+            return true;
+        });
+        menu.show();
     }
 
-    private final class FramingGrid extends View {
-        private final Paint lines = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private void setCustomizationVisible(boolean visible) {
+        customizeOpen = visible;
+        customization.setVisibility(visible ? View.VISIBLE : View.GONE);
+        timelinePhoto.setShowGrid(visible && showFramingGrid);
+    }
 
-        FramingGrid() {
-            super(MainActivity.this);
-            setVisibility(View.GONE);
-            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            lines.setColor(0xAAFFFFFF);
-            lines.setStrokeWidth(dp(1));
-        }
+    private LinearLayout timelineCustomization() {
+        LinearLayout panel = column();
+        panel.setBackground(background(PANEL, 16, BORDER));
+        panel.setPadding(dp(10), dp(4), dp(10), dp(4));
 
-        @Override protected void onDraw(Canvas canvas) {
-            float width = Math.min(getWidth(), getHeight() * 0.75f);
-            float height = width / 0.75f;
-            float left = (getWidth() - width) / 2;
-            float top = (getHeight() - height) / 2;
-            for (int i = 1; i < 3; i++) {
-                float x = left + width * i / 3;
-                float y = top + height * i / 3;
-                canvas.drawLine(x, top, x, top + height, lines);
-                canvas.drawLine(left, y, left + width, y, lines);
+        Button aspect = button(aspectLabel(), false, () -> {});
+        aspect.setOnClickListener(anchor -> {
+            android.widget.PopupMenu menu = new android.widget.PopupMenu(this, anchor);
+            for (VideoExporter.Framing framing : VideoExporter.Framing.values()) {
+                menu.getMenu().add(framing.label).setOnMenuItemClickListener(item -> {
+                    applyPresentation(new TimelinePresentation(framing, presentation.speed(), presentation.crop()));
+                    aspect.setText(aspectLabel());
+                    return true;
+                });
             }
-        }
+            menu.show();
+        });
+        panel.addView(aspect, new LinearLayout.LayoutParams(-1, dp(40)));
+
+        TextView zoom = text(getString(R.string.timeline_zoom, presentation.zoom()), 14, INK);
+        SeekBar zoomSlider = addTimelineSlider(panel, zoom, "Timeline zoom", TimelineFraming.MIN_ZOOM,
+                TimelineFraming.MAX_ZOOM, presentation.zoom(), value -> {
+                    applyCrop(new TimelineFraming(value, presentation.crop().x(), presentation.crop().y()));
+                    zoom.setText(getString(R.string.timeline_zoom, value));
+                });
+        TextView horizontal = text(offsetLabel(true, presentation.crop().x()), 14, INK);
+        SeekBar xSlider = addTimelineSlider(panel, horizontal, "Horizontal offset", -TimelineFraming.MAX_SHIFT,
+                TimelineFraming.MAX_SHIFT, presentation.crop().x(), value -> {
+                    applyCrop(new TimelineFraming(presentation.zoom(), value, presentation.crop().y()));
+                    horizontal.setText(offsetLabel(true, value));
+                });
+        TextView vertical = text(offsetLabel(false, presentation.crop().y()), 14, INK);
+        SeekBar ySlider = addTimelineSlider(panel, vertical, "Vertical offset", -TimelineFraming.MAX_SHIFT,
+                TimelineFraming.MAX_SHIFT, presentation.crop().y(), value -> {
+                    applyCrop(new TimelineFraming(presentation.zoom(), presentation.crop().x(), value));
+                    vertical.setText(offsetLabel(false, value));
+                });
+        TextView speed = text(getString(R.string.timeline_speed, presentation.speed()), 14, INK);
+        addTimelineSlider(panel, speed, "Timeline playback speed", TimelinePresentation.MIN_SPEED,
+                TimelinePresentation.MAX_SPEED, presentation.speed(), value -> {
+                    applyPresentation(new TimelinePresentation(presentation.framing(), value, presentation.crop()));
+                    speed.setText(getString(R.string.timeline_speed, value));
+                });
+        LinearLayout options = line();
+        addAction(options, "Reset crop", () -> {
+            applyCrop(TimelineFraming.DEFAULT);
+            zoomSlider.setProgress(TimelineFraming.DEFAULT.zoom() - TimelineFraming.MIN_ZOOM);
+            xSlider.setProgress(TimelineFraming.MAX_SHIFT);
+            ySlider.setProgress(TimelineFraming.MAX_SHIFT);
+            zoom.setText(getString(R.string.timeline_zoom, presentation.zoom()));
+            horizontal.setText(offsetLabel(true, 0));
+            vertical.setText(offsetLabel(false, 0));
+        });
+        addAction(options, showFramingGrid ? "Hide grid" : "Show grid", () -> {
+            showFramingGrid = !showFramingGrid;
+            timelinePhoto.setShowGrid(showFramingGrid);
+            ((Button) options.getChildAt(1)).setText(showFramingGrid ? "Hide grid" : "Show grid");
+        });
+        panel.addView(options);
+        return panel;
+    }
+
+    private String aspectLabel() {
+        return getString(R.string.timeline_aspect, presentation.framing().label);
+    }
+
+    private String offsetLabel(boolean horizontal, int value) {
+        return getString(horizontal ? R.string.timeline_horizontal : R.string.timeline_vertical, value);
+    }
+
+    private void applyCrop(TimelineFraming crop) {
+        applyPresentation(new TimelinePresentation(presentation.framing(), presentation.speed(), crop));
+    }
+
+    private SeekBar addTimelineSlider(LinearLayout panel, TextView label, String description, int min, int max,
+                                   int initial, java.util.function.IntConsumer change) {
+        LinearLayout row = line();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(label, new LinearLayout.LayoutParams(dp(132), -2));
+        SeekBar slider = new SeekBar(this);
+        slider.setMax(max - min);
+        slider.setProgress(initial - min);
+        slider.setContentDescription(description);
+        slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                if (fromUser) change.accept(value + min);
+            }
+        });
+        row.addView(slider, new LinearLayout.LayoutParams(0, dp(42), 1));
+        panel.addView(row);
+        return slider;
+    }
+
+    private void applyPresentation(TimelinePresentation updated) {
+        boolean speedChanged = presentation.speed() != updated.speed();
+        presentation = updated;
+        timelinePhoto.setPresentation(updated);
+        savePresentation();
+        if (playing && speedChanged) restartPlaybackClock();
+    }
+
+    private void savePresentation() {
+        getPreferences(MODE_PRIVATE).edit().putString("timelineFraming", presentation.framing().name())
+                .putInt("timelineZoom", presentation.zoom()).putInt("timelineSpeed", presentation.speed())
+                .putInt("timelineX", presentation.crop().x()).putInt("timelineY", presentation.crop().y()).apply();
     }
 
     private void selectFrame(int position) {
         selected = position;
         ProjectStore.Frame frame = frames.get(position);
-        File previewFile = store.timelinePreview(frame);
-        Bitmap bitmap = thumbnails.get(previewFile.getName());
-        if (bitmap == null) {
-            bitmap = android.graphics.BitmapFactory.decodeFile(previewFile.getAbsolutePath());
-            if (bitmap != null) thumbnails.put(previewFile.getName(), bitmap);
-        }
-        timelinePhoto.setImageBitmap(bitmap);
+        timelinePhoto.setPhoto(loadPreview(frame), frame.pose(), store.alignment());
         timelineDate.setText(dayLabel(frame.day()));
         timelineCounter.setText((position + 1) + " / " + frames.size());
         timelinePhoto.setContentDescription("Aligned photo from " + dayLabel(frame.day()));
         scrub.setProgress(position);
     }
 
+    private Bitmap loadPreview(ProjectStore.Frame frame) {
+        File previewFile = store.preview(frame);
+        Bitmap bitmap = thumbnails.get(previewFile.getName());
+        if (bitmap == null) {
+            bitmap = android.graphics.BitmapFactory.decodeFile(previewFile.getAbsolutePath());
+            if (bitmap != null) thumbnails.put(previewFile.getName(), bitmap);
+        }
+        return bitmap;
+    }
+
     private void jumpToDate(LocalDate day) {
+        int nearest = nearestDate(day);
+        if (nearest >= 0) selectFrame(nearest);
+        else message("These photos are in an undated sequence. Use the timeline slider to browse them.");
+    }
+
+    private int nearestDate(LocalDate day) {
         int nearest = -1;
         long distance = Long.MAX_VALUE;
         for (int i = 0; i < frames.size(); i++) {
@@ -534,8 +551,181 @@ public final class MainActivity extends ComponentActivity {
                 distance = delta;
             }
         }
-        if (nearest >= 0) selectFrame(nearest);
-        else message("These photos are in an undated sequence. Use the timeline slider to browse them.");
+        return nearest;
+    }
+
+    private void showCompare() {
+        if (frames.size() < 2) return;
+        page("compare");
+        new CompareScreen().show();
+    }
+
+    private final class CompareScreen {
+        private final int generation = pageGeneration;
+        private final FrameLayout stage = new FrameLayout(MainActivity.this);
+        private final CompareFrame first = new CompareFrame("First photo");
+        private final CompareFrame second = new CompareFrame("Second photo");
+        private LinearLayout overlayControls;
+        private Button sideBySide;
+        private Button overlay;
+        private int opacity = 50;
+
+        void show() {
+            bar("Compare", MainActivity.this::showTimeline, "Swap", this::swap);
+            LinearLayout modes = line();
+            sideBySide = button("Side by side", false, () -> setMode(false));
+            overlay = button("Overlay", false, () -> setMode(true));
+            modes.addView(sideBySide, new LinearLayout.LayoutParams(0, dp(46), 1));
+            LinearLayout.LayoutParams overlayParams = new LinearLayout.LayoutParams(0, dp(46), 1);
+            overlayParams.leftMargin = dp(8);
+            modes.addView(overlay, overlayParams);
+            root.addView(modes);
+
+            stage.setBackground(background(PANEL, 20, BORDER));
+            stage.setClipToOutline(true);
+            LinearLayout.LayoutParams stageParams = new LinearLayout.LayoutParams(-1, 0, 1);
+            stageParams.topMargin = dp(8);
+            root.addView(stage, stageParams);
+
+            overlayControls = line();
+            overlayControls.setGravity(Gravity.CENTER_VERTICAL);
+            TextView opacityLabel = text(getString(R.string.compare_opacity, opacity), 14, MUTED);
+            overlayControls.addView(opacityLabel);
+            SeekBar alpha = comparisonSlider(100, "Second photo opacity", value -> {
+                opacity = value;
+                opacityLabel.setText(getString(R.string.compare_opacity, value));
+                second.image.setAlpha(value / 100f);
+            });
+            alpha.setProgress(opacity);
+            overlayControls.addView(alpha, new LinearLayout.LayoutParams(0, dp(46), 1));
+            root.addView(overlayControls);
+            root.addView(first.controls());
+            root.addView(second.controls());
+
+            first.select(selected == 0 ? frames.size() - 1 : 0);
+            second.select(selected);
+            setMode(false);
+        }
+
+        private void setMode(boolean useOverlay) {
+            if (first.image.getParent() instanceof android.view.ViewGroup parent) parent.removeView(first.image);
+            if (second.image.getParent() instanceof android.view.ViewGroup parent) parent.removeView(second.image);
+            stage.removeAllViews();
+            styleMode(sideBySide, !useOverlay);
+            styleMode(overlay, useOverlay);
+            overlayControls.setVisibility(useOverlay ? View.VISIBLE : View.GONE);
+            second.image.setAlpha(useOverlay ? opacity / 100f : 1f);
+            if (useOverlay) {
+                stage.addView(first.image, new FrameLayout.LayoutParams(-1, -1));
+                stage.addView(second.image, new FrameLayout.LayoutParams(-1, -1));
+            } else {
+                LinearLayout columns = line();
+                columns.addView(first.image, new LinearLayout.LayoutParams(0, -1, 1));
+                LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -1, 1);
+                right.leftMargin = dp(3);
+                columns.addView(second.image, right);
+                stage.addView(columns, new FrameLayout.LayoutParams(-1, -1));
+            }
+        }
+
+        private void styleMode(Button control, boolean active) {
+            control.setSelected(active);
+            control.setBackground(buttonBackground(active, 16));
+            control.setTextColor(active ? DARK_INK : INK);
+        }
+
+        private void swap() {
+            int before = first.position;
+            first.select(second.position);
+            second.select(before);
+        }
+
+        private SeekBar comparisonSlider(int max, String label, java.util.function.IntConsumer select) {
+            SeekBar slider = new SeekBar(MainActivity.this);
+            slider.setMax(max);
+            slider.setContentDescription(label);
+            slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+            slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onStartTrackingTouch(SeekBar bar) {}
+                @Override public void onStopTrackingTouch(SeekBar bar) {}
+                @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                    if (fromUser) select.accept(value);
+                }
+            });
+            return slider;
+        }
+
+        private final class CompareFrame {
+            private final ImageView image = new ImageView(MainActivity.this);
+            private final String label;
+            private Button date;
+            private SeekBar slider;
+            private Button previous;
+            private Button next;
+            private int position;
+            private boolean loading;
+
+            CompareFrame(String label) {
+                this.label = label;
+                image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            }
+
+            LinearLayout controls() {
+                LinearLayout panel = column();
+                LinearLayout row = line();
+                date = button(label, false, () -> pickDate(frames.get(position).day(), day -> {
+                    int target = nearestDate(day);
+                    if (target >= 0) select(target);
+                    else message("Use the sliders to browse undated photos.");
+                }));
+                previous = button("‹", false, () -> select(position - 1));
+                previous.setContentDescription("Previous " + label.toLowerCase(java.util.Locale.ROOT));
+                next = button("›", false, () -> select(position + 1));
+                next.setContentDescription("Next " + label.toLowerCase(java.util.Locale.ROOT));
+                row.addView(previous, new LinearLayout.LayoutParams(dp(46), dp(42)));
+                LinearLayout.LayoutParams dateParams = new LinearLayout.LayoutParams(0, dp(42), 1);
+                dateParams.setMargins(dp(4), 0, dp(4), 0);
+                row.addView(date, dateParams);
+                row.addView(next, new LinearLayout.LayoutParams(dp(46), dp(42)));
+                panel.addView(row);
+                slider = comparisonSlider(frames.size() - 1, "Scrub " + label.toLowerCase(java.util.Locale.ROOT),
+                        this::select);
+                panel.addView(slider, new LinearLayout.LayoutParams(-1, dp(36)));
+                panel.setPadding(0, dp(6), 0, 0);
+                return panel;
+            }
+
+            void select(int index) {
+                position = Math.max(0, Math.min(index, frames.size() - 1));
+                String day = dayLabel(frames.get(position).day());
+                date.setText(label + " · " + day);
+                date.setContentDescription("Choose date for " + label.toLowerCase(java.util.Locale.ROOT) + ", " + day);
+                previous.setEnabled(position > 0);
+                next.setEnabled(position + 1 < frames.size());
+                slider.setProgress(position);
+                if (!loading) load();
+            }
+
+            private void load() {
+                loading = true;
+                int requested = position;
+                ProjectStore.Frame frame = frames.get(requested);
+                worker.execute(() -> {
+                    Bitmap bitmap = loadPreview(frame);
+                    main.post(() -> {
+                        if (isDestroyed() || pageGeneration != generation) return;
+                        loading = false;
+                        if (requested != position) {
+                            load();
+                        } else {
+                            image.setImageBitmap(bitmap);
+                            image.setContentDescription(label + " · " + dayLabel(frame.day()));
+                        }
+                    });
+                });
+            }
+        }
     }
 
     private void togglePlayback() {
@@ -546,7 +736,20 @@ public final class MainActivity extends ComponentActivity {
         if (selected == frames.size() - 1) selectFrame(0);
         playing = true;
         playButton.setText("Pause");
-        main.postDelayed(playback, 167);
+        restartPlaybackClock();
+    }
+
+    private void restartPlaybackClock() {
+        main.removeCallbacks(playback);
+        playbackStartFrame = selected;
+        playbackStartTime = android.os.SystemClock.uptimeMillis();
+        scheduleNextFrame();
+    }
+
+    private void scheduleNextFrame() {
+        long offset = (selected - playbackStartFrame + 1L) * 1000;
+        long nextAt = playbackStartTime + (offset + presentation.speed() - 1) / presentation.speed();
+        main.postAtTime(playback, nextAt);
     }
 
     private void stopPlayback() {
@@ -888,6 +1091,8 @@ public final class MainActivity extends ComponentActivity {
         batchThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
         batchThumb.setBackground(background(PANEL, 12, BORDER));
         batchThumb.setClipToOutline(true);
+        batchThumb.setContentDescription("Review shots");
+        batchThumb.setOnClickListener(view -> chooseBatchWinner(true));
         updateBatchThumb();
         controls.addView(batchThumb, new LinearLayout.LayoutParams(dp(52), dp(52)));
 
@@ -909,7 +1114,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams captureParams = new LinearLayout.LayoutParams(-1, -2);
         captureParams.topMargin = dp(10);
         root.addView(controls, captureParams);
-        finish = addButton("Finish batch", true, this::chooseBatchWinner, 10);
+        finish = addButton("Finish batch", true, () -> chooseBatchWinner(false), 10);
         finish.setEnabled(!batch.isEmpty());
         bindCamera(preview);
     }
@@ -976,6 +1181,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void updateBatchThumb() {
+        batchThumb.setEnabled(!batch.isEmpty());
         if (batch.isEmpty()) return;
         try {
             batchThumb.setImageBitmap(PhotoEngine.decode(batch.get(batch.size() - 1), 160));
@@ -998,7 +1204,7 @@ public final class MainActivity extends ComponentActivity {
                 }).show();
     }
 
-    private void chooseBatchWinner() {
+    private void chooseBatchWinner(boolean review) {
         if (batch.isEmpty() || shooting) return;
         List<File> submitted = List.copyOf(batch);
         PhotoEngine.Pose reference = snapshot.reference() == null ? null : snapshot.reference().pose();
@@ -1023,7 +1229,8 @@ public final class MainActivity extends ComponentActivity {
             choices = ranked;
             PhotoEngine.Choice best = ranked.get(0);
             confirmBatchWinner = ranked.size() > 1 && PhotoEngine.needsWinnerConfirmation(best, ranked.get(1));
-            if (best.cue() == null && !confirmBatchWinner) saveChoice(best);
+            if (review) showChoices(null);
+            else if (best.cue() == null && !confirmBatchWinner) saveChoice(best);
             else showChoices(best.cue());
         }, error -> {
             showCamera(null);
@@ -1033,23 +1240,36 @@ public final class MainActivity extends ComponentActivity {
 
     private void saveChoice(PhotoEngine.Choice choice) {
         LocalDate day = batchDay;
+        List<File> submitted = List.copyOf(batch);
         run("Saving today’s photo", "Aligning the selected shot…", () -> {
             ProjectStore.Candidate candidate = ProjectStore.candidate(choice.file(), "Today’s photo", day, choice.pose());
             store.save(List.of(new ProjectStore.Selection(candidate, day)), count -> {});
-            return store.snapshot();
-        }, updated -> {
-            snapshot = updated;
-            savedChoice = choice;
+            ProjectStore.discardDrafts(submitted);
+            ProjectStore.Snapshot updated = store.snapshot();
+            ProjectStore.Frame winner = updated.frames().stream()
+                    .filter(frame -> frame.day().equals(day)).findFirst().orElseThrow();
+            progress("Saving the original to your gallery…");
+            try {
+                GalleryExport.save(getContentResolver(), store.original(winner), winner);
+                return new BatchSave(updated, true);
+            } catch (IOException | RuntimeException error) {
+                android.util.Log.w("Facelapse", "Couldn’t save the winning photo to the gallery", error);
+                return new BatchSave(updated, false);
+            }
+        }, saved -> {
+            snapshot = saved.snapshot();
+            batch.clear();
+            choices = List.of();
             confirmBatchWinner = false;
             selectDay(day);
-            showSaved();
+            showSaved(saved.gallerySaved());
         }, error -> {
             showChoices("Couldn’t save the photo. You can try again.");
             showError(error);
         });
     }
 
-    private void showSaved() {
+    private void showSaved(boolean gallerySaved) {
         page("saved");
         bar("Saved for today", this::showTimeline, null, null);
         ProjectStore.Frame frame = snapshot.frames().get(selected);
@@ -1057,18 +1277,27 @@ public final class MainActivity extends ComponentActivity {
         image.setImageBitmap(android.graphics.BitmapFactory.decodeFile(store.preview(frame).getAbsolutePath()));
         image.setContentDescription("The photo saved for " + dayLabel(frame.day()));
         root.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
-        TextView label = text(dayLabel(frame.day()), 16, MUTED);
+        String galleryStatus = gallerySaved ? "Original saved to gallery" : "Gallery copy couldn’t be saved";
+        TextView label = text(dayLabel(frame.day()) + " · " + galleryStatus, 15, MUTED);
         label.setPadding(dp(2), dp(10), 0, 0);
         root.addView(label);
         addButton("View timeline", true, this::showTimeline, 14);
-        if (choices.size() > 1) addButton("Change photo", false, () -> showChoices(null), 8);
+        if (!gallerySaved) addButton("Retry gallery save", false, () -> retryGallerySave(frame), 8);
+    }
+
+    private void retryGallerySave(ProjectStore.Frame frame) {
+        run("Saving to gallery", "Copying the full-resolution photo…", () ->
+                GalleryExport.save(getContentResolver(), store.original(frame), frame),
+                result -> showSaved(true), error -> {
+                    showSaved(false);
+                    showError(error);
+                });
     }
 
     private void showChoices(String cue) {
         page("choices");
-        Runnable back = savedChoice == null ? () -> showCamera(cue) : this::showSaved;
         bar(confirmBatchWinner ? "Confirm today’s photo" : cue == null ? "Choose a photo" : "Try another shot",
-                back, null, null);
+                () -> showCamera(cue), null, null);
         String prompt = confirmBatchWinner ? "The top shots scored closely. Choose which photo to save." : cue;
         if (prompt != null) {
             TextView hint = text(prompt, 17, ACCENT);
@@ -1082,7 +1311,6 @@ public final class MainActivity extends ComponentActivity {
             PhotoEngine.Choice choice = choices.get(i);
             int number = batch.indexOf(choice.file()) + 1;
             String label = (i == 0 ? "Best match · " : "") + "Shot " + number;
-            if (choice.equals(savedChoice)) label += " · Saved";
             addPhotoRow(list, choice.file(), choice.pose(), label, "Use photo", () -> saveChoice(choice));
             if (choice.pose() == null) {
                 list.addView(button("Choose face in shot " + number, false, () -> chooseFace(
@@ -1098,7 +1326,7 @@ public final class MainActivity extends ComponentActivity {
             }
         }
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        addButton(savedChoice == null ? "Keep shooting" : "Done", true, back, 10);
+        addButton("Keep shooting", true, () -> showCamera(cue), 10);
     }
 
     private void pickDocuments() {
@@ -1419,16 +1647,12 @@ public final class MainActivity extends ComponentActivity {
         }));
         settings.addView(from, new LinearLayout.LayoutParams(-1, dp(48)));
         settings.addView(to, new LinearLayout.LayoutParams(-1, dp(48)));
-        paddedText(settings, "Framing");
-        Spinner frame = spinner(VideoExporter.Framing.values(), "Framing");
-        settings.addView(frame, new LinearLayout.LayoutParams(-1, dp(50)));
-        paddedText(settings, "Playback speed");
-        int[] speeds = {2, 4, 6, 10, 15, 30};
-        String[] speedLabels = {"2 photos per second", "4 photos per second", "6 photos per second",
-                "10 photos per second", "15 photos per second", "30 photos per second"};
-        Spinner speed = spinner(speedLabels, "Playback speed");
-        speed.setSelection(2);
-        settings.addView(speed, new LinearLayout.LayoutParams(-1, dp(50)));
+        paddedText(settings, "Timeline settings");
+        paddedText(settings, presentation.framing().label + " · "
+                + getString(R.string.timeline_zoom, presentation.zoom()) + " · "
+                + offsetLabel(true, presentation.crop().x()) + " · "
+                + offsetLabel(false, presentation.crop().y()) + " · "
+                + getString(R.string.timeline_speed, presentation.speed()));
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(settings);
@@ -1438,19 +1662,9 @@ public final class MainActivity extends ComponentActivity {
                 message("Choose a date range that contains photos.");
                 return;
             }
-            pendingExport = new ExportSpec(dates[0], dates[1], (VideoExporter.Framing) frame.getSelectedItem(),
-                    speeds[speed.getSelectedItemPosition()]);
+            pendingExport = new ExportSpec(dates[0], dates[1], presentation);
             videoDestination.launch("Facelapse-" + LocalDate.now() + ".mp4");
         }, 12);
-    }
-
-    private <T> Spinner spinner(T[] values, String description) {
-        Spinner spinner = new Spinner(this);
-        ArrayAdapter<T> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, values);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(adapter);
-        spinner.setContentDescription(description);
-        return spinner;
     }
 
     private List<ProjectStore.Frame> photosInRange(LocalDate from, LocalDate through) {
@@ -1468,7 +1682,7 @@ public final class MainActivity extends ComponentActivity {
         run("Exporting video", "Preparing the video…", () -> {
             File output = File.createTempFile("facelapse-", ".mp4", getCacheDir());
             try {
-                VideoExporter.export(store, photos, spec.framing(), spec.speed(), output,
+                VideoExporter.export(store, photos, spec.presentation(), output,
                         count -> progress("Rendered " + count + " of " + photos.size() + " photos…"));
                 try (OutputStream stream = getContentResolver().openOutputStream(destination, "wt")) {
                     if (stream == null) throw new IOException("Couldn’t open the selected location.");
@@ -1507,11 +1721,11 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void clearBatch() {
-        for (File file : batch) file.delete();
+        List<File> discarded = List.copyOf(batch);
         batch.clear();
         choices = List.of();
-        savedChoice = null;
         confirmBatchWinner = false;
+        worker.execute(() -> ProjectStore.discardDrafts(discarded));
     }
 
     private <T> void run(String title, String status, Callable<T> operation, Consumer<T> complete) {
@@ -1619,8 +1833,9 @@ public final class MainActivity extends ComponentActivity {
         if (action != null) header.addView(button(action, false, onAction),
                 new LinearLayout.LayoutParams(-2, dp(44)));
         if (screen.equals("timeline")) {
-            Button settings = button("⚙", false, this::showSettings);
-            settings.setContentDescription("Settings");
+            Button settings = button("⚙", false, () -> {});
+            settings.setOnClickListener(this::showMainMenu);
+            settings.setContentDescription("Main menu");
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(48), dp(44));
             if (action != null) params.leftMargin = dp(6);
             header.addView(settings, params);
@@ -1739,7 +1954,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void openFrameBaseplate(ProjectStore.Frame frame, Runnable returnTo) {
-        if (frame.pose() != null) {
+        if (frame.pose() != null && (frame.pose().anchors() != null || !PhotoEngine.usesHermes(this))) {
             previewBaseplate(frame, null);
         } else {
             File source = store.original(frame);
@@ -1874,7 +2089,7 @@ public final class MainActivity extends ComponentActivity {
 
     @Override protected void onDestroy() {
         main.removeCallbacksAndMessages(null);
-        worker.execute(this::clearBatch);
+        clearBatch();
         clearImport();
         clearBaseplate();
         worker.shutdown();

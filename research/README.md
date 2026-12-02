@@ -43,15 +43,15 @@ In the ML Kit baseline, the app requests winner confirmation when the two best d
 
 ## Run the Hermes method
 
-Supply the original Hermes MediaPipe face-landmarker model. The build checks its
-SHA-256 and stages it in ignored build output. Use an Android target that supports
-ARM64 libraries. The debug Hermes APK has its own `com.facelapse.app.hermes`
-application ID and the headless runner uses `com.facelapse.app.research`.
+The normal app build uses the verified Hermes model on ARM64-compatible targets.
+The research command defaults to the ML Kit baseline for comparison. Set
+`FACELAPSE_METHOD=hermes` to use the same pinned model as the app, or supply a local
+copy with `FACELAPSE_HERMES_MODEL`. Research uses the separate package
+`com.facelapse.app.research`.
 
 ```sh
-FACELAPSE_HERMES_MODEL=/private/face_landmarker.task \
+FACELAPSE_METHOD=hermes \
   research/face-research SERIAL /private/archive.zip /private/baseplate.jpg /private/runs/hermes
-./gradlew :app:assembleDebug -PhermesModel=/private/face_landmarker.task
 ```
 
 In the Hermes build, import or select a newly analyzed baseplate so the app has
