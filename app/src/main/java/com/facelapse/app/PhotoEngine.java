@@ -1,0 +1,230 @@
+package com.facelapse.app;
+
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ImageDecoder;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.PointF;
+
+import com.google.android.gms.tasks.Tasks;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.face.Face;
+import com.google.mlkit.vision.face.FaceDetection;
+import com.google.mlkit.vision.face.FaceDetector;
+import com.google.mlkit.vision.face.FaceDetectorOptions;
+import com.google.mlkit.vision.face.FaceLandmark;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+final class PhotoEngine {
+    static final int PREVIEW_WIDTH = 540;
+    static final int PREVIEW_HEIGHT = 720;
+
+    record Pose(float leftX, float leftY, float rightX, float rightY, float yaw, float pitch,
+                float openness, float sharpness, float widthOverHeight) {
+        JSONObject toJson() throws JSONException {
+            return new JSONObject().put("lx", leftX).put("ly", leftY).put("rx", rightX)
+                    .put("ry", rightY).put("yaw", yaw).put("pitch", pitch)
+                    .put("open", openness).put("sharp", sharpness).put("aspect", widthOverHeight);
+        }
+
+        static Pose fromJson(JSONObject json) throws JSONException {
+            if (json == null) return null;
+            return new Pose((float) json.getDouble("lx"), (float) json.getDouble("ly"),
+                    (float) json.getDouble("rx"), (float) json.getDouble("ry"),
+                    (float) json.getDouble("yaw"), (float) json.getDouble("pitch"),
+                    (float) json.getDouble("open"), (float) json.getDouble("sharp"),
+                    (float) json.getDouble("aspect"));
+        }
+    }
+
+    record Choice(File file, Pose pose, String cue, double score) {}
+
+    static Bitmap decode(File file, int maxSide) throws IOException {
+        return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file), (decoder, info, source) -> {
+            decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+            int largest = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
+            if (largest > maxSide) {
+                double scale = (double) maxSide / largest;
+                decoder.setTargetSize(Math.max(1, (int) Math.round(info.getSize().getWidth() * scale)),
+                        Math.max(1, (int) Math.round(info.getSize().getHeight() * scale)));
+            }
+        });
+    }
+
+    static Pose analyze(File file, FaceDetector detector) throws Exception {
+        Bitmap bitmap = decode(file, 1100);
+        try {
+            List<Face> faces = Tasks.await(detector.process(InputImage.fromBitmap(bitmap, 0)),
+                    12, TimeUnit.SECONDS);
+            if (faces.size() != 1) return null;
+
+            Face face = faces.get(0);
+            FaceLandmark first = face.getLandmark(FaceLandmark.LEFT_EYE);
+            FaceLandmark second = face.getLandmark(FaceLandmark.RIGHT_EYE);
+            if (first == null || second == null) return null;
+
+            PointF left = first.getPosition();
+            PointF right = second.getPosition();
+            if (left.x > right.x) {
+                PointF swap = left;
+                left = right;
+                right = swap;
+            }
+            if (right.x - left.x < 15) return null;
+
+            Float leftOpen = face.getLeftEyeOpenProbability();
+            Float rightOpen = face.getRightEyeOpenProbability();
+            float openness = leftOpen == null || rightOpen == null ? 0.6f : Math.min(leftOpen, rightOpen);
+            float midX = (left.x + right.x) / 2;
+            float midY = (left.y + right.y) / 2;
+            float sharpness = sharpness(bitmap, midX, midY, right.x - left.x);
+            int width = bitmap.getWidth();
+            int height = bitmap.getHeight();
+            return new Pose(left.x / width, left.y / height, right.x / width, right.y / height,
+                    face.getHeadEulerAngleY(), face.getHeadEulerAngleX(), openness, sharpness,
+                    width / (float) height);
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    static FaceDetector detector() {
+        return FaceDetection.getClient(new FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+                .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+                .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+                .setMinFaceSize(0.10f)
+                .build());
+    }
+
+    private static float sharpness(Bitmap bitmap, float midX, float midY, float eyeSpan) {
+        int left = Math.max(0, (int) (midX - eyeSpan * 0.85f));
+        int top = Math.max(0, (int) (midY - eyeSpan * 0.45f));
+        int right = Math.min(bitmap.getWidth(), (int) (midX + eyeSpan * 0.85f));
+        int bottom = Math.min(bitmap.getHeight(), (int) (midY + eyeSpan * 0.55f));
+        int width = right - left;
+        int height = bottom - top;
+        if (width < 3 || height < 3) return 0;
+        int[] pixels = new int[width * height];
+        bitmap.getPixels(pixels, 0, width, left, top, width, height);
+        double squared = 0;
+        int count = 0;
+        for (int y = 1; y < height - 1; y += 2) {
+            for (int x = 1; x < width - 1; x += 2) {
+                int i = y * width + x;
+                int laplacian = 4 * luma(pixels[i]) - luma(pixels[i - 1]) - luma(pixels[i + 1])
+                        - luma(pixels[i - width]) - luma(pixels[i + width]);
+                squared += laplacian * laplacian;
+                count++;
+            }
+        }
+        return count == 0 ? 0 : (float) Math.sqrt(squared / count);
+    }
+
+    private static int luma(int rgb) {
+        return (77 * Color.red(rgb) + 150 * Color.green(rgb) + 29 * Color.blue(rgb)) >> 8;
+    }
+
+    static Choice score(File file, Pose pose, Pose reference) {
+        return score(file, pose, reference, null);
+    }
+
+    static Choice score(File file, Pose pose, Pose reference, Pose target) {
+        if (pose == null) return new Choice(file, null, "Get one face clearly in the frame.", -1000);
+
+        float turn = Math.abs(pose.yaw - (reference == null ? 0 : reference.yaw));
+        float tilt = Math.abs(pose.pitch - (reference == null ? 0 : reference.pitch));
+        float roll = Math.abs(eyeTilt(pose) - (reference == null ? 0 : eyeTilt(reference)));
+        float coverage = cropCoverage(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+        double score = 100 - 1.65 * turn - 1.2 * tilt - 0.45 * roll
+                - 34 * (1 - pose.openness) + Math.min(12, pose.sharpness) * 1.5
+                - (1 - coverage) * 150;
+        String cue = null;
+        if (turn > 19 || tilt > 18) {
+            cue = "Look straight toward the reference.";
+        } else if (coverage < 0.93f) {
+            cue = "Leave a little more room around your face.";
+        } else if (pose.openness < 0.31f) {
+            cue = "Try another shot with your eyes open.";
+        } else if (pose.sharpness < 2.2f) {
+            cue = "Hold the phone steady and try another shot.";
+        }
+        return new Choice(file, pose, cue, score - (cue == null ? 0 : 100));
+    }
+
+    private static float eyeTilt(Pose pose) {
+        return (float) Math.toDegrees(Math.atan2(pose.rightY - pose.leftY,
+                (pose.rightX - pose.leftX) * pose.widthOverHeight));
+    }
+
+    private static float cropCoverage(Pose pose, Pose target, int width, int height) {
+        float sourceWidth = pose.widthOverHeight;
+        Matrix alignment = transform(pose, target, sourceWidth, 1, width, height);
+        Matrix inverse = new Matrix();
+        if (!alignment.invert(inverse)) return 0;
+        int inside = 0;
+        float[] point = new float[2];
+        for (int row = 0; row < 7; row++) {
+            for (int col = 0; col < 7; col++) {
+                point[0] = width * (col + 0.5f) / 7;
+                point[1] = height * (row + 0.5f) / 7;
+                inverse.mapPoints(point);
+                if (point[0] >= 0 && point[0] <= sourceWidth && point[1] >= 0 && point[1] <= 1) inside++;
+            }
+        }
+        return inside / 49f;
+    }
+
+    static Bitmap render(File file, Pose pose, Pose target, int width, int height, int decodeLimit) throws IOException {
+        Bitmap source = decode(file, decodeLimit);
+        Bitmap result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(result);
+            canvas.drawColor(Color.BLACK);
+            canvas.drawBitmap(source, transform(pose, target, source.getWidth(), source.getHeight(), width, height),
+                    new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG));
+            return result;
+        } catch (RuntimeException error) {
+            result.recycle();
+            throw error;
+        } finally {
+            source.recycle();
+        }
+    }
+
+    static float[] targetEyes(Pose target, int width, int height) {
+        if (target != null) {
+            float sw = target.widthOverHeight;
+            float scale = Math.max(width / sw, height);
+            float x = (width - sw * scale) / 2;
+            float y = (height - scale) / 2;
+            return new float[]{target.leftX * sw * scale + x, target.leftY * scale + y,
+                    target.rightX * sw * scale + x, target.rightY * scale + y};
+        }
+        float span = Math.min(width * 0.31f, height * 0.26f);
+        return new float[]{(width - span) / 2, height * 0.42f,
+                (width + span) / 2, height * 0.42f};
+    }
+
+    private static Matrix transform(Pose pose, Pose target, float sw, float sh, int width, int height) {
+        Matrix matrix = new Matrix();
+        if (pose == null) {
+            float scale = Math.max(width / sw, height / sh);
+            matrix.setScale(scale, scale);
+            matrix.postTranslate((width - sw * scale) / 2, (height - sh * scale) / 2);
+            return matrix;
+        }
+        float[] from = {pose.leftX * sw, pose.leftY * sh, pose.rightX * sw, pose.rightY * sh};
+        matrix.setPolyToPoly(from, 0, targetEyes(target, width, height), 0, 2);
+        return matrix;
+    }
+}
