@@ -116,7 +116,17 @@ public final class FaceResearchRunner extends Instrumentation {
                 PhotoEngine.Pose baselinePose = detection.baselinePose();
                 PhotoEngine.Choice score = PhotoEngine.score(photo, baselinePose, target, target);
                 scores.put(entry.getName(), score);
-                if (score.weighted()) row.put("hermes_score", score.score());
+                if (score.weighted()) {
+                    row.put("hermes_score", score.score());
+                    List<HermesAlignment.RegionError> details = new ArrayList<>();
+                    double total = HermesAlignment.residual(baselinePose, target, details);
+                    JSONArray regions = new JSONArray();
+                    for (var region : details) {
+                        regions.put(new JSONObject().put("name", region.name()).put("weight", region.weight())
+                                .put("mean_error", region.meanError()).put("contribution", region.contribution()));
+                    }
+                    row.put("hermes_error", total).put("hermes_regions", regions);
+                }
                 List<PhotoEngine.DetectedFace> selectable = PhotoEngine.selectableFaces(detection);
                 PhotoEngine.DetectedFace face = baselinePose == null ? null : detection.faces().get(0);
                 JSONArray boxes = new JSONArray();

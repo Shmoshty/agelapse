@@ -72,3 +72,19 @@ image decoder. Images are capped at 2,000 pixels on the long side for inference.
 The Android and desktop crops can differ at the pixel level. When comparing with
 the ML Kit baseline, the nose and mouth drift estimates use different detectors'
 landmarks. Treat the resulting differences as detector-dependent proxies.
+
+## Inspect a ranking decision
+
+Use a fresh Hermes run with one marked demonstration batch of two to eight
+scored shots. The headless runner records the five actual region deductions in
+`alignment.json`. With Pillow available, generate an offline interactive report
+outside Git.
+
+```sh
+python3 -B research/demo.py /private/runs/hermes-batch /private/batch.zip \
+  /private/baseplate.jpg /private/batches.json /private/ranking-demo.html
+```
+
+The report embeds the original and aligned photos. Open it locally and select a
+shot to compare it with the baseplate, inspect the weights and deductions, and
+see the margin to the top score.

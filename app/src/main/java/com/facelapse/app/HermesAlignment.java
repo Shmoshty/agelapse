@@ -19,6 +19,7 @@ final class HermesAlignment {
             {70,63,105,66,107,336,296,334,293,300},
             {234,93,132,58,172,136,150,149,176,148,152,377,400,378,379,365,397,288,361,323,454}
     };
+    private static final String[] REGION_NAMES = {"Central face", "Mouth", "Eyelids", "Brows", "Jaw"};
     private static final double[] WEIGHTS = {0.40, 0.20, 0.18, 0.12, 0.10};
     static final int COORDINATE_COUNT = 2 * (14 + 16 + 12 + 10 + 21);
 
@@ -74,8 +75,14 @@ final class HermesAlignment {
         }
     }
 
+    record RegionError(String name, double weight, double meanError, double contribution) {}
+
     // Compute in image-space units and divide by the reference interocular distance.
     static double residual(PhotoEngine.Pose source, PhotoEngine.Pose reference) {
+        return residual(source, reference, null);
+    }
+
+    static double residual(PhotoEngine.Pose source, PhotoEngine.Pose reference, List<RegionError> details) {
         double sourceAspect = source.widthOverHeight();
         double referenceAspect = reference.widthOverHeight();
         double ux = (source.rightX() - source.leftX()) * sourceAspect;
@@ -101,7 +108,12 @@ final class HermesAlignment {
                 double targetAnchorY = reference.anchors().get(coordinate++) - targetY;
                 error += Math.hypot(a * x - b * y - targetAnchorX, b * x + a * y - targetAnchorY);
             }
-            residual += WEIGHTS[region] * error / (span * REGIONS[region].length);
+            double divisor = span * REGIONS[region].length;
+            double contribution = WEIGHTS[region] * error / divisor;
+            residual += contribution;
+            if (details != null) {
+                details.add(new RegionError(REGION_NAMES[region], WEIGHTS[region], error / divisor, contribution));
+            }
         }
         return residual;
     }
