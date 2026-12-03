@@ -144,6 +144,22 @@ public final class FaceResearchRunner extends Instrumentation {
                 }
             }
 
+            // Verify rotated-photo WYSIWYG clipping parity (blurred backdrop fills corners, no black triangles)
+            PhotoEngine.Pose tiltedPose = new PhotoEngine.Pose(0.32f, 0.36f, 0.68f, 0.48f, 0, 0, 0.9f, 10f, 0.75f, null);
+            for (VideoExporter.Framing framing : VideoExporter.Framing.values()) {
+                TimelinePresentation pres = new TimelinePresentation(framing, 6, new TimelineFraming(100, 0, 0));
+                Bitmap exported = PhotoEngine.renderTimeline(sample1, tiltedPose, null, pres,
+                        framing.width / 2, framing.height / 2, 1200);
+                try {
+                    int corner = exported.getPixel(4, 4);
+                    if ((corner & 0x00FFFFFF) == 0) {
+                        throw new IOException("Exported rotated frame left pure black corner for " + framing.name());
+                    }
+                } finally {
+                    exported.recycle();
+                }
+            }
+
             // Verify real MediaCodec + EGL MP4 export on ALL FOUR aspect ratio presets
             List<ProjectStore.Frame> frames = restoredStore.snapshot().frames();
             for (VideoExporter.Framing framing : VideoExporter.Framing.values()) {

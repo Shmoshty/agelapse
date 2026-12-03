@@ -90,8 +90,8 @@ public final class PhotoEngineScoringTest {
         float dimSharp = PhotoEngine.computeSharpnessFromLuma(dim, w, h);
         float flatSharp = PhotoEngine.computeSharpnessFromLuma(flat, w, h);
         assertEquals(0f, flatSharp, 1e-4f);
-        // Dim image with identical relative contrast stays close to bright image after exposure normalization.
-        assertEquals(brightSharp, dimSharp, brightSharp * 0.05f);
+        // Sub-linear exposure compensation boosts dim contrast above raw 0.5x without linearly amplifying noise.
+        assertTrue(dimSharp > brightSharp * 0.65f && dimSharp < brightSharp * 0.80f);
     }
 
     @Test
@@ -184,5 +184,26 @@ public final class PhotoEngineScoringTest {
                 0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 14f, 0.75f, 0, 1.0, 0, 0, 0);
         assertTrue(PhotoEngine.score(null, crispGood, reference, reference).score()
                 > PhotoEngine.score(null, softGood, reference, reference).score());
+    }
+
+    @Test
+    public void tieredQualityGatesRankMinorPoseMissAboveBlurAndBlink() {
+        PhotoEngine.Pose reference = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose mildTurn = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 25f, 0f, 0.9f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose blurry = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0f, 0f, 0.9f, 1.2f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose blinked = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0f, 0f, 0.08f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+
+        double cleanScore = PhotoEngine.score(null, reference, reference, reference).score();
+        double turnScore = PhotoEngine.score(null, mildTurn, reference, reference).score();
+        double blurScore = PhotoEngine.score(null, blurry, reference, reference).score();
+        double blinkScore = PhotoEngine.score(null, blinked, reference, reference).score();
+
+        assertTrue(cleanScore > turnScore);
+        assertTrue(turnScore > blurScore);
+        assertTrue(blurScore > blinkScore);
     }
 }

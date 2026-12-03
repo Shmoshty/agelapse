@@ -19,10 +19,13 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -135,13 +138,33 @@ final class ProjectSession {
 
     private final Context appContext;
     private final Handler main = new Handler(Looper.getMainLooper());
+    /** LIFO queue so the most recently requested foreground frame always decodes first during fast scrubbing. */
+    private static final class LifoRunnableDeque extends LinkedBlockingDeque<Runnable> {
+        @Override public boolean offer(Runnable e) {
+            return offerFirst(e);
+        }
+    }
+
+    private static final class InflightPreview {
+        final CompletableFuture<PreviewBundle> future = new CompletableFuture<>();
+        final CopyOnWriteArrayList<BooleanSupplier> waiters = new CopyOnWriteArrayList<>();
+
+        boolean hasActiveWaiter() {
+            for (BooleanSupplier waiter : waiters) {
+                if (waiter.getAsBoolean()) return true;
+            }
+            return false;
+        }
+    }
+
     private final ExecutorService projectWriter = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "facelapse-store");
         thread.setDaemon(true);
         return thread;
     });
-    // Separate high-priority active decode thread from background prefetch so scrubbing never stalls.
-    private final ExecutorService activeDecodePool = Executors.newSingleThreadExecutor(r -> {
+    // LIFO active decode worker ensures the current scrubbed frame jumps ahead of older pending frames.
+    private final ExecutorService activeDecodePool = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new LifoRunnableDeque(), r -> {
         Thread thread = new Thread(r, "facelapse-decode-active");
         thread.setPriority(Thread.NORM_PRIORITY);
         thread.setDaemon(true);
@@ -163,10 +186,10 @@ final class ProjectSession {
     private final LruCache<String, PreviewBundle> previewCache;
     private final LruCache<String, Bitmap> editorThumbCache;
     private final LruCache<String, List<PhotoEngine.DetectedFace>> detectionCache = new LruCache<>(64);
-    // Keep foreground active decodes separate from low-priority prefetch so active scrubbing never stalls.
-    private final ConcurrentHashMap<String, CompletableFuture<PreviewBundle>> inflightActive = new ConcurrentHashMap<>();
+    // Separate active foreground decodes from low-priority prefetch so active scrubbing never stalls.
+    private final ConcurrentHashMap<String, InflightPreview> inflightActive = new ConcurrentHashMap<>();
     private final Set<String> inflightPrefetch = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private final AtomicInteger prefetchGeneration = new AtomicInteger();
+    private volatile Set<String> prefetchWindow = Set.of();
     private final Set<String> activeStages = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final AtomicBoolean cacheCleaned = new AtomicBoolean(false);
 
@@ -325,7 +348,12 @@ final class ProjectSession {
         return editorThumbCache.get(previewFile.getName());
     }
 
-    void loadEditorThumbAsync(File previewFile, BooleanSupplier stillRelevant, Consumer<Bitmap> callback) {
+    void loadEditorThumbAsync(ProjectStore.Snapshot snapshot, ProjectStore.Frame frame,
+                              BooleanSupplier stillRelevant, Consumer<Bitmap> callback) {
+        File previewFile = snapshot.previewFile(frame);
+        File originalFile = snapshot.originalFile(frame);
+        PhotoEngine.Pose pose = frame.pose();
+        PhotoEngine.Pose alignment = snapshot.alignment();
         String key = previewFile.getName();
         Bitmap cached = editorThumbCache.get(key);
         if (cached != null) {
@@ -341,9 +369,13 @@ final class ProjectSession {
             if (!stillRelevant.getAsBoolean()) return;
             Bitmap again = editorThumbCache.get(key);
             if (again == null) {
+                if (!previewFile.isFile() && originalFile != null && originalFile.isFile()) {
+                    decodeAndCache(previewFile, originalFile, pose, alignment);
+                }
                 BitmapFactory.Options options = new BitmapFactory.Options();
                 options.inSampleSize = 4;
-                again = BitmapFactory.decodeFile(previewFile.getAbsolutePath(), options);
+                again = previewFile.isFile()
+                        ? BitmapFactory.decodeFile(previewFile.getAbsolutePath(), options) : null;
                 if (again != null) editorThumbCache.put(key, again);
             }
             Bitmap result = again;
@@ -405,32 +437,49 @@ final class ProjectSession {
             callback.accept(cached);
             return;
         }
-        CompletableFuture<PreviewBundle> future = inflightActive.computeIfAbsent(key, k -> {
-            CompletableFuture<PreviewBundle> created = new CompletableFuture<>();
+        InflightPreview entry = inflightActive.computeIfAbsent(key, k -> {
+            InflightPreview created = new InflightPreview();
+            created.waiters.add(stillRelevant);
             activeDecodePool.execute(() -> {
                 try {
-                    created.complete(decodeAndCache(previewFile, fallbackOriginal, pose, target));
+                    if (!created.hasActiveWaiter()) {
+                        created.future.complete(null);
+                        return;
+                    }
+                    created.future.complete(decodeAndCache(previewFile, fallbackOriginal, pose, target));
                 } catch (Throwable error) {
-                    created.complete(null);
+                    created.future.complete(null);
                 } finally {
                     inflightActive.remove(k, created);
                 }
             });
             return created;
         });
-        future.whenComplete((bundle, error) -> main.post(() -> {
+        entry.waiters.add(stillRelevant);
+        entry.future.whenComplete((bundle, error) -> main.post(() -> {
             if (stillRelevant.getAsBoolean()) callback.accept(bundle);
         }));
     }
 
+    /**
+     * Prefetches upcoming playback frames using a sliding target-window set rather than a global
+     * generation counter, so frames still inside the upcoming window finish decoding instead of
+     * cancelling themselves on each playback step.
+     */
     void prefetch(ProjectStore.Snapshot snapshot, List<ProjectStore.Frame> frames, int startIndex, int count) {
         if (frames.isEmpty() || count <= 0) return;
-        int gen = prefetchGeneration.incrementAndGet();
         int total = frames.size();
         int limit = Math.min(count, total);
+        LinkedHashSet<String> window = new LinkedHashSet<>(limit * 2);
+        List<ProjectStore.Frame> targets = new ArrayList<>(limit);
         for (int offset = 1; offset <= limit; offset++) {
             int index = (startIndex + offset) % total;
             ProjectStore.Frame frame = frames.get(index);
+            String key = snapshot.previewFile(frame).getName();
+            if (window.add(key)) targets.add(frame);
+        }
+        prefetchWindow = Collections.unmodifiableSet(window);
+        for (ProjectStore.Frame frame : targets) {
             File file = snapshot.previewFile(frame);
             String key = file.getName();
             if (previewCache.get(key) != null || inflightActive.containsKey(key) || !inflightPrefetch.add(key)) {
@@ -441,7 +490,7 @@ final class ProjectSession {
             PhotoEngine.Pose alignment = snapshot.alignment();
             prefetchPool.execute(() -> {
                 try {
-                    if (prefetchGeneration.get() != gen || previewCache.get(key) != null) return;
+                    if (!shouldPrefetchKey(prefetchWindow, key) || previewCache.get(key) != null) return;
                     decodeAndCache(file, original, pose, alignment);
                 } catch (Throwable ignored) {
                     // Best-effort speculative prefetch.
@@ -450,6 +499,10 @@ final class ProjectSession {
                 }
             });
         }
+    }
+
+    static boolean shouldPrefetchKey(Set<String> currentWindow, String key) {
+        return currentWindow != null && currentWindow.contains(key);
     }
 
     void evictPreviews() {

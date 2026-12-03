@@ -13,12 +13,16 @@ final class PhotoBackdrop {
 
     static Bitmap create(Bitmap source, Matrix alignment, int alignedWidth, int alignedHeight) {
         Bitmap blurred = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(blurred);
+        Paint filter = new Paint(Paint.FILTER_BITMAP_FLAG);
+        // Fill the entire backdrop with a center-cropped base first so steep rotations never expose black corners.
+        Matrix baseFill = new Matrix();
+        TimelinePresentation.mapAlignedFrame(baseFill, source.getWidth(), source.getHeight(), WIDTH, HEIGHT, 100);
+        canvas.drawBitmap(source, baseFill, filter);
         Matrix sample = alignment == null ? new Matrix() : new Matrix(alignment);
         sample.postScale(WIDTH / (float) alignedWidth, HEIGHT / (float) alignedHeight);
         sample.postScale(1.16f, 1.16f, WIDTH / 2f, HEIGHT / 2f);
-        Canvas canvas = new Canvas(blurred);
-        canvas.drawColor(android.graphics.Color.BLACK);
-        canvas.drawBitmap(source, sample, new Paint(Paint.FILTER_BITMAP_FLAG));
+        canvas.drawBitmap(source, sample, filter);
 
         int[] pixels = new int[WIDTH * HEIGHT];
         int[] horizontal = new int[pixels.length];

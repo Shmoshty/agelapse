@@ -138,7 +138,7 @@ final class CameraBatchController {
 
         if (host.snapshot().reference() != null) {
             int generation = host.pageGeneration();
-            host.session().loadPreviewAsync(host.snapshot().previewFile(host.snapshot().reference()),
+            host.session().loadPreviewAsync(host.snapshot(), host.snapshot().reference(),
                     () -> !host.isDestroyed() && host.pageGeneration() == generation,
                     bundle -> {
                         if (bundle != null) guide.setReferenceBitmap(bundle.preview());
@@ -434,7 +434,7 @@ final class CameraBatchController {
         ImageView currentView = UiKit.imagePanel(host);
         currentView.setContentDescription("Existing photo for " + UiKit.dayLabel(day));
         int generation = host.pageGeneration();
-        host.session().loadPreviewAsync(host.snapshot().previewFile(existing),
+        host.session().loadPreviewAsync(host.snapshot(), existing,
                 () -> !host.isDestroyed() && host.pageGeneration() == generation,
                 bundle -> {
                     if (bundle != null) currentView.setImageBitmap(bundle.preview());
@@ -524,19 +524,21 @@ final class CameraBatchController {
         ImageView image = UiKit.imagePanel(host);
         image.setContentDescription("The photo saved for " + UiKit.dayLabel(frame.day()));
         int generation = host.pageGeneration();
-        host.session().loadPreviewAsync(host.snapshot().previewFile(frame),
+        host.session().loadPreviewAsync(host.snapshot(), frame,
                 () -> !host.isDestroyed() && host.pageGeneration() == generation,
                 bundle -> {
                     if (bundle != null) image.setImageBitmap(bundle.preview());
                 });
         root.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
-        String galleryStatus = !galleryRequested ? "Saved to timeline"
+        String galleryStatus = !galleryRequested ? "Saved privately in Facelapse"
                 : gallerySaved ? "Original saved to gallery" : "Gallery copy couldn’t be saved";
         TextView label = UiKit.text(host, UiKit.dayLabel(frame.day()) + " · " + galleryStatus, 15, UiKit.MUTED);
         label.setPadding(UiKit.dp(host, 2), UiKit.dp(host, 10), 0, 0);
         root.addView(label);
         UiKit.addButton(host, root, "View timeline", true, host::showTimeline, 14);
-        if (galleryRequested && !gallerySaved) {
+        if (!galleryRequested) {
+            UiKit.addButton(host, root, "Save copy to gallery", false, () -> retryGallerySave(frame), 8);
+        } else if (!gallerySaved) {
             UiKit.addButton(host, root, "Retry gallery save", false, () -> retryGallerySave(frame), 8);
         }
     }

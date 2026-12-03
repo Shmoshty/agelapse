@@ -52,10 +52,11 @@ final class HermesAlignment {
             int width = bitmap.getWidth();
             int height = bitmap.getHeight();
             float aspect = width / (float) height;
-            boolean singleEyeSpanTooSmall = false;
+            boolean anyEyeSpanTooSmall = false;
+            int validFaces = 0;
             for (int faceIdx = 0; faceIdx < faces.size(); faceIdx++) {
                 var mesh = faces.get(faceIdx);
-                if (mesh.size() != 478) continue;
+                if (mesh.size() < 468) continue;
                 float lx = (mesh.get(33).x() + mesh.get(133).x()) / 2;
                 float ly = (mesh.get(33).y() + mesh.get(133).y()) / 2;
                 float rx = (mesh.get(362).x() + mesh.get(263).x()) / 2;
@@ -80,7 +81,7 @@ final class HermesAlignment {
                 double eyeSpanNorm = Math.hypot((rx - lx) * aspect, ry - ly);
                 float eyeSpanPx = (float) Math.hypot((rx - lx) * width, (ry - ly) * height);
                 boolean spanValid = eyeSpanPx >= MIN_EYE_SPAN_PX && eyeSpanNorm >= MIN_EYE_SPAN_NORMALIZED;
-                if (!spanValid && faces.size() == 1) singleEyeSpanTooSmall = true;
+                if (!spanValid) anyEyeSpanTooSmall = true;
                 PhotoEngine.Pose pose = null;
                 if (spanValid && anchors.stream().allMatch(Float::isFinite)) {
                     float leftEar = eyeAspectRatio(mesh, 33, 133, 160, 144, 159, 145, 158, 153, aspect);
@@ -101,18 +102,28 @@ final class HermesAlignment {
                             mesh.get(152).x(), mesh.get(152).y(), aspect);
                     pose = new PhotoEngine.Pose(lx, ly, rx, ry, yaw, pitch, openness, sharpness, aspect,
                             List.copyOf(anchors));
+                    validFaces++;
                 }
                 detected.add(new PhotoEngine.DetectedFace(pose, new float[]{left, top, right, bottom},
                         new float[]{mesh.get(1).x(), mesh.get(1).y()},
                         new float[]{mesh.get(17).x(), mesh.get(17).y()}));
             }
-            String fallback = faces.isEmpty() ? "no_face" : faces.size() > 1 ? "multiple_faces"
-                    : singleEyeSpanTooSmall ? "eye_span_too_small"
-                    : detected.isEmpty() || detected.get(0).pose() == null ? "invalid_landmarks" : null;
+            String fallback = classifyDetection(!faces.isEmpty(), validFaces, anyEyeSpanTooSmall);
             return new PhotoEngine.Detection(List.copyOf(detected), fallback);
         } finally {
             image.close();
         }
+    }
+
+    /**
+     * Classifies detection outcome by selectable (valid-span) face count so a tiny sub-threshold
+     * background face or poster never triggers a false-positive multiple-faces rejection.
+     */
+    static String classifyDetection(boolean hadRawFaces, int validFaceCount, boolean anyEyeSpanTooSmall) {
+        if (validFaceCount == 1) return null;
+        if (validFaceCount > 1) return "multiple_faces";
+        if (!hadRawFaces) return "no_face";
+        return anyEyeSpanTooSmall ? "eye_span_too_small" : "invalid_landmarks";
     }
 
     /**
@@ -176,7 +187,8 @@ final class HermesAlignment {
         double noseDown = (noseX * aspect - midX) * vx + (noseY - midY) * vy;
         if (chinDown <= 1e-6) return 0f;
         double ratio = noseDown / chinDown;
-        return (float) Math.max(-45.0, Math.min(45.0, (ratio - 0.46) * 110.0));
+        // Positive pitch = chin up (matches right-handed Rx rotation in yawPitchFromTransformMatrix).
+        return (float) Math.max(-45.0, Math.min(45.0, (0.46 - ratio) * 110.0));
     }
 
     private static float eyeAspectRatio(List<NormalizedLandmark> mesh, int outer, int inner,

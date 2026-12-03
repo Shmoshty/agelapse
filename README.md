@@ -41,8 +41,9 @@ when launching the emulator. Use a physical phone to check real capture framing 
   and image quality (sharpness, eye aspect ratio, crop coverage). On a brand-new timeline, your
   first saved photo establishes your framing guide. Saving onto a day that already has a photo
   opens a side-by-side confirmation defaulting to keeping the saved photo, with options to save
-  to another date or replace (undoable). Temporary batch drafts are deleted after saving, and
-  copying the chosen full-resolution original to `Pictures/Facelapse` is configurable in **Settings**.
+  to another date or replace (undoable). Temporary batch drafts are deleted after saving. Saved
+  photos stay private inside Facelapse by default; copying the chosen full-resolution original to
+  `Pictures/Facelapse` is opt-in per save or configurable in **Settings**.
 - **Settings** lets you change the project day start, toggle automatic gallery copies, choose a
   timeline or standalone baseplate (re-analyzing legacy frames or multi-face frames as needed),
   and create or restore full local **ZIP backups** containing all originals, dates, order, saved

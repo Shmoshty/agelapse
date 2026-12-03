@@ -76,7 +76,7 @@ final class SettingsController {
             thumbnail.setContentDescription("Current baseplate");
             settings.addView(thumbnail, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 130)));
             int generation = host.pageGeneration();
-            host.session().loadPreviewAsync(snapshot.previewFile(snapshot.reference()),
+            host.session().loadPreviewAsync(snapshot, snapshot.reference(),
                     () -> !host.isDestroyed() && host.pageGeneration() == generation,
                     bundle -> {
                         if (bundle != null) thumbnail.setImageBitmap(bundle.preview());
@@ -219,7 +219,8 @@ final class SettingsController {
                 ProjectBackup.RestoreResult restored = ProjectBackup.restoreBackup(in, stage, targetStore,
                         128L * 1024 * 1024,
                         () -> allocatableBytes(appContext, stage),
-                        count -> session.updateProgress("Restored " + count + " photos…"), cancelled);
+                        session::updateProgress,
+                        count -> {}, cancelled);
                 if (existingStore == null) {
                     session.adoptRecoveredStore(targetStore, restored.snapshot());
                 } else {

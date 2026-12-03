@@ -13,11 +13,26 @@ android {
         testInstrumentationRunner 'com.facelapse.app.FaceResearchRunner'
     }
 
+    signingConfigs {
+        release {
+            def storePath = project.findProperty('FACELAPSE_STORE_FILE') ?: System.getenv('FACELAPSE_STORE_FILE')
+            if (storePath) {
+                storeFile file(storePath)
+                storePassword(project.findProperty('FACELAPSE_STORE_PASSWORD') ?: System.getenv('FACELAPSE_STORE_PASSWORD') ?: '')
+                keyAlias(project.findProperty('FACELAPSE_KEY_ALIAS') ?: System.getenv('FACELAPSE_KEY_ALIAS') ?: '')
+                keyPassword(project.findProperty('FACELAPSE_KEY_PASSWORD') ?: System.getenv('FACELAPSE_KEY_PASSWORD') ?: '')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
         }
         research {
             initWith debug

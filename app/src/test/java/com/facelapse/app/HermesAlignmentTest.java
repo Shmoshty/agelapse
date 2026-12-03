@@ -121,7 +121,17 @@ public final class HermesAlignmentTest {
                 0.35f, 0.40f, 0.65f, 0.40f,
                 0.50f, 0.46f,
                 0.50f, 0.70f, 1.0f);
-        assertTrue(Math.abs(chinUpPitch) > 20f);
+        assertTrue("Chin-up pitch should be positive (matching 3D Rx)", chinUpPitch > 20f);
+    }
+
+    @Test
+    public void classifyDetectionIgnoresSubThresholdBackgroundFaces() {
+        // 1 valid foreground face + 1 tiny sub-threshold background face -> accepted as clean single face!
+        assertNull(HermesAlignment.classifyDetection(true, 1, true));
+        assertEquals("multiple_faces", HermesAlignment.classifyDetection(true, 2, false));
+        assertEquals("eye_span_too_small", HermesAlignment.classifyDetection(true, 0, true));
+        assertEquals("invalid_landmarks", HermesAlignment.classifyDetection(true, 0, false));
+        assertEquals("no_face", HermesAlignment.classifyDetection(false, 0, false));
     }
 
     @Test

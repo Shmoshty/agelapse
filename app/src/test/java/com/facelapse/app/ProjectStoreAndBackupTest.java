@@ -348,13 +348,70 @@ public final class ProjectStoreAndBackupTest {
         assertEquals(2, loadedWithBadBak.snapshot().frames().size());
 
         // Now corrupt primary timeline.json -> must fall back automatically to validated timeline.json.prev
-        // without deleting orig2 on startup!
+        // and quarantine orig2 into recovered-originals/ so even subsequent saves never delete it!
         Files.write(new File(storeDir, "timeline.json").toPath(), "{truncated".getBytes(StandardCharsets.UTF_8));
         ProjectStore recovered = new ProjectStore(storeDir, STUB_WRITER);
         assertEquals(1, recovered.snapshot().frames().size());
         assertEquals(d1, recovered.snapshot().frames().get(0).day());
+        assertTrue(recovered.recoveredFromBackup());
+        assertEquals(1, recovered.quarantinedOriginalsCount());
         assertTrue(orig1.isFile());
-        assertTrue("Startup recovery must not delete unexplained originals", orig2.isFile());
+        File quarantined = new File(new File(storeDir, "recovered-originals"), orig2.getName());
+        assertTrue("Unindexed original must be quarantined on rollback", quarantined.isFile());
+
+        // Subsequent save runs removeUnusedFiles() and MUST still preserve the quarantined original!
+        LocalDate d3 = LocalDate.of(2026, 5, 3);
+        File img3 = writeFakeJpeg("p3.jpg", "photo-three");
+        recovered.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img3, "p3.jpg", d3, pose), d3)), c -> {});
+        assertTrue("Quarantined original must survive subsequent cleanup writes", quarantined.isFile());
+    }
+
+    @Test
+    public void fullRestoreClearsStalePrevAndStartupRejectsPrevWithMissingOriginals() throws Exception {
+        File srcDir = temp.newFolder("restore-prev-src");
+        ProjectStore src = new ProjectStore(srcDir, STUB_WRITER);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("rp1.jpg", "restore-one");
+        File img2 = writeFakeJpeg("rp2.jpg", "restore-two");
+        LocalDate d1 = LocalDate.of(2026, 4, 1);
+        LocalDate d2 = LocalDate.of(2026, 4, 2);
+        src.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "rp1.jpg", d1, pose), d1)), c -> {});
+
+        ByteArrayOutputStream zipBytes = new ByteArrayOutputStream();
+        ProjectBackup.exportBackup(src, TimelinePresentation.DEFAULT, zipBytes, c -> {}, () -> false);
+
+        // Make a second edit so timeline.json.prev exists before restore.
+        src.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "rp2.jpg", d2, pose), d2)), c -> {});
+        assertTrue(new File(srcDir, "timeline.json.prev").isFile());
+
+        // Full restore must clear stale .prev so it cannot point to pre-restore deleted originals.
+        ProjectBackup.restoreBackup(new ByteArrayInputStream(zipBytes.toByteArray()),
+                src.newRestoreStageDir(), src, 0L, c -> {}, () -> false);
+        assertFalse("Full restore must clear stale timeline.json.prev",
+                new File(srcDir, "timeline.json.prev").exists());
+
+        // If a stale .prev references missing originals while primary is corrupt or missing, startup must reject it.
+        JSONObject danglingPrev = new JSONObject()
+                .put("framed", false).put("dayStart", 240)
+                .put("frames", new JSONArray().put(new JSONObject()
+                        .put("day", "2026-04-01").put("id", "deleted-id").put("digest", "h1")));
+        Files.write(new File(srcDir, "timeline.json").toPath(), "{corrupt".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(srcDir, "timeline.json.prev").toPath(),
+                danglingPrev.toString().getBytes(StandardCharsets.UTF_8));
+        assertThrows(Exception.class, () -> new ProjectStore(srcDir, STUB_WRITER));
+        new File(srcDir, "timeline.json").delete();
+        assertThrows(IOException.class, () -> new ProjectStore(srcDir, STUB_WRITER));
+    }
+
+    @Test
+    public void parseExifTimestampHandlesFractionalSecondsAndIsoVariants() {
+        assertEquals(java.time.LocalDateTime.of(2026, 8, 4, 12, 34, 56),
+                ProjectStore.parseExifTimestamp("2026:08:04 12:34:56"));
+        assertEquals(java.time.LocalDateTime.of(2026, 8, 4, 12, 34, 56),
+                ProjectStore.parseExifTimestamp("2026:08:04 12:34:56.789"));
+        assertEquals(java.time.LocalDateTime.of(2026, 8, 4, 12, 34, 56),
+                ProjectStore.parseExifTimestamp("2026-08-04T12:34:56Z"));
+        assertNull(ProjectStore.parseExifTimestamp("not-a-timestamp"));
     }
 
     @Test

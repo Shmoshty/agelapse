@@ -148,6 +148,14 @@ final class ProjectBackup {
     static RestoreResult restoreBackup(InputStream input, File stageDir, ProjectStore store,
                                        long minFreeDiskBytes, java.util.function.LongSupplier availableBytes,
                                        Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
+        return restoreBackup(input, stageDir, store, minFreeDiskBytes, availableBytes,
+                status -> {}, progress, cancelled);
+    }
+
+    static RestoreResult restoreBackup(InputStream input, File stageDir, ProjectStore store,
+                                       long minFreeDiskBytes, java.util.function.LongSupplier availableBytes,
+                                       Consumer<String> statusProgress,
+                                       Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
         if (!stageDir.isDirectory() && !stageDir.mkdirs()) {
             throw new IOException("Couldn't create temporary restore folder.");
         }
@@ -157,7 +165,8 @@ final class ProjectBackup {
         long bytesSinceSpaceCheck = 0;
         byte[] buffer = new byte[64 * 1024];
 
-        try (ZipInputStream zip = new ZipInputStream(input)) {
+        try (ZipInputStream zip = new ZipInputStream(
+                new ProjectStore.BoundedCancellableInputStream(input, Long.MAX_VALUE, cancelled))) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
@@ -204,6 +213,8 @@ final class ProjectBackup {
                         }
                     }
                     extracted.put(name, staged);
+                    statusProgress.accept("Extracted " + extracted.size()
+                            + (extracted.size() == 1 ? " photo…" : " photos…"));
                 }
                 zip.closeEntry();
             }
@@ -221,7 +232,9 @@ final class ProjectBackup {
 
         // Validate every frame ID, day uniqueness, digest, and remap to fresh local UUIDs.
         JSONArray framesArray = manifest.getJSONArray("frames");
-        List<ProjectStore.Frame> restoredFrames = new ArrayList<>(framesArray.length());
+        int totalFrames = framesArray.length();
+        statusProgress.accept("Verifying " + totalFrames + (totalFrames == 1 ? " photo…" : " photos…"));
+        List<ProjectStore.Frame> restoredFrames = new ArrayList<>(totalFrames);
         Map<String, String> idRemap = new HashMap<>();
         Map<String, ProjectStore.Frame> remappedByOldId = new HashMap<>();
         Map<String, File> sourceByNewId = new HashMap<>();
@@ -305,7 +318,10 @@ final class ProjectBackup {
         }
 
         store.replaceAll(restoredFrames, sourceByNewId, restoredRef, restoredFramed, restoredDayStart,
-                order, progress, cancelled);
+                order, count -> {
+                    statusProgress.accept("Restored " + count + " of " + totalFrames + " photos…");
+                    progress.accept(count);
+                }, cancelled);
         return new RestoreResult(store.snapshot(), restoredPresentation);
     }
 

@@ -115,6 +115,9 @@ final class ExportController {
                 host.offsetLabel(false, presentation.crop().y()),
                 host.getResources().getQuantityString(R.plurals.timeline_speed,
                         presentation.speed(), presentation.speed())));
+        LinearLayout.LayoutParams adjustParams = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 46));
+        adjustParams.topMargin = UiKit.dp(host, 8);
+        settings.addView(UiKit.button(host, "Adjust framing & speed", false, host::openTimelineCustomize), adjustParams);
 
         ScrollView scroll = new ScrollView(host);
         scroll.addView(settings);

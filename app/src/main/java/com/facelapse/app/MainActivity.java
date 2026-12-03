@@ -219,7 +219,7 @@ public final class MainActivity extends ComponentActivity {
                     case "importReview", "importSummary" -> importController.confirmCancel();
                     case "baseplate" -> settingsController.returnFromBaseplate();
                     case "editor" -> {
-                        if (editorController != null) editorController.confirmLeave(MainActivity.this::showTimeline);
+                        if (editorController != null) editorController.confirmLeave(MainActivity::showTimeline);
                         else showTimeline();
                     }
                     case "export", "settings", "compare" -> showTimeline();
@@ -389,11 +389,16 @@ public final class MainActivity extends ComponentActivity {
     }
 
     boolean copyCapturesToGallery() {
-        return getPreferences(MODE_PRIVATE).getBoolean(PREF_GALLERY_COPY, true);
+        return getPreferences(MODE_PRIVATE).getBoolean(PREF_GALLERY_COPY, false);
     }
 
     void setCopyCapturesToGallery(boolean enabled) {
         getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_GALLERY_COPY, enabled).apply();
+    }
+
+    void openTimelineCustomize() {
+        customizeOpen = true;
+        showTimeline();
     }
 
     void requestCameraPermission() { cameraPermission.launch(Manifest.permission.CAMERA); }
@@ -498,6 +503,23 @@ public final class MainActivity extends ComponentActivity {
                     recoverHost.setVisibility(View.VISIBLE);
                 });
             });
+        }
+
+        if (store.recoveredFromBackup()) {
+            LinearLayout backupNotice = UiKit.line(this);
+            backupNotice.setGravity(Gravity.CENTER_VERTICAL);
+            backupNotice.setPadding(0, 0, 0, UiKit.dp(this, 8));
+            int extra = store.quarantinedOriginalsCount();
+            String msg = extra > 0
+                    ? "Recovered timeline from backup index (" + extra
+                            + (extra == 1 ? " extra original preserved)." : " extra originals preserved).")
+                    : "Recovered timeline from backup index.";
+            backupNotice.addView(UiKit.text(this, msg, 13, UiKit.ACCENT), new LinearLayout.LayoutParams(0, -2, 1));
+            backupNotice.addView(UiKit.button(this, "Dismiss", false, () -> {
+                store.clearRecoveryNotice();
+                showTimeline();
+            }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 38)));
+            root.addView(backupNotice);
         }
 
         if (notice != null || store.canUndo()) {
@@ -813,8 +835,8 @@ public final class MainActivity extends ComponentActivity {
             timelinePhoto.setAlpha(1f);
             timelinePhoto.setPhoto(cached.preview(), cached.backdrop(), frame.pose(), alignment);
         } else {
-            // Visually signal that the new frame is decoding so a previous frame never masquerades as the new date.
-            timelinePhoto.setAlpha(0.45f);
+            // Visually signal decoding on manual scrub, without flicker during continuous playback.
+            if (!playing) timelinePhoto.setAlpha(0.45f);
             session.loadPreviewAsync(snapshot, frame,
                     () -> !isDestroyed() && pageGeneration == generation && token == frameLoadToken,
                     bundle -> {
@@ -899,10 +921,13 @@ public final class MainActivity extends ComponentActivity {
         int totalRemaining = Math.max(0, snapshot.frames().size() - 1);
         ProjectSession activeSession = session;
         ProjectStore targetStore = store;
+        String deleteMsg = isBaseplate && totalRemaining > 0
+                ? "This photo is your current baseplate. Deleting it will choose another baseplate and re-align your remaining photos. You can undo right after."
+                : "Remove the photo for " + UiKit.dayLabel(frame.day())
+                        + " from your timeline? You can undo right after.";
         new AlertDialog.Builder(this)
                 .setTitle("Delete photo?")
-                .setMessage("Remove the photo for " + UiKit.dayLabel(frame.day())
-                        + " from your timeline? You can undo right after.")
+                .setMessage(deleteMsg)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Delete", (d, w) -> runCancellable("Deleting photo",
                         isBaseplate && totalRemaining > 0 ? "Re-aligning remaining photos…" : "Saving…",
@@ -1303,11 +1328,12 @@ public final class MainActivity extends ComponentActivity {
                 T result = operation.run(job::isCancelled);
                 job.result = result;
                 job.finished = true;
-            } catch (Exception error) {
+            } catch (Throwable error) {
                 if (!(error instanceof CancellationException)) {
                     android.util.Log.e("Facelapse", title, error);
                 }
-                job.error = error;
+                job.error = error instanceof Exception ex
+                        ? ex : new IOException("The operation could not complete due to a device error.", error);
                 job.finished = true;
             }
             main.post(() -> {

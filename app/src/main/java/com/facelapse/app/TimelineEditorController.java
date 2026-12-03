@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -101,21 +102,19 @@ final class TimelineEditorController {
         return false;
     }
 
-    void confirmLeave(Runnable onLeave) {
+    void confirmLeave(Consumer<MainActivity> onLeave) {
         if (!hasUnsavedOrderChanges()) {
-            dispose();
-            onLeave.run();
+            onLeave.accept(host);
             return;
         }
         new AlertDialog.Builder(host)
                 .setTitle("Discard order changes?")
                 .setMessage("You reordered the timeline without saving.")
                 .setNegativeButton("Keep editing", null)
-                .setNeutralButton("Save order", (d, w) -> saveOrder())
+                .setNeutralButton("Save order", (d, w) -> saveOrder(onLeave))
                 .setPositiveButton("Discard", (d, w) -> {
                     host.session().editorState().draftOrder = new ArrayList<>(host.snapshot().frames());
-                    dispose();
-                    onLeave.run();
+                    onLeave.accept(host);
                 })
                 .show();
     }
@@ -124,6 +123,10 @@ final class TimelineEditorController {
         if (disposed) return;
         disposed = true;
         main.removeCallbacks(settleStrip);
+        photo.setImageDrawable(null);
+        Bitmap oldSource = source;
+        source = null;
+        if (oldSource != null && !oldSource.isRecycled()) oldSource.recycle();
         host.session().detectionPool().execute(() -> {
             PhotoEngine.Detector detector = sessionDetector;
             sessionDetector = null;
@@ -132,10 +135,8 @@ final class TimelineEditorController {
     }
 
     void show(LinearLayout root) {
-        UiKit.bar(host, root, "Edit", () -> confirmLeave(host::showTimeline), "Options",
+        UiKit.bar(host, root, "Edit", () -> confirmLeave(MainActivity::showTimeline), "Options",
                 () -> rowOptions(draftOrder.get(editorPosition)), null);
-        root.addView(title);
-        root.addView(hint);
 
         stage.setBackground(UiKit.background(host, UiKit.PANEL, 20, UiKit.BORDER));
         stage.setClipToOutline(true);
@@ -143,9 +144,6 @@ final class TimelineEditorController {
         stage.addView(photo, new FrameLayout.LayoutParams(-1, -1));
         stage.addView(faceTargets, new FrameLayout.LayoutParams(-1, -1));
         stage.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> layoutFaces());
-        LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(-1, 0, 1);
-        previewParams.topMargin = UiKit.dp(host, 8);
-        root.addView(stage, previewParams);
 
         LinearLayout faceControls = UiKit.line(host);
         HorizontalScrollView choicesScroll = new HorizontalScrollView(host);
@@ -154,7 +152,6 @@ final class TimelineEditorController {
         faceControls.addView(choicesScroll, new LinearLayout.LayoutParams(0, -1, 1));
         cropToggle.setVisibility(View.INVISIBLE);
         faceControls.addView(cropToggle, new LinearLayout.LayoutParams(-2, -1));
-        root.addView(faceControls, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 44)));
 
         strip.setContentDescription("Slide the filmstrip to select a frame");
         strip.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
@@ -242,28 +239,51 @@ final class TimelineEditorController {
         slotLayout.topMargin = UiKit.dp(host, 1);
         slotLayout.bottomMargin = UiKit.dp(host, 1);
         filmstrip.addView(slot, slotLayout);
-        root.addView(filmstrip, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 114)));
 
         LinearLayout actions = UiKit.line(host);
         if (host.snapshot().customOrder()) {
             UiKit.addAction(host, actions, "Use date order", () -> {
-                dispose();
                 ProjectStore targetStore = host.store();
                 host.updateProject("Restoring date order", () -> targetStore.saveOrder(List.of()),
                         MainActivity::showTimeline);
             });
         }
-        UiKit.addAction(host, actions, "Save order", this::saveOrder);
-        root.addView(actions);
+        UiKit.addAction(host, actions, "Save order", () -> saveOrder(MainActivity::showTimeline));
+
+        if (UiKit.isCompactLandscape(host)) {
+            LinearLayout split = UiKit.line(host);
+            split.setBaselineAligned(false);
+            split.addView(stage, new LinearLayout.LayoutParams(0, -1, 1.2f));
+            LinearLayout sidebar = UiKit.column(host);
+            sidebar.setPadding(UiKit.dp(host, 12), 0, 0, 0);
+            sidebar.addView(title);
+            sidebar.addView(hint);
+            sidebar.addView(faceControls, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 44)));
+            LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 114));
+            stripParams.topMargin = UiKit.dp(host, 6);
+            sidebar.addView(filmstrip, stripParams);
+            sidebar.addView(new View(host), new LinearLayout.LayoutParams(-1, 0, 1));
+            sidebar.addView(actions);
+            split.addView(sidebar, new LinearLayout.LayoutParams(0, -1, 1f));
+            root.addView(split, new LinearLayout.LayoutParams(-1, 0, 1));
+        } else {
+            root.addView(title);
+            root.addView(hint);
+            LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(-1, 0, 1);
+            previewParams.topMargin = UiKit.dp(host, 8);
+            root.addView(stage, previewParams);
+            root.addView(faceControls, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 44)));
+            root.addView(filmstrip, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 114)));
+            root.addView(actions);
+        }
 
         select(editorPosition);
     }
 
-    private void saveOrder() {
+    private void saveOrder(Consumer<MainActivity> afterSave) {
         List<String> ids = draftOrder.stream().map(ProjectStore.Frame::id).collect(Collectors.toList());
-        dispose();
         ProjectStore targetStore = host.store();
-        host.updateProject("Saving playback order", () -> targetStore.saveOrder(ids), MainActivity::showTimeline);
+        host.updateProject("Saving playback order", () -> targetStore.saveOrder(ids), afterSave);
     }
 
     private int centerPosition() {
@@ -314,6 +334,7 @@ final class TimelineEditorController {
         faceTargets.removeAllViews();
         faceChoices.removeAllViews();
         cropToggle.setVisibility(View.INVISIBLE);
+        Bitmap oldSource = source;
         source = null;
         cropped = null;
         ProjectSession.PreviewBundle cached = host.session().cachedPreview(host.snapshot().previewFile(frame));
@@ -323,6 +344,7 @@ final class TimelineEditorController {
         } else {
             photo.setImageDrawable(null);
         }
+        if (oldSource != null && !oldSource.isRecycled()) oldSource.recycle();
     }
 
     private void loadFrame() {
@@ -332,9 +354,8 @@ final class TimelineEditorController {
         ProjectStore.Frame frame = draftOrder.get(editorPosition);
         ProjectStore.Snapshot snapshot = host.snapshot();
         File original = snapshot.originalFile(frame);
-        File previewFile = snapshot.previewFile(frame);
 
-        host.session().loadPreviewAsync(previewFile,
+        host.session().loadPreviewAsync(snapshot, frame,
                 () -> isCurrent() && requested == request,
                 bundle -> {
                     if (bundle != null) {
@@ -494,10 +515,9 @@ final class TimelineEditorController {
                 .setItems(new String[]{"Move to position", "Move to date", "Use as baseplate",
                         "Choose face", "Delete photo"}, (dialog, which) -> {
                     if (which == 0) moveToPosition(frame);
-                    else if (which == 1) confirmLeave(() -> host.moveToDate(frame));
-                    else if (which == 2) confirmLeave(() -> host.openFrameBaseplate(frame, "editor"));
+                    else if (which == 1) confirmLeave(live -> live.moveToDate(frame));
+                    else if (which == 2) confirmLeave(live -> live.openFrameBaseplate(frame, "editor"));
                     else if (which == 3) {
-                        dispose();
                         host.chooseFrameFace(frame, "editor");
                     } else {
                         confirmDeleteFromEditor(frame);
@@ -581,10 +601,11 @@ final class TimelineEditorController {
                 }
             });
 
-            File file = host.snapshot().previewFile(frame);
+            ProjectStore.Snapshot snap = host.snapshot();
+            File file = snap.previewFile(frame);
             holder.thumbnail.setTag(file);
             holder.thumbnail.setImageDrawable(null);
-            host.session().loadEditorThumbAsync(file,
+            host.session().loadEditorThumbAsync(snap, frame,
                     () -> isCurrent() && holder.thumbnail.getTag() == file,
                     bitmap -> {
                         if (bitmap != null) holder.thumbnail.setImageBitmap(bitmap);

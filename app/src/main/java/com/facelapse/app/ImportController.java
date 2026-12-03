@@ -258,7 +258,7 @@ final class ImportController {
         String heading = reviewDate == null ? "Choose a date"
                 : conflict ? "Review duplicate date"
                 : closeWinner ? "Confirm batch photo" : "Review photo";
-        UiKit.bar(host, root, heading, null, null, null, null);
+        UiKit.bar(host, root, heading, this::confirmCancel, null, null, null);
 
         String message = reviewDate == null ? "We couldn’t find a capture date for this photo."
                 : conflict ? (reviewing.shifted() && state.incoming.containsKey(reviewDate)
@@ -271,14 +271,8 @@ final class ImportController {
                         ? "Multiple faces found. Tap Choose face or keep this photo centered."
                         : "Choose a face or keep this photo centered.")
                 : "Review the updated crop before using this photo.";
-        root.addView(UiKit.text(host, message, 15, UiKit.MUTED));
 
-        TextView fileName = UiKit.text(host, reviewing.name(), 13, UiKit.MUTED);
-        fileName.setMaxLines(1);
-        fileName.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        fileName.setPadding(0, UiKit.dp(host, 4), 0, UiKit.dp(host, 12));
-        root.addView(fileName);
-
+        LinearLayout previewSection = UiKit.column(host);
         LinearLayout previewRow = UiKit.line(host);
         previewRow.setBaselineAligned(false);
         if (conflict) {
@@ -288,7 +282,7 @@ final class ImportController {
             compareLabels.addView(UiKit.text(host, "Imported photo", 13, UiKit.MUTED),
                     new LinearLayout.LayoutParams(0, -2, 1));
             compareLabels.setPadding(0, 0, 0, UiKit.dp(host, 6));
-            root.addView(compareLabels);
+            previewSection.addView(compareLabels);
             ProjectSession.ImportState.StagedPick staged = state.incoming.get(reviewDate);
             ProjectStore.Frame existing = host.existingFrame(reviewDate);
             ImageView current = UiKit.imagePanel(host);
@@ -296,7 +290,7 @@ final class ImportController {
                 host.showRendered(current, staged.photo().file(), staged.photo().pose());
             } else if (existing != null) {
                 int generation = host.pageGeneration();
-                host.session().loadPreviewAsync(host.snapshot().previewFile(existing),
+                host.session().loadPreviewAsync(host.snapshot(), existing,
                         () -> !host.isDestroyed() && host.pageGeneration() == generation,
                         bundle -> {
                             if (bundle != null) current.setImageBitmap(bundle.preview());
@@ -311,23 +305,31 @@ final class ImportController {
         host.showRendered(candidate, reviewing.file(), reviewing.pose());
         candidate.setContentDescription("Incoming photo, " + reviewing.name());
         previewRow.addView(candidate, new LinearLayout.LayoutParams(0, -1, 1));
-        root.addView(previewRow, new LinearLayout.LayoutParams(-1, 0, 1));
+        previewSection.addView(previewRow, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout controlsColumn = UiKit.column(host);
+        controlsColumn.addView(UiKit.text(host, message, 15, UiKit.MUTED));
+        TextView fileName = UiKit.text(host, reviewing.name(), 13, UiKit.MUTED);
+        fileName.setMaxLines(1);
+        fileName.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        fileName.setPadding(0, UiKit.dp(host, 4), 0, UiKit.dp(host, 8));
+        controlsColumn.addView(fileName);
 
         if (group.size() > 1) {
-            UiKit.addButton(host, root, host.getString(R.string.compare_batch_photos, group.size()), false,
+            UiKit.addButton(host, controlsColumn, host.getString(R.string.compare_batch_photos, group.size()), false,
                     () -> showAlternativesDialog(group, chosen -> {
                         state.reviewing = chosen;
                         showImportReview();
                     }), 8);
         }
         if (reviewing.pose() == null) {
-            UiKit.addButton(host, root, "Choose face", false, () -> host.chooseFace(
+            UiKit.addButton(host, controlsColumn, "Choose face", false, () -> host.chooseFace(
                     reviewing.file(), host.snapshot().alignment(), false,
                     live -> live.importController().showImportReview(),
                     (live, selectedPose) -> live.importController().onFaceChosenForReview(reviewing, selectedPose)), 8);
         }
 
-        UiKit.addButton(host, root,
+        UiKit.addButton(host, controlsColumn,
                 reviewDate == null ? "Set photo date" : UiKit.dayLabel(reviewDate) + " · Change date",
                 false, () -> host.pickDate(reviewDate == null ? LocalDate.now() : reviewDate, date -> {
                     state.reviewDate = date;
@@ -335,35 +337,35 @@ final class ImportController {
                 }), 10);
 
         if (conflict) {
-            UiKit.addButton(host, root, "Keep existing photo", true, () -> {
+            UiKit.addButton(host, controlsColumn, "Keep existing photo", true, () -> {
                 state.skipped++;
                 state.position++;
                 advanceImport();
             }, 8);
-            Button replace = UiKit.addButton(host, root, "Replace photo", false, () -> {
+            Button replace = UiKit.addButton(host, controlsColumn, "Replace photo", false, () -> {
                 state.incoming.put(reviewDate, new ProjectSession.ImportState.StagedPick(reviewing, reviewing.day()));
                 state.position++;
                 advanceImport();
             }, 8);
             replace.setEnabled(reviewDate != null);
         } else {
-            Button accept = UiKit.addButton(host, root, "Use photo", true, () -> {
+            Button accept = UiKit.addButton(host, controlsColumn, "Use photo", true, () -> {
                 state.incoming.put(reviewDate, new ProjectSession.ImportState.StagedPick(reviewing, reviewing.day()));
                 state.position++;
                 advanceImport();
             }, 8);
             accept.setEnabled(reviewDate != null);
             if (reviewDate == null) {
-                UiKit.addButton(host, root, "Keep in order without dates", false,
+                UiKit.addButton(host, controlsColumn, "Keep in order without dates", false,
                         this::keepRemainingUndatedInOrder, 8);
             }
-            UiKit.addButton(host, root, "Skip photo", false, () -> {
+            UiKit.addButton(host, controlsColumn, "Skip photo", false, () -> {
                 state.skipped++;
                 state.position++;
                 advanceImport();
             }, 8);
             if (reviewDate != null && state.position + 1 < state.queue.size()) {
-                UiKit.addButton(host, root, "Accept remaining picks", false, () -> {
+                UiKit.addButton(host, controlsColumn, "Accept remaining picks", false, () -> {
                     state.acceptRemainingPicks = true;
                     state.incoming.put(reviewDate, new ProjectSession.ImportState.StagedPick(reviewing, reviewing.day()));
                     state.position++;
@@ -372,7 +374,7 @@ final class ImportController {
             }
         }
         if (host.existingFrame(reviewDate) != null && state.position + 1 < state.queue.size()) {
-            UiKit.addButton(host, root, "Keep all saved photos", false, () -> {
+            UiKit.addButton(host, controlsColumn, "Keep all saved photos", false, () -> {
                 state.keepSavedOnConflict = true;
                 state.skipped++;
                 state.position++;
@@ -383,7 +385,25 @@ final class ImportController {
             TextView remaining = UiKit.text(host, "Photo " + (state.position + 1) + " of " + state.queue.size(),
                     13, UiKit.MUTED);
             remaining.setGravity(Gravity.CENTER);
-            root.addView(remaining);
+            remaining.setPadding(0, UiKit.dp(host, 6), 0, 0);
+            controlsColumn.addView(remaining);
+        }
+
+        android.widget.ScrollView controlsScroll = new android.widget.ScrollView(host);
+        controlsScroll.addView(controlsColumn);
+
+        if (UiKit.isCompactLandscape(host)) {
+            LinearLayout split = UiKit.line(host);
+            split.setBaselineAligned(false);
+            split.addView(previewSection, new LinearLayout.LayoutParams(0, -1, 1.15f));
+            controlsScroll.setPadding(UiKit.dp(host, 12), 0, 0, 0);
+            split.addView(controlsScroll, new LinearLayout.LayoutParams(0, -1, 1f));
+            root.addView(split, new LinearLayout.LayoutParams(-1, 0, 1));
+        } else {
+            root.addView(previewSection, new LinearLayout.LayoutParams(-1, 0, 1.1f));
+            LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, 0, 1f);
+            scrollParams.topMargin = UiKit.dp(host, 8);
+            root.addView(controlsScroll, scrollParams);
         }
     }
 

@@ -160,16 +160,8 @@ final class TimelinePreview extends View {
         transform.postTranslate(left, top);
         int state = canvas.save();
         canvas.clipRect(viewport);
-        if (photoCorners != null) {
-            transform.mapPoints(mappedCorners, photoCorners);
-            footprint.rewind();
-            footprint.moveTo(mappedCorners[0], mappedCorners[1]);
-            footprint.lineTo(mappedCorners[2], mappedCorners[3]);
-            footprint.lineTo(mappedCorners[4], mappedCorners[5]);
-            footprint.lineTo(mappedCorners[6], mappedCorners[7]);
-            footprint.close();
-            canvas.clipPath(footprint);
-        }
+        PhotoEngine.clipAlignedForeground(canvas, transform, bitmap.getWidth(), bitmap.getHeight(),
+                photoCorners, footprint, mappedCorners);
         canvas.drawBitmap(bitmap, transform, paint);
         canvas.restoreToCount(state);
 

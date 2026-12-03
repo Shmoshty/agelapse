@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PointF;
 import android.graphics.RectF;
 
@@ -111,7 +112,11 @@ final class PhotoEngine {
 
     record Detection(List<DetectedFace> faces, String fallback) {
         Pose baselinePose() {
-            return fallback == null ? faces.get(0).pose() : null;
+            if (fallback != null) return null;
+            for (DetectedFace face : faces) {
+                if (face.pose() != null) return face.pose();
+            }
+            return null;
         }
     }
 
@@ -249,8 +254,18 @@ final class PhotoEngine {
         Bitmap crop = Bitmap.createBitmap(bitmap, left, top, roiWidth, roiHeight);
         Bitmap normalized = crop;
         try {
-            if (targetW != roiWidth || targetH != roiHeight) {
-                normalized = Bitmap.createScaledBitmap(crop, targetW, targetH, true);
+            // Progressive 2x downscale avoids high-frequency aliasing on large camera ROIs.
+            while (normalized.getWidth() > targetW * 2 && normalized.getHeight() > targetH * 2) {
+                int halfW = Math.max(targetW, normalized.getWidth() / 2);
+                int halfH = Math.max(targetH, normalized.getHeight() / 2);
+                Bitmap stepped = Bitmap.createScaledBitmap(normalized, halfW, halfH, true);
+                if (normalized != crop && normalized != bitmap) normalized.recycle();
+                normalized = stepped;
+            }
+            if (normalized.getWidth() != targetW || normalized.getHeight() != targetH) {
+                Bitmap scaled = Bitmap.createScaledBitmap(normalized, targetW, targetH, true);
+                if (normalized != crop && normalized != bitmap) normalized.recycle();
+                normalized = scaled;
             }
             int[] pixels = new int[targetW * targetH];
             normalized.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH);
@@ -282,7 +297,8 @@ final class PhotoEngine {
         if (count == 0) return 0f;
         double rms = Math.sqrt(squaredLaplacian / count);
         double meanLuma = sumLuma / count;
-        double exposureScale = 128.0 / Math.max(40.0, Math.min(180.0, meanLuma));
+        // Sub-linear exposure compensation prevents amplifying sensor noise in dim selfies.
+        double exposureScale = Math.sqrt(128.0 / Math.max(40.0, Math.min(180.0, meanLuma)));
         return (float) (rms * exposureScale);
     }
 
@@ -328,14 +344,16 @@ final class PhotoEngine {
             double residual = HermesAlignment.residual(pose, reference);
             float turn = Math.abs(pose.yaw() - reference.yaw());
             float tilt = Math.abs(pose.pitch() - reference.pitch());
-            String cue = hermesQualityCue(residual, turn, tilt, coverage, pose.openness(), minOpenness, pose.sharpness());
+            QualityGate gate = hermesQualityGate(residual, turn, tilt, coverage, pose.openness(),
+                    minOpenness, pose.sharpness());
             double coveragePenalty = Math.max(0.0, 0.96 - coverage) * 0.6;
             double openBaseline = Math.min(0.65, reference.openness() > 0f ? reference.openness() * 0.9 : 0.65);
             double opennessPenalty = Math.max(0.0, openBaseline - pose.openness()) * 0.12;
             double sharpnessPenalty = Math.max(0.0, 5.0 - pose.sharpness()) * 0.015;
             double sharpnessTieBreaker = Math.max(0.0, Math.min(1.0, (pose.sharpness() - 5.0) / 10.0)) * 0.004;
             double score = 1.0 - residual - coveragePenalty - opennessPenalty - sharpnessPenalty + sharpnessTieBreaker;
-            return new Choice(file, pose, cue, cue == null ? score : score - 1.0, true, false, false);
+            return new Choice(file, pose, gate == null ? null : gate.cue(),
+                    gate == null ? score : score - gate.penalty(), true, false, false);
         }
 
         if (pose.anchors() != null) {
@@ -373,17 +391,23 @@ final class PhotoEngine {
         return new Choice(file, pose, cue, score - (cue == null ? 0 : 100));
     }
 
-    private static String hermesQualityCue(double residual, float turn, float tilt,
-                                           float coverage, float openness, float minOpenness, float sharpness) {
+    private record QualityGate(String cue, double penalty) {}
+
+    /**
+     * Tiered quality gating: every flagged shot ranks strictly below unflagged shots, while preserving
+     * severity ordering among flagged shots (blink < blur < clipping < pose/expression miss).
+     */
+    private static QualityGate hermesQualityGate(double residual, float turn, float tilt,
+                                                 float coverage, float openness, float minOpenness, float sharpness) {
+        if (openness < minOpenness) return new QualityGate("Try another shot with your eyes open.", 1.6);
+        if (sharpness < MIN_HERMES_SHARPNESS) return new QualityGate("Hold the phone steady and try another shot.", 1.2);
+        if (coverage < MIN_HERMES_COVERAGE) return new QualityGate("Leave a little more room around your face.", 0.8);
         if (turn > MAX_HEAD_TURN_DEG || tilt > MAX_HEAD_TILT_DEG) {
-            return "Look straight toward the reference.";
+            return new QualityGate("Look straight toward the reference.", 0.6);
         }
         if (!Double.isFinite(residual) || residual > MAX_HERMES_RESIDUAL) {
-            return "Expression or framing differs from reference.";
+            return new QualityGate("Expression or framing differs from reference.", 0.5);
         }
-        if (coverage < MIN_HERMES_COVERAGE) return "Leave a little more room around your face.";
-        if (openness < minOpenness) return "Try another shot with your eyes open.";
-        if (sharpness < MIN_HERMES_SHARPNESS) return "Hold the phone steady and try another shot.";
         return null;
     }
 
@@ -473,11 +497,10 @@ final class PhotoEngine {
             }
             presentation.mapAlignedFrame(framing, PREVIEW_WIDTH, PREVIEW_HEIGHT, width, height,
                     timelineFocus(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT));
-            RectF alignedArea = new RectF(0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT);
-            framing.mapRect(alignedArea);
+            float[] corners = pose == null ? null : alignedCorners(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT);
             alignment.postConcat(framing);
             canvas.save();
-            canvas.clipRect(alignedArea);
+            clipAlignedForeground(canvas, framing, PREVIEW_WIDTH, PREVIEW_HEIGHT, corners, new Path(), new float[8]);
             canvas.drawBitmap(source, alignment, paint);
             canvas.restore();
             return result;
@@ -486,6 +509,28 @@ final class PhotoEngine {
             throw error;
         } finally {
             source.recycle();
+        }
+    }
+
+    /**
+     * Clips to the exact visible foreground crop shared between TimelinePreview and MP4 export:
+     * the mapped aligned 3:4 area intersected with the transformed source-photo polygon so
+     * rotated or partially covered photos reveal the blurred backdrop cleanly in both paths.
+     */
+    static void clipAlignedForeground(Canvas canvas, Matrix framing, int previewWidth, int previewHeight,
+                                      float[] alignedPhotoCorners, Path scratchPath, float[] scratchCorners) {
+        RectF alignedArea = new RectF(0, 0, previewWidth, previewHeight);
+        framing.mapRect(alignedArea);
+        canvas.clipRect(alignedArea);
+        if (alignedPhotoCorners != null) {
+            framing.mapPoints(scratchCorners, alignedPhotoCorners);
+            scratchPath.rewind();
+            scratchPath.moveTo(scratchCorners[0], scratchCorners[1]);
+            scratchPath.lineTo(scratchCorners[2], scratchCorners[3]);
+            scratchPath.lineTo(scratchCorners[4], scratchCorners[5]);
+            scratchPath.lineTo(scratchCorners[6], scratchCorners[7]);
+            scratchPath.close();
+            canvas.clipPath(scratchPath);
         }
     }
 
