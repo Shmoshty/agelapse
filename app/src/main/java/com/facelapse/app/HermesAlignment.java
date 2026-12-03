@@ -82,7 +82,14 @@ final class HermesAlignment {
                     float openness = opennessFromEar(Math.min(leftEar, rightEar));
                     float sharpness = PhotoEngine.sharpness(bitmap, (lx + rx) * width / 2f,
                             (ly + ry) * height / 2f, eyeSpanPx);
-                    pose = new PhotoEngine.Pose(lx, ly, rx, ry, 0, 0, openness, sharpness, aspect,
+                    float yaw = estimateYawDegrees(lx, ly, rx, ry,
+                            mesh.get(1).x(), mesh.get(1).y(),
+                            mesh.get(234).x(), mesh.get(234).y(),
+                            mesh.get(454).x(), mesh.get(454).y(), aspect);
+                    float pitch = estimatePitchDegrees(lx, ly, rx, ry,
+                            mesh.get(1).x(), mesh.get(1).y(),
+                            mesh.get(152).x(), mesh.get(152).y(), aspect);
+                    pose = new PhotoEngine.Pose(lx, ly, rx, ry, yaw, pitch, openness, sharpness, aspect,
                             List.copyOf(anchors));
                 }
                 detected.add(new PhotoEngine.DetectedFace(pose, new float[]{left, top, right, bottom},
@@ -96,6 +103,54 @@ final class HermesAlignment {
         } finally {
             image.close();
         }
+    }
+
+    /**
+     * Estimates head yaw in degrees from nose-tip asymmetry between the left/right cheek edges
+     * projected onto the eye-line axis (0 deg = frontal, positive/negative = turned left/right).
+     */
+    static float estimateYawDegrees(float lx, float ly, float rx, float ry,
+                                    float noseX, float noseY,
+                                    float leftCheekX, float leftCheekY,
+                                    float rightCheekX, float rightCheekY, float aspect) {
+        double ex = (rx - lx) * aspect;
+        double ey = ry - ly;
+        double eyeSpan = Math.hypot(ex, ey);
+        if (eyeSpan <= 1e-6) return 0f;
+        double ux = ex / eyeSpan;
+        double uy = ey / eyeSpan;
+        double midX = (lx + rx) * aspect / 2.0;
+        double midY = (ly + ry) / 2.0;
+        double noseProj = ((noseX * aspect - midX) * ux + (noseY - midY) * uy);
+        double leftDist = Math.abs(((leftCheekX * aspect - noseX * aspect) * ux + (leftCheekY - noseY) * uy));
+        double rightDist = Math.abs(((rightCheekX * aspect - noseX * aspect) * ux + (rightCheekY - noseY) * uy));
+        double cheekTotal = leftDist + rightDist;
+        double asymmetry = cheekTotal > 1e-6 ? (leftDist - rightDist) / cheekTotal : (noseProj / eyeSpan);
+        double clamped = Math.max(-1.0, Math.min(1.0, asymmetry));
+        return (float) (clamped * 55.0);
+    }
+
+    /**
+     * Estimates head pitch in degrees from nose-tip vertical ratio between the eye midpoint and chin
+     * along the face vertical axis (0 deg = neutral ~0.46 ratio, positive = chin down, negative = chin up).
+     */
+    static float estimatePitchDegrees(float lx, float ly, float rx, float ry,
+                                      float noseX, float noseY,
+                                      float chinX, float chinY, float aspect) {
+        double ex = (rx - lx) * aspect;
+        double ey = ry - ly;
+        double eyeSpan = Math.hypot(ex, ey);
+        if (eyeSpan <= 1e-6) return 0f;
+        // Downward face normal perpendicular to the eye line.
+        double vx = -ey / eyeSpan;
+        double vy = ex / eyeSpan;
+        double midX = (lx + rx) * aspect / 2.0;
+        double midY = (ly + ry) / 2.0;
+        double chinDown = (chinX * aspect - midX) * vx + (chinY - midY) * vy;
+        double noseDown = (noseX * aspect - midX) * vx + (noseY - midY) * vy;
+        if (chinDown <= 1e-6) return 0f;
+        double ratio = noseDown / chinDown;
+        return (float) Math.max(-45.0, Math.min(45.0, (ratio - 0.46) * 110.0));
     }
 
     private static float eyeAspectRatio(List<NormalizedLandmark> mesh, int outer, int inner,

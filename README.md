@@ -46,7 +46,14 @@ when launching the emulator. Use a physical phone to check real capture framing 
 - **Settings** lets you change the project day start, toggle automatic gallery copies, choose a
   timeline or standalone baseplate (re-analyzing legacy frames or multi-face frames as needed),
   and create or restore full local **ZIP backups** containing all originals, dates, order, saved
-  face choices, baseplate, and playback framing settings.
+  face choices, baseplate, and playback framing settings. Restore validates all manifest IDs,
+  dates, playback order, and SHA-256 digests before committing, remaps restored photos to fresh
+  local IDs on the same storage volume, and checks free disk space rather than capping archives
+  at 1 GiB. If the local timeline index is ever damaged, the startup recovery screen also lets
+  you restore directly from a backup ZIP.
+- Active background jobs (import, export, baseplate alignment, backup/restore) and in-progress
+  camera batches, import reviews, and editor drafts survive screen rotation. Unsaved camera
+  drafts left behind by process death can be resumed or discarded from the timeline.
 - **Edit** shows a recyclable filmstrip you can swipe through. The frame in the highlighted
   center slot is active. Up to 10 faces can be detected per photo; tap any face directly or use
   the face chips to switch alignment (kept in sync if the frame is the active baseplate). Touch

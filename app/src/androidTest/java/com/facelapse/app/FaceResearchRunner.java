@@ -110,6 +110,14 @@ public final class FaceResearchRunner extends Instrumentation {
                 if (res.snapshot().frames().size() != 2) throw new IOException("Backup restore count mismatch");
             }
 
+            // Verify Hermes native landmarker initialization and detection call
+            if (PhotoEngine.usesHermes(getTargetContext())) {
+                try (PhotoEngine.Detector detector = PhotoEngine.detector(getTargetContext())) {
+                    PhotoEngine.Detection det = PhotoEngine.detect(sample1, detector);
+                    if (det == null) throw new IOException("Hermes detector returned null");
+                }
+            }
+
             // Verify real MediaCodec + EGL MP4 export on ALL FOUR aspect ratio presets
             List<ProjectStore.Frame> frames = restoredStore.snapshot().frames();
             for (VideoExporter.Framing framing : VideoExporter.Framing.values()) {

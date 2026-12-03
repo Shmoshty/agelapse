@@ -36,7 +36,7 @@ import java.util.stream.Collectors;
 /**
  * Scalable filmstrip editor backed by RecyclerView + ItemTouchHelper + LinearSnapHelper.
  * Reuses a single FaceLandmarker session, caches face detections, decodes each photo once,
- * guards unsaved order edits, and supports direct face selection & frame deletion.
+ * guards unsaved order edits, centers tapped tiles cleanly, and preserves position across edits.
  */
 final class TimelineEditorController {
     private final MainActivity host;
@@ -178,6 +178,7 @@ final class TimelineEditorController {
                 }
                 adapter.notifyItemMoved(from, to);
                 editorPosition = to;
+                host.setEditorPosition(editorPosition);
                 updateHeaderText();
                 return true;
             }
@@ -267,6 +268,17 @@ final class TimelineEditorController {
         return layoutManager.getPosition(snapView);
     }
 
+    private void centerOnTile(View tileView, int targetPosition) {
+        int[] distance = snapHelper.calculateDistanceToFinalSnap(layoutManager, tileView);
+        if (distance != null && distance[0] != 0) {
+            strip.smoothScrollBy(distance[0], 0);
+        } else {
+            layoutManager.scrollToPositionWithOffset(targetPosition, 0);
+        }
+        select(targetPosition);
+        queueSettle();
+    }
+
     private void queueSettle() {
         main.removeCallbacks(settleStrip);
         if (stripReady && !disposed) main.postDelayed(settleStrip, 90);
@@ -289,6 +301,7 @@ final class TimelineEditorController {
 
     private void select(int index) {
         editorPosition = Math.max(0, Math.min(index, draftOrder.size() - 1));
+        host.setEditorPosition(editorPosition);
         request++;
         ProjectStore.Frame frame = draftOrder.get(editorPosition);
         updateHeaderText();
@@ -299,7 +312,7 @@ final class TimelineEditorController {
         cropToggle.setVisibility(View.INVISIBLE);
         source = null;
         cropped = null;
-        ProjectSession.PreviewBundle cached = host.session().cachedPreview(host.store().preview(frame));
+        ProjectSession.PreviewBundle cached = host.session().cachedPreview(host.snapshot().previewFile(frame));
         if (cached != null) {
             cropped = cached.preview();
             photo.setImageBitmap(cached.preview());
@@ -313,15 +326,18 @@ final class TimelineEditorController {
         hint.setText(host.getString(R.string.editor_hint_checking));
         int requested = request;
         ProjectStore.Frame frame = draftOrder.get(editorPosition);
-        File original = host.store().original(frame);
-        File previewFile = host.store().preview(frame);
+        ProjectStore.Snapshot snapshot = host.snapshot();
+        File original = snapshot.originalFile(frame);
+        File previewFile = snapshot.previewFile(frame);
 
-        host.session().loadPreviewAsync(previewFile, bundle -> {
-            if (isCurrent() && requested == request && bundle != null) {
-                cropped = bundle.preview();
-                if (!showingFaces || source == null) photo.setImageBitmap(bundle.preview());
-            }
-        });
+        host.session().loadPreviewAsync(previewFile,
+                () -> isCurrent() && requested == request,
+                bundle -> {
+                    if (bundle != null) {
+                        cropped = bundle.preview();
+                        if (!showingFaces || source == null) photo.setImageBitmap(bundle.preview());
+                    }
+                });
 
         host.session().detectionPool().execute(() -> {
             if (disposed || !isCurrent()) return;
@@ -469,10 +485,8 @@ final class TimelineEditorController {
                         "Choose face", "Delete photo"}, (dialog, which) -> {
                     if (which == 0) moveToPosition(frame);
                     else if (which == 1) confirmLeave(() -> host.moveToDate(frame));
-                    else if (which == 2) {
-                        dispose();
-                        host.openFrameBaseplate(frame, host::showEditor);
-                    } else if (which == 3) {
+                    else if (which == 2) confirmLeave(() -> host.openFrameBaseplate(frame, "editor"));
+                    else if (which == 3) {
                         dispose();
                         host.chooseFrameFace(frame, host::showEditor);
                     } else {
@@ -560,13 +574,11 @@ final class TimelineEditorController {
             holder.itemView.setOnClickListener(view -> {
                 int current = holder.getBindingAdapterPosition();
                 if (current != RecyclerView.NO_POSITION) {
-                    strip.smoothScrollToPosition(current);
-                    select(current);
-                    queueSettle();
+                    centerOnTile(holder.itemView, current);
                 }
             });
 
-            File file = host.store().preview(frame);
+            File file = host.snapshot().previewFile(frame);
             holder.thumbnail.setTag(file);
             holder.thumbnail.setImageDrawable(null);
             ProjectSession.PreviewBundle cached = host.session().cachedPreview(file);

@@ -9,6 +9,7 @@ import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.TextView;
 
 import java.io.File;
 import java.io.IOException;
@@ -26,21 +27,38 @@ import java.util.function.Consumer;
 /** Manages Baseplate selection, Project day start, Gallery export preference, and Project backup/restore. */
 final class SettingsController {
     private final MainActivity host;
-    private File baseplateStage;
-    private Runnable baseplateReturnTo;
+    private final ProjectSession.BaseplateState state;
 
-    SettingsController(MainActivity host) {
+    SettingsController(MainActivity host, ProjectSession.BaseplateState state) {
         this.host = host;
+        this.state = state;
     }
 
-    Runnable baseplateReturnTo() {
-        return baseplateReturnTo != null ? baseplateReturnTo : host::showSettings;
+    void returnFromBaseplate() {
+        String target = state.returnScreen;
+        if ("timeline".equals(target)) host.showTimeline();
+        else if ("editor".equals(target)) host.showEditor();
+        else host.showSettings();
     }
 
     void clearBaseplate() {
-        File staging = baseplateStage;
-        baseplateStage = null;
+        File staging = state.stage;
+        state.stage = null;
+        state.previewFrame = null;
+        state.previewCandidate = null;
         if (staging != null) host.session().releaseStage(staging);
+    }
+
+    boolean hasActiveBaseplatePreview() {
+        return state.previewFrame != null || state.previewCandidate != null;
+    }
+
+    void resumeBaseplatePreview() {
+        if (hasActiveBaseplatePreview()) {
+            previewBaseplate(state.previewFrame, state.previewCandidate, state.returnScreen);
+        } else {
+            host.showSettings();
+        }
     }
 
     void show(LinearLayout root) {
@@ -56,11 +74,11 @@ final class SettingsController {
             thumbnail.setContentDescription("Current baseplate");
             settings.addView(thumbnail, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 130)));
             int generation = host.pageGeneration();
-            host.session().loadPreviewAsync(host.store().preview(snapshot.reference()), bundle -> {
-                if (!host.isDestroyed() && host.pageGeneration() == generation && bundle != null) {
-                    thumbnail.setImageBitmap(bundle.preview());
-                }
-            });
+            host.session().loadPreviewAsync(snapshot.previewFile(snapshot.reference()),
+                    () -> !host.isDestroyed() && host.pageGeneration() == generation,
+                    bundle -> {
+                        if (bundle != null) thumbnail.setImageBitmap(bundle.preview());
+                    });
         }
         if (!snapshot.frames().isEmpty()) {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 52));
@@ -68,7 +86,7 @@ final class SettingsController {
             settings.addView(UiKit.button(host, "Use selected timeline photo", false, () -> {
                 var current = snapshot.frames();
                 ProjectStore.Frame frame = current.get(Math.min(host.selectedIndex(), current.size() - 1));
-                host.openFrameBaseplate(frame, host::showSettings);
+                host.openFrameBaseplate(frame, "settings");
             }), params);
         }
         LinearLayout.LayoutParams importParams = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 52));
@@ -92,8 +110,22 @@ final class SettingsController {
         UiKit.paddedText(host, settings, "Copies each saved camera shot to Pictures/Facelapse.");
 
         UiKit.paddedText(host, settings, "Project backup");
-        UiKit.paddedText(host, settings, "Export all original photos, dates, face choices, and settings to a local ZIP archive.");
+        TextView backupInfo = UiKit.text(host,
+                "Export all original photos, dates, face choices, and settings to a local ZIP archive.",
+                15, UiKit.MUTED);
+        backupInfo.setPadding(0, UiKit.dp(host, 4), 0, UiKit.dp(host, 4));
+        settings.addView(backupInfo);
         if (!snapshot.frames().isEmpty() || snapshot.reference() != null) {
+            int generation = host.pageGeneration();
+            host.session().decodePool().execute(() -> {
+                long bytes = host.store().projectSizeBytes();
+                String sizeText = host.getString(R.string.backup_project_size, ProjectBackup.formatSize(bytes));
+                host.runOnUiThread(() -> {
+                    if (!host.isDestroyed() && host.pageGeneration() == generation) {
+                        backupInfo.setText(sizeText);
+                    }
+                });
+            });
             LinearLayout.LayoutParams backupParams = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 52));
             backupParams.topMargin = UiKit.dp(host, 6);
             settings.addView(UiKit.button(host, "Back up project (ZIP)", false,
@@ -123,7 +155,7 @@ final class SettingsController {
     }
 
     private void confirmRestore() {
-        if (host.snapshot().frames().isEmpty()) {
+        if (host.snapshot() == null || host.snapshot().frames().isEmpty()) {
             host.launchBackupRestore();
             return;
         }
@@ -166,47 +198,60 @@ final class SettingsController {
 
     void restoreBackupFrom(Uri source) {
         if (source == null) return;
-        File stage = new File(host.getCacheDir(), "backup-" + UUID.randomUUID());
-        host.session().registerStage(stage);
-        host.runCancellable("Restoring backup", "Reading backup archive…", cancelled -> {
+        boolean recoveryMode = host.snapshot() == null;
+        host.runCancellable("Restoring backup", "Validating and extracting backup…", cancelled -> {
+            ProjectStore targetStore = host.store() != null ? host.store() : host.session().openRecoveryStore();
+            File stage = targetStore.newRestoreStageDir();
+            host.session().registerStage(stage);
             try (InputStream in = host.getContentResolver().openInputStream(source)) {
                 if (in == null) throw new IOException("Couldn’t open the backup file.");
-                return ProjectBackup.restoreBackup(in, stage, host.store(),
+                return ProjectBackup.restoreBackup(in, stage, targetStore, 128L * 1024 * 1024,
+                        () -> allocatableBytes(stage),
                         count -> host.progress("Restored " + count + " photos…"), cancelled);
             } finally {
                 host.session().releaseStage(stage);
             }
-        }, result -> {
-            host.onBackupRestored(result);
-        }, error -> {
-            host.showSettings();
+        }, host::onBackupRestored, error -> {
+            if (recoveryMode) host.showTimeline();
+            else host.showSettings();
             if (!(error instanceof CancellationException)) host.showError(error);
         });
     }
 
+    private long allocatableBytes(File path) {
+        try {
+            android.os.storage.StorageManager sm = host.getSystemService(android.os.storage.StorageManager.class);
+            if (sm != null) return sm.getAllocatableBytes(sm.getUuidForPath(path));
+        } catch (IOException | RuntimeException ignored) {}
+        return 0L;
+    }
+
     void loadBaseplate(Uri uri) {
         clearBaseplate();
-        baseplateStage = new File(host.getCacheDir(), "baseplate-" + UUID.randomUUID());
-        File stage = baseplateStage;
+        state.stage = new File(host.getCacheDir(), "baseplate-" + UUID.randomUUID());
+        File stage = state.stage;
         host.session().registerStage(stage);
         host.runCancellable("Opening baseplate", "Checking the photo…", cancelled -> {
             var scan = ProjectStore.scan(host, List.of(uri), stage, host.snapshot().dayStart(),
                     count -> {}, cancelled);
             if (scan.ready().isEmpty()) throw new IOException("Couldn’t read the baseplate photo.");
             return scan.ready().get(0);
-        }, candidate -> previewBaseplate(null, candidate, host::showSettings), error -> {
+        }, candidate -> previewBaseplate(null, candidate, "settings"), error -> {
             clearBaseplate();
             host.showSettings();
             if (!(error instanceof CancellationException)) host.showError(error);
         });
     }
 
-    void previewBaseplate(ProjectStore.Frame frame, ProjectStore.Candidate candidate, Runnable returnTo) {
-        baseplateReturnTo = returnTo != null ? returnTo : host::showSettings;
+    void previewBaseplate(ProjectStore.Frame frame, ProjectStore.Candidate candidate, String returnScreen) {
+        state.previewFrame = frame;
+        state.previewCandidate = candidate;
+        state.returnScreen = returnScreen != null ? returnScreen : "settings";
         PhotoEngine.Pose pose = frame == null ? candidate.pose() : frame.pose();
-        File source = frame == null ? candidate.file() : host.store().original(frame);
+        ProjectStore.Snapshot snapshot = host.snapshot();
+        File source = frame == null ? candidate.file() : snapshot.originalFile(frame);
         LinearLayout root = host.openPage("baseplate");
-        UiKit.bar(host, root, "Preview baseplate", baseplateReturnTo, null, null, null);
+        UiKit.bar(host, root, "Preview baseplate", this::returnFromBaseplate, null, null, null);
         LinearLayout samples = UiKit.line(host);
         addAlignmentSample(samples, "Baseplate", source, pose, pose);
         if (pose == null && candidate != null) {
@@ -214,13 +259,13 @@ final class SettingsController {
             offerBaseplateFace(root, candidate);
             return;
         }
-        List<ProjectStore.Frame> available = host.snapshot().frames();
+        List<ProjectStore.Frame> available = snapshot.frames();
         if (!available.isEmpty()) {
             ProjectStore.Frame first = available.get(0);
-            addAlignmentSample(samples, "First frame", host.store().original(first), first.pose(), pose);
+            addAlignmentSample(samples, "First frame", snapshot.originalFile(first), first.pose(), pose);
             if (available.size() > 1) {
                 ProjectStore.Frame latest = available.get(available.size() - 1);
-                addAlignmentSample(samples, "Last frame", host.store().original(latest), latest.pose(), pose);
+                addAlignmentSample(samples, "Last frame", snapshot.originalFile(latest), latest.pose(), pose);
             }
         }
         root.addView(samples, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -231,10 +276,10 @@ final class SettingsController {
                     else host.store().setReference(frame, progress, cancelled);
                     return host.store().snapshot();
                 }, updated -> {
-                    host.onBaseplateApplied(updated);
                     clearBaseplate();
+                    host.onBaseplateApplied(updated);
                 }, error -> {
-                    previewBaseplate(frame, candidate, baseplateReturnTo);
+                    previewBaseplate(frame, candidate, state.returnScreen);
                     if (!(error instanceof CancellationException)) host.showError(error);
                 }), 12);
         if (candidate != null) offerBaseplateFace(root, candidate);
@@ -244,8 +289,8 @@ final class SettingsController {
         UiKit.addButton(host, root, candidate.pose() == null ? "Choose face" : "Change face",
                 candidate.pose() == null,
                 () -> host.chooseFace(candidate.file(), null, true,
-                        () -> previewBaseplate(null, candidate, baseplateReturnTo),
-                        selectedPose -> previewBaseplate(null, candidate.withPose(selectedPose), baseplateReturnTo)), 8);
+                        () -> previewBaseplate(null, candidate, state.returnScreen),
+                        selectedPose -> previewBaseplate(null, candidate.withPose(selectedPose), state.returnScreen)), 8);
     }
 
     private void addAlignmentSample(LinearLayout row, String label, File file, PhotoEngine.Pose photo,

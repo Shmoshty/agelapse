@@ -13,7 +13,7 @@ import static org.junit.Assert.assertTrue;
 public final class PhotoEngineScoringTest {
 
     @Test
-    public void hermesQualityGatesCatchBlurBlinkAndLowCoverage() {
+    public void hermesQualityGatesCatchBlurBlinkHeadTurnAndLowCoverage() {
         PhotoEngine.Pose reference = HermesAlignmentTest.makePose(
                 0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
 
@@ -34,12 +34,61 @@ public final class PhotoEngineScoringTest {
         assertNotNull(blinkChoice.cue());
         assertTrue(blinkChoice.score() < clean.score() - 0.5);
 
+        PhotoEngine.Pose turnedHead = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 30f, 0f, 0.9f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Choice turnedChoice = PhotoEngine.score(null, turnedHead, reference, reference);
+        assertNotNull(turnedChoice.cue());
+        assertTrue(turnedChoice.score() < clean.score() - 0.5);
+
         // Eyes placed near the far edge of the frame cause low crop coverage.
         PhotoEngine.Pose clipped = HermesAlignmentTest.makePose(
                 0.70f, 0.12f, 0.96f, 0.12f, 0.9f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
         PhotoEngine.Choice clippedChoice = PhotoEngine.score(null, clipped, reference, reference);
         assertNotNull(clippedChoice.cue());
         assertTrue(clippedChoice.score() < clean.score() - 0.5);
+    }
+
+    @Test
+    public void cropCoverageUsesActualNullAlignmentTargetNotRawReference() {
+        // Off-center reference photo (unframed default timeline passes target == null).
+        PhotoEngine.Pose offCenterRef = HermesAlignmentTest.makePose(
+                0.65f, 0.15f, 0.92f, 0.15f, 0.9f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        // When target == null, the renderer aligns to centered default eyes, so off-center source gets clipped.
+        PhotoEngine.Choice evaluated = PhotoEngine.score(null, offCenterRef, offCenterRef, null);
+        assertNotNull(evaluated.cue());
+    }
+
+    @Test
+    public void legacyBaseplateWithoutAnchorsFlagsBaseplateUpgrade() {
+        PhotoEngine.Pose legacyRef = new PhotoEngine.Pose(0.35f, 0.42f, 0.65f, 0.42f, 0, 0, 1, 10, 0.75f, null);
+        PhotoEngine.Pose hermesShot = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.95f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Choice choice = PhotoEngine.score(null, hermesShot, legacyRef, null);
+        assertTrue(choice.needsBaseplateUpgrade());
+        assertNotNull(choice.cue());
+    }
+
+    @Test
+    public void exposureNormalizedSharpnessHandlesDimAndBrightImagesSmoothly() {
+        int w = 24;
+        int h = 16;
+        int[] bright = new int[w * h];
+        int[] dim = new int[w * h];
+        int[] flat = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                boolean stripe = (x % 2 == 0);
+                bright[y * w + x] = stripe ? 160 : 120;
+                dim[y * w + x] = stripe ? 80 : 60;
+                flat[y * w + x] = 100;
+            }
+        }
+        float brightSharp = PhotoEngine.computeSharpnessFromLuma(bright, w, h);
+        float dimSharp = PhotoEngine.computeSharpnessFromLuma(dim, w, h);
+        float flatSharp = PhotoEngine.computeSharpnessFromLuma(flat, w, h);
+        assertEquals(0f, flatSharp, 1e-4f);
+        // Dim image with identical relative contrast stays close to bright image after exposure normalization.
+        assertEquals(brightSharp, dimSharp, brightSharp * 0.05f);
     }
 
     @Test
@@ -55,17 +104,17 @@ public final class PhotoEngineScoringTest {
     }
 
     @Test
-    public void standaloneRankingWithoutBaseplatePrefersSharpOpenShot() {
+    public void standaloneRankingWithoutBaseplatePrefersSharpFrontalShot() {
         PhotoEngine.Pose sharp = HermesAlignmentTest.makePose(
-                0.35f, 0.42f, 0.65f, 0.42f, 0.95f, 11f, 0.75f, 0, 1.0, 0, 0, 0);
-        PhotoEngine.Pose soft = HermesAlignmentTest.makePose(
-                0.35f, 0.42f, 0.65f, 0.42f, 0.40f, 3.0f, 0.75f, 0, 1.0, 0, 0, 0);
+                0.35f, 0.42f, 0.65f, 0.42f, 0f, 0f, 0.95f, 11f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose turned = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 16f, 0f, 0.95f, 11f, 0.75f, 0, 1.0, 0, 0, 0);
 
         PhotoEngine.Choice sharpChoice = PhotoEngine.score(null, sharp, null, null);
-        PhotoEngine.Choice softChoice = PhotoEngine.score(null, soft, null, null);
+        PhotoEngine.Choice turnedChoice = PhotoEngine.score(null, turned, null, null);
         assertNull(sharpChoice.cue());
         assertTrue(sharpChoice.unreferenced());
-        assertTrue(sharpChoice.score() > softChoice.score());
+        assertTrue(sharpChoice.score() > turnedChoice.score());
     }
 
     @Test

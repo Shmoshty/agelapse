@@ -12,41 +12,43 @@ import android.widget.TextView;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 
-/** Handles date/sequence range selection, MP4 encoding, cancellation, and destination-copy retry. */
+/** Handles date/sequence range selection, cancellable MP4 encoding & destination copy, and retry. */
 final class ExportController {
     record Spec(LocalDate from, LocalDate through, TimelinePresentation presentation) {}
 
     private final MainActivity host;
-    private Spec pendingSpec;
-    private File renderedRetryFile;
+    private final ProjectSession.ExportState state;
 
-    ExportController(MainActivity host) {
+    ExportController(MainActivity host, ProjectSession.ExportState state) {
         this.host = host;
+        this.state = state;
     }
 
     Spec pendingSpec() {
-        return pendingSpec;
+        return state.pendingSpec;
     }
 
     void restorePendingSpec(Spec spec) {
-        this.pendingSpec = spec;
+        state.pendingSpec = spec;
     }
 
     void clearPending() {
-        pendingSpec = null;
+        state.pendingSpec = null;
         clearRetryFile();
     }
 
     void clearRetryFile() {
-        File stale = renderedRetryFile;
-        renderedRetryFile = null;
+        File stale = state.renderedRetryFile;
+        state.renderedRetryFile = null;
         if (stale != null) host.session().releaseStage(stale);
     }
 
@@ -59,8 +61,10 @@ final class ExportController {
                 available.stream().map(ProjectStore.Frame::day).min(LocalDate::compareTo).orElseThrow(),
                 available.stream().map(ProjectStore.Frame::day).max(LocalDate::compareTo).orElseThrow()
         };
-        boolean allUndated = available.stream().allMatch(f -> ProjectDay.isOrdered(f.day()));
-        UiKit.paddedText(host, settings, allUndated ? "Frame range" : "Date range");
+        boolean hasDated = available.stream().anyMatch(f -> !ProjectDay.isOrdered(f.day()));
+        boolean hasUndated = available.stream().anyMatch(f -> ProjectDay.isOrdered(f.day()));
+        UiKit.paddedText(host, settings, !hasDated ? "Frame range"
+                : hasUndated ? "Range (dated and undated)" : "Date range");
 
         TextView rangeSummary = UiKit.text(host, "", 14, UiKit.ACCENT);
         rangeSummary.setPadding(0, UiKit.dp(host, 8), 0, UiKit.dp(host, 4));
@@ -78,12 +82,12 @@ final class ExportController {
 
         Button from = UiKit.button(host, host.getString(R.string.export_from, UiKit.dayLabel(dates[0])), false, () -> {});
         Button to = UiKit.button(host, host.getString(R.string.export_through, UiKit.dayLabel(dates[1])), false, () -> {});
-        from.setOnClickListener(view -> host.pickDateOrSequence(dates[0], day -> {
+        from.setOnClickListener(view -> host.pickTimelineDay(dates[0], day -> {
             dates[0] = day;
             from.setText(host.getString(R.string.export_from, UiKit.dayLabel(day)));
             updateSummary.run();
         }));
-        to.setOnClickListener(view -> host.pickDateOrSequence(dates[1], day -> {
+        to.setOnClickListener(view -> host.pickTimelineDay(dates[1], day -> {
             dates[1] = day;
             to.setText(host.getString(R.string.export_through, UiKit.dayLabel(day)));
             updateSummary.run();
@@ -109,12 +113,12 @@ final class ExportController {
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         UiKit.addButton(host, root, "Save MP4", true, () -> {
             if (photosInRange(dates[0], dates[1]).isEmpty()) {
-                host.message(allUndated ? "Choose a frame range that contains photos."
-                        : "Choose a date range that contains photos.");
+                host.message(!hasDated ? "Choose a frame range that contains photos."
+                        : "Choose a range that contains photos.");
                 return;
             }
             clearRetryFile();
-            pendingSpec = new Spec(dates[0], dates[1], presentation);
+            state.pendingSpec = new Spec(dates[0], dates[1], presentation);
             host.launchVideoDestination("Facelapse-" + LocalDate.now() + ".mp4");
         }, 12);
     }
@@ -129,16 +133,16 @@ final class ExportController {
 
     void onDestinationChosen(Uri destination) {
         if (destination == null) {
-            if (renderedRetryFile == null) pendingSpec = null;
+            if (state.renderedRetryFile == null) state.pendingSpec = null;
             return;
         }
-        if (renderedRetryFile != null && renderedRetryFile.isFile()) {
-            copyRenderedToDestination(renderedRetryFile, destination);
+        if (state.renderedRetryFile != null && state.renderedRetryFile.isFile()) {
+            copyRenderedToDestination(state.renderedRetryFile, destination);
             return;
         }
-        if (pendingSpec == null) return;
-        Spec spec = pendingSpec;
-        pendingSpec = null;
+        if (state.pendingSpec == null) return;
+        Spec spec = state.pendingSpec;
+        state.pendingSpec = null;
         List<ProjectStore.Frame> photos = photosInRange(spec.from(), spec.through());
         host.runCancellable("Exporting video", "Preparing the video…", cancelled -> {
             File output = File.createTempFile("facelapse-", ".mp4", host.getCacheDir());
@@ -153,12 +157,16 @@ final class ExportController {
             }
             try {
                 host.progress("Saving MP4 to the chosen location…");
-                copyToUri(output, destination);
+                copyToUri(output, destination, cancelled);
                 host.session().releaseStage(output);
                 return destination;
+            } catch (CancellationException cancelledCopy) {
+                deletePartialDocument(destination);
+                host.session().releaseStage(output);
+                throw cancelledCopy;
             } catch (Exception copyError) {
                 deletePartialDocument(destination);
-                renderedRetryFile = output;
+                state.renderedRetryFile = output;
                 throw new DestinationCopyException("Couldn’t save the video to that location. You can retry without re-rendering.", copyError);
             }
         }, this::onExportSuccess, error -> {
@@ -183,16 +191,21 @@ final class ExportController {
     private void copyRenderedToDestination(File rendered, Uri destination) {
         host.runCancellable("Saving video", "Copying MP4 to the chosen location…", cancelled -> {
             try {
-                copyToUri(rendered, destination);
+                copyToUri(rendered, destination, cancelled);
                 clearRetryFile();
                 return destination;
+            } catch (CancellationException cancelledCopy) {
+                deletePartialDocument(destination);
+                throw cancelledCopy;
             } catch (Exception copyError) {
                 deletePartialDocument(destination);
                 throw new DestinationCopyException("Couldn’t save the video to that location.", copyError);
             }
         }, this::onExportSuccess, error -> {
             host.showExport();
-            if (error instanceof DestinationCopyException) {
+            if (error instanceof CancellationException) {
+                // Keep rendered file available if user wants to retry or discard.
+            } else if (error instanceof DestinationCopyException) {
                 new AlertDialog.Builder(host)
                         .setTitle("Couldn’t save video")
                         .setMessage("Saving to that location failed. Choose another location or discard the rendered video.")
@@ -206,10 +219,16 @@ final class ExportController {
         });
     }
 
-    private void copyToUri(File source, Uri destination) throws IOException {
-        try (OutputStream stream = host.getContentResolver().openOutputStream(destination, "wt")) {
+    private void copyToUri(File source, Uri destination, BooleanSupplier cancelled) throws IOException {
+        try (InputStream in = Files.newInputStream(source.toPath());
+             OutputStream stream = host.getContentResolver().openOutputStream(destination, "wt")) {
             if (stream == null) throw new IOException("Couldn’t open the selected location.");
-            Files.copy(source.toPath(), stream);
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Video save cancelled.");
+                stream.write(buffer, 0, read);
+            }
             stream.flush();
         }
     }

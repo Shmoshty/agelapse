@@ -22,6 +22,7 @@
     <string name="export_range_empty">No photos in selected range</string>
     <string name="export_settings_summary">%1$s · %2$s · %3$s · %4$s · %5$s</string>
     <string name="compare_batch_photos">Compare batch photos (%1$d)</string>
+    <string name="backup_project_size">Project originals size: %1$s. Export all originals, dates, face choices, and settings to a local ZIP archive.</string>
     <string name="cancelling">Cancelling…</string>
     <string name="play_label">Play</string>
     <string name="pause_label">Pause</string>

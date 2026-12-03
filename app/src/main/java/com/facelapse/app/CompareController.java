@@ -125,7 +125,7 @@ final class CompareController {
         LinearLayout controls() {
             LinearLayout panel = UiKit.column(host);
             LinearLayout row = UiKit.line(host);
-            date = UiKit.button(host, label, false, () -> host.pickDateOrSequence(frames.get(position).day(), day -> {
+            date = UiKit.button(host, label, false, () -> host.pickTimelineDay(frames.get(position).day(), day -> {
                 int target = host.nearestDay(day);
                 if (target >= 0) select(target);
             }));
@@ -156,12 +156,13 @@ final class CompareController {
             next.setEnabled(position + 1 < frames.size());
             slider.setProgress(position);
             int token = ++request;
-            host.session().loadPreviewAsync(host.store().preview(frame), bundle -> {
-                if (host.isDestroyed() || host.pageGeneration() != generation || token != request) return;
-                Bitmap bitmap = bundle == null ? null : bundle.preview();
-                image.setImageBitmap(bitmap);
-                image.setContentDescription(host.getString(R.string.compare_frame_label, label, day));
-            });
+            host.session().loadPreviewAsync(host.snapshot().previewFile(frame),
+                    () -> !host.isDestroyed() && host.pageGeneration() == generation && token == request,
+                    bundle -> {
+                        Bitmap bitmap = bundle == null ? null : bundle.preview();
+                        image.setImageBitmap(bitmap);
+                        image.setContentDescription(host.getString(R.string.compare_frame_label, label, day));
+                    });
         }
     }
 }

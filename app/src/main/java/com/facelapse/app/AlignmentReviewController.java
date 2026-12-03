@@ -16,13 +16,18 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 
 /**
  * Shared opacity-blend alignment preview used before saving a camera batch or committing an import.
  * Supports overriding auto-selected multi-shot import winners directly from the review screen.
  */
 final class AlignmentReviewController {
-    record Candidate(File source, PhotoEngine.Pose pose, LocalDate day) {}
+    record Candidate(File source, PhotoEngine.Pose pose, LocalDate day, LocalDate sourceGroupDay) {
+        Candidate(File source, PhotoEngine.Pose pose, LocalDate day) {
+            this(source, pose, day, day);
+        }
+    }
 
     private final MainActivity host;
     private final List<Candidate> candidates;
@@ -30,8 +35,9 @@ final class AlignmentReviewController {
     private final String backLabel;
     private final String confirmLabel;
     private final Runnable confirm;
-    private final Function<LocalDate, Integer> alternativeCount;
-    private final Consumer<LocalDate> pickAlternative;
+    private final Function<Candidate, Integer> alternativeCount;
+    private final Consumer<Candidate> pickAlternative;
+    private final IntConsumer onPositionChanged;
     private final int generation;
     private final PhotoEngine.Pose target;
     private final ImageView candidateImage;
@@ -43,8 +49,9 @@ final class AlignmentReviewController {
 
     AlignmentReviewController(MainActivity host, List<Candidate> candidates, Runnable back,
                               String backLabel, String confirmLabel, Runnable confirm,
-                              Function<LocalDate, Integer> alternativeCount,
-                              Consumer<LocalDate> pickAlternative) {
+                              Function<Candidate, Integer> alternativeCount,
+                              Consumer<Candidate> pickAlternative,
+                              IntConsumer onPositionChanged) {
         this.host = host;
         this.candidates = candidates;
         this.back = back;
@@ -53,8 +60,9 @@ final class AlignmentReviewController {
         this.confirm = confirm;
         this.alternativeCount = alternativeCount;
         this.pickAlternative = pickAlternative;
+        this.onPositionChanged = onPositionChanged;
         this.generation = host.pageGeneration();
-        this.target = host.store().alignment();
+        this.target = host.snapshot().alignment();
         this.candidateImage = new ImageView(host);
     }
 
@@ -63,13 +71,14 @@ final class AlignmentReviewController {
         FrameLayout stage = new FrameLayout(host);
         stage.setBackground(UiKit.background(host, UiKit.PANEL, 24, UiKit.BORDER));
         stage.setClipToOutline(true);
-        ProjectStore.Frame reference = host.snapshot().reference();
+        ProjectStore.Snapshot snapshot = host.snapshot();
+        ProjectStore.Frame reference = snapshot.reference();
         if (reference != null) {
             ImageView baseplate = new ImageView(host);
             baseplate.setScaleType(ImageView.ScaleType.FIT_CENTER);
             baseplate.setContentDescription("Baseplate");
             stage.addView(baseplate, new FrameLayout.LayoutParams(-1, -1));
-            host.showRendered(baseplate, host.store().original(reference), reference.pose(), target);
+            host.showRendered(baseplate, snapshot.originalFile(reference), reference.pose(), target);
             candidateImage.setAlpha(0.5f);
         }
         candidateImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -84,20 +93,21 @@ final class AlignmentReviewController {
         frameLabel = UiKit.text(host, "", 14, UiKit.INK);
         frameLabel.setPadding(0, UiKit.dp(host, 8), 0, UiKit.dp(host, 4));
         root.addView(frameLabel);
+        int clampedInitial = Math.max(0, Math.min(initialPosition, candidates.size() - 1));
         if (candidates.size() > 1) {
             SeekBar photos = UiKit.slider(host, candidates.size() - 1, "Choose a photo to preview",
                     false, this::select);
-            photos.setProgress(Math.max(0, Math.min(initialPosition, candidates.size() - 1)));
+            photos.setProgress(clampedInitial);
             root.addView(photos, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 44)));
         }
         if (alternativeCount != null && pickAlternative != null) {
             switchShotButton = UiKit.addButton(host, root, "Compare batch photos", false,
-                    () -> pickAlternative.accept(candidates.get(position).day()), 6);
+                    () -> pickAlternative.accept(candidates.get(position)), 6);
             switchShotButton.setVisibility(View.GONE);
         }
         confirmButton = UiKit.addButton(host, root, confirmLabel, true, confirm, 8);
         UiKit.addButton(host, root, backLabel, false, back, 8);
-        select(Math.max(0, Math.min(initialPosition, candidates.size() - 1)));
+        select(clampedInitial);
     }
 
     private void addOpacityControls(LinearLayout root, ImageView photo) {
@@ -122,6 +132,7 @@ final class AlignmentReviewController {
 
     private void select(int index) {
         position = index;
+        if (onPositionChanged != null) onPositionChanged.accept(index);
         Candidate current = candidates.get(index);
         if (candidates.size() > 1) {
             frameLabel.setText(host.getString(R.string.review_frame_indexed,
@@ -130,7 +141,7 @@ final class AlignmentReviewController {
             frameLabel.setText(UiKit.dayLabel(current.day()));
         }
         if (switchShotButton != null) {
-            int count = alternativeCount.apply(current.day());
+            int count = alternativeCount.apply(current);
             if (count > 1) {
                 switchShotButton.setText(host.getString(R.string.compare_batch_photos, count));
                 switchShotButton.setVisibility(View.VISIBLE);

@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
@@ -55,10 +56,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -80,7 +80,7 @@ public final class MainActivity extends ComponentActivity {
     private record FaceOption(PhotoEngine.Pose pose, Bitmap thumbnail) {}
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final List<File> batch = new ArrayList<>();
+    private final AtomicInteger renderTokenCounter = new AtomicInteger();
 
     private ProjectSession session;
     private ProjectStore store;
@@ -94,23 +94,20 @@ public final class MainActivity extends ComponentActivity {
     private String screen = "";
     private int pageGeneration;
     private boolean busy;
-    private AtomicBoolean activeCancel;
     private TextView progressText;
     private Button cancelJobButton;
 
     private boolean shooting;
-    private LocalDate batchDay;
     private ProcessCameraProvider cameraProvider;
     private ImageCapture camera;
     private ImageButton shutter;
     private Button finish;
     private TextView photoCount;
     private ImageView batchThumb;
-    private List<PhotoEngine.Choice> choices = List.of();
-    private boolean confirmBatchWinner;
+    private View shutterFlash;
 
     private List<ProjectStore.Frame> frames = List.of();
-    private int selected;
+    private int selected = -1;
     private int frameLoadToken;
     private boolean playing;
     private int playbackStartFrame;
@@ -125,14 +122,13 @@ public final class MainActivity extends ComponentActivity {
     private SeekBar scrub;
     private Button playButton;
     private String notice;
+    private boolean checkedRecoveredDrafts;
 
     private List<Uri> pendingImport = List.of();
     private Uri pendingVideoDestination;
     private Uri pendingBaseplate;
     private Uri pendingBackupExport;
     private Uri pendingBackupRestore;
-    private List<ProjectStore.Frame> draftOrder = List.of();
-    private int editorPosition;
 
     private final ActivityResultLauncher<String[]> baseplatePicker = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(), uri -> {
@@ -151,7 +147,7 @@ public final class MainActivity extends ComponentActivity {
     private final ActivityResultLauncher<String[]> backupRestorer = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(), uri -> {
                 if (uri == null) return;
-                if (snapshot == null) pendingBackupRestore = uri;
+                if (store == null && screen.equals("busy")) pendingBackupRestore = uri;
                 else settingsController.restoreBackupFrom(uri);
             });
 
@@ -201,10 +197,11 @@ public final class MainActivity extends ComponentActivity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         session = ProjectSession.get(this);
-        session.cleanupStaleCacheOnce(getCacheDir());
-        exportController = new ExportController(this);
-        settingsController = new SettingsController(this);
-        importController = new ImportController(this);
+        session.attachActivity(this);
+        session.cleanupStaleCacheOnce(getCacheDir(), getFilesDir());
+        exportController = new ExportController(this, session.exportState());
+        settingsController = new SettingsController(this, session.baseplateState());
+        importController = new ImportController(this, session.importState());
 
         var preferences = getPreferences(MODE_PRIVATE);
         presentation = new TimelinePresentation(
@@ -216,7 +213,8 @@ public final class MainActivity extends ComponentActivity {
             customizeOpen = state.getBoolean("customizeOpen");
             showFramingGrid = state.getBoolean("showFramingGrid");
             selected = state.getInt("selected", -1);
-            if (state.containsKey("exportFrom")) {
+            checkedRecoveredDrafts = state.getBoolean("checkedRecoveredDrafts");
+            if (state.containsKey("exportFrom") && exportController.pendingSpec() == null) {
                 exportController.restorePendingSpec(new ExportController.Spec(
                         LocalDate.parse(state.getString("exportFrom")),
                         LocalDate.parse(state.getString("exportThrough")),
@@ -225,8 +223,6 @@ public final class MainActivity extends ComponentActivity {
                                 new TimelineFraming(state.getInt("exportZoom", 100),
                                         state.getInt("exportX"), state.getInt("exportY")))));
             }
-        } else {
-            selected = -1;
         }
 
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
@@ -244,7 +240,7 @@ public final class MainActivity extends ComponentActivity {
                     case "captureConflict" -> showChoices(null);
                     case "importAlignment" -> importController.showImportSummary();
                     case "importReview", "importSummary" -> importController.confirmCancel();
-                    case "baseplate" -> settingsController.baseplateReturnTo().run();
+                    case "baseplate" -> settingsController.returnFromBaseplate();
                     case "editor" -> {
                         if (editorController != null) editorController.confirmLeave(MainActivity.this::showTimeline);
                         else showTimeline();
@@ -259,6 +255,17 @@ public final class MainActivity extends ComponentActivity {
             }
         });
 
+        // Reattach to an in-flight job if this Activity recreated across a configuration change.
+        ProjectSession.ActiveJob<?> retainedJob = session.activeJob();
+        if (retainedJob != null) {
+            reattachActiveJob(retainedJob);
+            return;
+        }
+
+        openStoreAndResume(preferences);
+    }
+
+    private void openStoreAndResume(android.content.SharedPreferences preferences) {
         run("Opening Facelapse", "Loading your timeline…", () -> {
             ProjectStore loaded = session.openStore();
             store = loaded;
@@ -294,9 +301,61 @@ public final class MainActivity extends ComponentActivity {
                 pendingVideoDestination = null;
                 exportController.onDestinationChosen(destination);
             } else {
-                showTimeline();
+                resumeRetainedScreen();
             }
+        }, error -> {
+            snapshot = null;
+            showTimeline();
+            showError(error);
         });
+    }
+
+    private void resumeRetainedScreen() {
+        String target = session.activeScreen();
+        ProjectSession.BatchState batchState = session.batchState();
+        switch (target) {
+            case "camera" -> showCamera(batchState.lastCue);
+            case "choices" -> {
+                if (!batchState.choices.isEmpty()) showChoices(batchState.lastCue);
+                else showTimeline();
+            }
+            case "batchAlignment" -> {
+                if (batchState.reviewingChoice != null) reviewBatchChoice(batchState.reviewingChoice);
+                else showTimeline();
+            }
+            case "captureConflict" -> {
+                ProjectStore.Frame existing = existingFrame(batchState.conflictDay);
+                if (batchState.reviewingChoice != null && existing != null) {
+                    showCaptureConflict(batchState.reviewingChoice, batchState.conflictDay, existing);
+                } else showTimeline();
+            }
+            case "importReview" -> {
+                if (importController.hasActiveReview()) importController.showImportReview();
+                else if (importController.hasActiveSession()) importController.showImportSummary();
+                else showTimeline();
+            }
+            case "importSummary" -> {
+                if (importController.hasActiveSession()) importController.showImportSummary();
+                else showTimeline();
+            }
+            case "importAlignment" -> {
+                if (importController.hasActiveSession()) importController.resumeAlignmentReview();
+                else showTimeline();
+            }
+            case "editor" -> {
+                if (!session.editorState().draftOrder.isEmpty()) showEditor();
+                else showTimeline();
+            }
+            case "compare" -> {
+                frames = snapshot.frames();
+                if (frames.size() > 1) showCompare();
+                else showTimeline();
+            }
+            case "export" -> showExport();
+            case "settings" -> showSettings();
+            case "baseplate" -> settingsController.resumeBaseplatePreview();
+            default -> showTimeline();
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -304,6 +363,7 @@ public final class MainActivity extends ComponentActivity {
         state.putBoolean("customizeOpen", customizeOpen);
         state.putBoolean("showFramingGrid", showFramingGrid);
         state.putInt("selected", selected);
+        state.putBoolean("checkedRecoveredDrafts", checkedRecoveredDrafts);
         ExportController.Spec pendingExport = exportController.pendingSpec();
         if (pendingExport != null) {
             state.putString("exportFrom", pendingExport.from().toString());
@@ -324,7 +384,7 @@ public final class MainActivity extends ComponentActivity {
     TimelinePresentation presentation() { return presentation; }
     int pageGeneration() { return pageGeneration; }
     int selectedIndex() { return selected; }
-    void setEditorPosition(int pos) { editorPosition = pos; }
+    void setEditorPosition(int pos) { session.editorState().position = pos; }
     void setNotice(String text) { notice = text; }
 
     boolean copyCapturesToGallery() {
@@ -356,6 +416,9 @@ public final class MainActivity extends ComponentActivity {
     }
 
     void onBackupRestored(ProjectBackup.RestoreResult result) {
+        try {
+            store = session.openStore();
+        } catch (Exception ignored) {}
         snapshot = result.snapshot();
         session.evictPreviews();
         if (result.presentation() != null) {
@@ -373,13 +436,50 @@ public final class MainActivity extends ComponentActivity {
         if (snapshot == null) {
             LinearLayout page = openPage("unavailable");
             UiKit.bar(this, page, "Facelapse", null, null, null, null);
-            page.addView(UiKit.text(this, "Couldn’t open the timeline. Reopen Facelapse to try again.", 17, UiKit.MUTED));
+            LinearLayout card = UiKit.card(this);
+            card.addView(UiKit.text(this, "Couldn’t open the timeline", 22, UiKit.INK));
+            UiKit.paddedText(this, card,
+                    "The local timeline index could not be read. You can try again or restore a saved project backup ZIP.");
+            page.addView(card);
+            page.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
+            UiKit.addButton(this, page, "Restore from backup", true, this::launchBackupRestore, 12);
+            UiKit.addButton(this, page, "Try again", false,
+                    () -> openStoreAndResume(getPreferences(MODE_PRIVATE)), 8);
             return;
         }
         frames = snapshot.frames();
         openPage("timeline");
         customization = null;
         UiKit.bar(this, root, "Facelapse", null, frames.isEmpty() ? null : "Export", this::showExport, this::showMainMenu);
+
+        // Offer resume or discard if previous process death left unsaved camera drafts.
+        if (!checkedRecoveredDrafts && session.batchState().files.isEmpty()) {
+            checkedRecoveredDrafts = true;
+            List<File> recovered = store.recoveredDrafts();
+            if (!recovered.isEmpty()) {
+                LinearLayout recoverBar = UiKit.line(this);
+                recoverBar.setGravity(Gravity.CENTER_VERTICAL);
+                recoverBar.setPadding(0, 0, 0, UiKit.dp(this, 8));
+                TextView prompt = UiKit.text(this,
+                        recovered.size() + (recovered.size() == 1 ? " unsaved selfie found" : " unsaved selfies found"),
+                        14, UiKit.ACCENT);
+                recoverBar.addView(prompt, new LinearLayout.LayoutParams(0, -2, 1));
+                recoverBar.addView(UiKit.button(this, "Resume", false, () -> {
+                    ProjectSession.BatchState bs = session.batchState();
+                    bs.files.clear();
+                    bs.files.addAll(recovered);
+                    bs.day = today();
+                    showCamera(null);
+                }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40)));
+                LinearLayout.LayoutParams discardParams = new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40));
+                discardParams.leftMargin = UiKit.dp(this, 6);
+                recoverBar.addView(UiKit.button(this, "Discard", false, () -> {
+                    session.decodePool().execute(() -> ProjectStore.discardDrafts(recovered));
+                    showTimeline();
+                }), discardParams);
+                root.addView(recoverBar);
+            }
+        }
 
         if (notice != null || store.canUndo()) {
             LinearLayout statusBar = UiKit.line(this);
@@ -433,7 +533,7 @@ public final class MainActivity extends ComponentActivity {
             timelineDate.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             timelineDate.setOnClickListener(view -> {
                 stopPlayback();
-                pickDateOrSequence(frames.get(selected).day(), this::jumpToDate);
+                pickTimelineDay(frames.get(selected).day(), this::jumpToDate);
             });
             labels.addView(timelineDate, new LinearLayout.LayoutParams(0, -2, 1));
             timelineCounter = UiKit.text(this, "", 13, UiKit.MUTED);
@@ -657,20 +757,23 @@ public final class MainActivity extends ComponentActivity {
         timelinePhoto.setContentDescription("Aligned photo from " + UiKit.dayLabel(frame.day()));
         scrub.setProgress(position);
 
-        File previewFile = store.preview(frame);
-        PhotoEngine.Pose alignment = store.alignment();
+        File previewFile = snapshot.previewFile(frame);
+        PhotoEngine.Pose alignment = snapshot.alignment();
         int token = ++frameLoadToken;
         int generation = pageGeneration;
         ProjectSession.PreviewBundle cached = session.cachedPreview(previewFile);
         if (cached != null) {
             timelinePhoto.setPhoto(cached.preview(), cached.backdrop(), frame.pose(), alignment);
         } else {
-            session.loadPreviewAsync(previewFile, bundle -> {
-                if (isDestroyed() || pageGeneration != generation || token != frameLoadToken || bundle == null) return;
-                timelinePhoto.setPhoto(bundle.preview(), bundle.backdrop(), frame.pose(), alignment);
-            });
+            session.loadPreviewAsync(previewFile,
+                    () -> !isDestroyed() && pageGeneration == generation && token == frameLoadToken,
+                    bundle -> {
+                        if (bundle != null) {
+                            timelinePhoto.setPhoto(bundle.preview(), bundle.backdrop(), frame.pose(), alignment);
+                        }
+                    });
         }
-        session.prefetch(store, frames, position, playing ? 8 : 3);
+        session.prefetch(snapshot, frames, position, playing ? 8 : 3);
     }
 
     private void jumpToDate(LocalDate day) {
@@ -701,7 +804,7 @@ public final class MainActivity extends ComponentActivity {
         }
         playing = true;
         playButton.setText(getString(R.string.pause_label));
-        session.prefetch(store, frames, selected, 8);
+        session.prefetch(snapshot, frames, selected, 8);
         restartPlaybackClock();
     }
 
@@ -731,24 +834,38 @@ public final class MainActivity extends ComponentActivity {
                 .setItems(new String[]{"Move to date", "Use as baseplate", "Choose face", "Delete photo"},
                         (dialog, which) -> {
                             if (which == 0) moveToDate(frame);
-                            else if (which == 1) openFrameBaseplate(frame, this::showTimeline);
+                            else if (which == 1) openFrameBaseplate(frame, "timeline");
                             else if (which == 2) chooseFrameFace(frame, this::showTimeline);
                             else confirmDeleteFrame(frame, this::showTimeline);
                         }).show();
     }
 
     void confirmDeleteFrame(ProjectStore.Frame frame, Runnable afterDelete) {
+        boolean isBaseplate = snapshot.reference() != null && snapshot.reference().id().equals(frame.id());
+        int totalRemaining = Math.max(0, snapshot.frames().size() - 1);
         new AlertDialog.Builder(this)
                 .setTitle("Delete photo?")
                 .setMessage("Remove the photo for " + UiKit.dayLabel(frame.day())
                         + " from your timeline? You can undo right after.")
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Delete", (d, w) -> updateProject("Deleting photo",
-                        () -> store.deleteFrame(frame), () -> {
+                .setPositiveButton("Delete", (d, w) -> runCancellable("Deleting photo",
+                        isBaseplate && totalRemaining > 0 ? "Re-aligning remaining photos…" : "Saving…",
+                        cancelled -> {
+                            store.deleteFrame(frame, count -> {
+                                if (isBaseplate && totalRemaining > 0) {
+                                    progress("Aligned " + count + " of " + totalRemaining + " photos…");
+                                }
+                            }, cancelled);
+                            return store.snapshot();
+                        }, updated -> {
+                            snapshot = updated;
                             session.evictPreviews();
                             selected = Math.max(0, Math.min(selected, snapshot.frames().size() - 1));
                             notice = "Photo removed";
                             afterDelete.run();
+                        }, error -> {
+                            afterDelete.run();
+                            if (!(error instanceof CancellationException)) showError(error);
                         }))
                 .show();
     }
@@ -774,18 +891,20 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void openEditor() {
-        draftOrder = new ArrayList<>(snapshot.frames());
-        editorPosition = Math.min(selected, draftOrder.size() - 1);
+        ProjectSession.EditorState editorState = session.editorState();
+        editorState.draftOrder = new ArrayList<>(snapshot.frames());
+        editorState.position = Math.min(selected, editorState.draftOrder.size() - 1);
         showEditor();
     }
 
     void showEditor() {
-        if (draftOrder.isEmpty()) {
+        ProjectSession.EditorState editorState = session.editorState();
+        if (editorState.draftOrder.isEmpty()) {
             showTimeline();
             return;
         }
         LinearLayout page = openPage("editor");
-        editorController = new TimelineEditorController(this, draftOrder, editorPosition);
+        editorController = new TimelineEditorController(this, editorState.draftOrder, editorState.position);
         editorController.show(page);
     }
 
@@ -810,7 +929,7 @@ public final class MainActivity extends ComponentActivity {
     private void startBatch() {
         clearBatch();
         notice = null;
-        batchDay = today();
+        session.batchState().day = today();
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             cameraPermission.launch(Manifest.permission.CAMERA);
         } else {
@@ -819,6 +938,9 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showCamera(String cue) {
+        ProjectSession.BatchState batchState = session.batchState();
+        batchState.lastCue = cue;
+        if (batchState.day == null) batchState.day = today();
         openPage("camera");
         UiKit.bar(this, root, "Today’s batch", this::leaveCamera, null, null, null);
 
@@ -832,16 +954,22 @@ public final class MainActivity extends ComponentActivity {
         preview.setScaleType(PreviewView.ScaleType.FILL_CENTER);
         viewfinder.addView(preview, new FrameLayout.LayoutParams(-1, -1));
 
-        CameraGuideView guide = new CameraGuideView(this, store.alignment());
+        CameraGuideView guide = new CameraGuideView(this, snapshot.alignment());
         viewfinder.addView(guide, new FrameLayout.LayoutParams(-1, -1));
+
+        shutterFlash = new View(this);
+        shutterFlash.setBackgroundColor(Color.WHITE);
+        shutterFlash.setAlpha(0f);
+        shutterFlash.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        viewfinder.addView(shutterFlash, new FrameLayout.LayoutParams(-1, -1));
 
         if (snapshot.reference() != null) {
             int generation = pageGeneration;
-            session.loadPreviewAsync(store.preview(snapshot.reference()), bundle -> {
-                if (!isDestroyed() && pageGeneration == generation && bundle != null) {
-                    guide.setReferenceBitmap(bundle.preview());
-                }
-            });
+            session.loadPreviewAsync(snapshot.previewFile(snapshot.reference()),
+                    () -> !isDestroyed() && pageGeneration == generation,
+                    bundle -> {
+                        if (bundle != null) guide.setReferenceBitmap(bundle.preview());
+                    });
             Button overlay = UiKit.button(this, getString(R.string.hide_reference), false, () -> {});
             overlay.setOnClickListener(view -> {
                 guide.setShowReference(!guide.isShowingReference());
@@ -890,8 +1018,8 @@ public final class MainActivity extends ComponentActivity {
         captureParams.topMargin = UiKit.dp(this, 10);
         root.addView(controls, captureParams);
         finish = UiKit.addButton(this, root, "Finish batch", true, () -> chooseBatchWinner(false), 10);
-        finish.setEnabled(!batch.isEmpty());
-        bindCamera(preview);
+        finish.setEnabled(!batchState.files.isEmpty());
+        preview.post(() -> bindCamera(preview));
     }
 
     private void bindCamera(PreviewView view) {
@@ -907,17 +1035,19 @@ public final class MainActivity extends ComponentActivity {
                         .build();
                 Preview preview = new Preview.Builder().setResolutionSelector(ratioSelector).build();
                 preview.setSurfaceProvider(view.getSurfaceProvider());
-                int rotation = view.getDisplay() == null ? Surface.ROTATION_0 : view.getDisplay().getRotation();
+                int rotation = view.getDisplay() != null ? view.getDisplay().getRotation() : Surface.ROTATION_0;
                 camera = new ImageCapture.Builder()
                         .setTargetRotation(rotation)
                         .setResolutionSelector(ratioSelector)
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                         .build();
-                cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, preview, camera);
+                CameraSelector selector = cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
+                        ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
+                cameraProvider.bindToLifecycle(this, selector, preview, camera);
                 shutter.setEnabled(true);
             } catch (Exception error) {
                 camera = null;
-                message("The front camera isn’t available. You can still import photos.");
+                message("No camera is available on this device. You can still import photos.");
             }
         }, ContextCompat.getMainExecutor(this));
     }
@@ -927,6 +1057,10 @@ public final class MainActivity extends ComponentActivity {
         shooting = true;
         shutter.setEnabled(false);
         finish.setEnabled(false);
+        if (shutterFlash != null) {
+            shutterFlash.setAlpha(0.55f);
+            shutterFlash.animate().alpha(0f).setDuration(140).start();
+        }
         File file = store.newDraft();
         int generation = pageGeneration;
         ImageCapture.Metadata metadata = new ImageCapture.Metadata();
@@ -939,7 +1073,7 @@ public final class MainActivity extends ComponentActivity {
                     return;
                 }
                 shooting = false;
-                batch.add(file);
+                session.batchState().files.add(file);
                 photoCount.setText(shotCountWithSuggestion());
                 updateBatchThumb();
                 shutter.setEnabled(true);
@@ -951,28 +1085,31 @@ public final class MainActivity extends ComponentActivity {
                 if (pageGeneration != generation || isDestroyed()) return;
                 shooting = false;
                 shutter.setEnabled(camera != null);
-                finish.setEnabled(!batch.isEmpty());
+                finish.setEnabled(!session.batchState().files.isEmpty());
                 message("Couldn’t take that photo. Try again.");
             }
         });
     }
 
     private String shotCount() {
-        return batch.size() + (batch.size() == 1 ? " photo" : " photos");
+        int size = session.batchState().files.size();
+        return size + (size == 1 ? " photo" : " photos");
     }
 
     private String shotCountWithSuggestion() {
         String history = getPreferences(MODE_PRIVATE).getString(BATCH_SHOT_HISTORY, "[]");
-        return getString(R.string.batch_shot_suggestion, batch.size(), BatchShotAdvice.suggest(history));
+        return getString(R.string.batch_shot_suggestion,
+                session.batchState().files.size(), BatchShotAdvice.suggest(history));
     }
 
     private void updateBatchThumb() {
-        batchThumb.setEnabled(!batch.isEmpty());
-        if (batch.isEmpty()) {
+        List<File> files = session.batchState().files;
+        batchThumb.setEnabled(!files.isEmpty());
+        if (files.isEmpty()) {
             batchThumb.setImageDrawable(null);
             return;
         }
-        File latest = batch.get(batch.size() - 1);
+        File latest = files.get(files.size() - 1);
         int generation = pageGeneration;
         session.decodePool().execute(() -> {
             Bitmap thumb = null;
@@ -992,7 +1129,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void leaveCamera() {
         if (shooting) return;
-        if (batch.isEmpty()) {
+        if (session.batchState().files.isEmpty()) {
             showTimeline();
             return;
         }
@@ -1005,10 +1142,11 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void chooseBatchWinner(boolean review) {
-        if (batch.isEmpty() || shooting) return;
-        List<File> submitted = List.copyOf(batch);
+        ProjectSession.BatchState batchState = session.batchState();
+        if (batchState.files.isEmpty() || shooting) return;
+        List<File> submitted = List.copyOf(batchState.files);
         PhotoEngine.Pose reference = snapshot.reference() == null ? null : snapshot.reference().pose();
-        PhotoEngine.Pose target = store.alignment();
+        PhotoEngine.Pose target = snapshot.alignment();
         runCancellable("Picking today’s photo", "Checking " + shotCount() + "…", cancelled -> {
             List<PhotoEngine.Choice> ranked = new ArrayList<>();
             try (PhotoEngine.Detector detector = PhotoEngine.detector(this)) {
@@ -1027,11 +1165,12 @@ public final class MainActivity extends ComponentActivity {
             if (ranked.isEmpty()) throw new IOException("Couldn’t read the photos in this batch.");
             return ranked;
         }, ranked -> {
-            choices = ranked;
+            batchState.choices = ranked;
             PhotoEngine.Choice best = ranked.get(0);
-            confirmBatchWinner = ranked.size() > 1 && PhotoEngine.needsWinnerConfirmation(best, ranked.get(1));
+            batchState.confirmWinner = ranked.size() > 1
+                    && (PhotoEngine.needsWinnerConfirmation(best, ranked.get(1)) || best.needsBaseplateUpgrade());
             if (review) showChoices(null);
-            else if (best.cue() == null && !confirmBatchWinner) reviewBatchChoice(best);
+            else if (best.cue() == null && !batchState.confirmWinner) reviewBatchChoice(best);
             else showChoices(best.cue());
         }, error -> {
             showCamera(null);
@@ -1040,11 +1179,14 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void reviewBatchChoice(PhotoEngine.Choice choice) {
+        ProjectSession.BatchState batchState = session.batchState();
+        batchState.reviewingChoice = choice;
+        LocalDate day = batchState.day != null ? batchState.day : today();
         LinearLayout page = openPage("batchAlignment");
         new AlignmentReviewController(this,
-                List.of(new AlignmentReviewController.Candidate(choice.file(), choice.pose(), batchDay)),
+                List.of(new AlignmentReviewController.Candidate(choice.file(), choice.pose(), day)),
                 () -> showChoices(null), "Choose another shot", "Save to timeline",
-                () -> saveOrConfirmCapture(choice, batchDay), null, null).show(page, 0);
+                () -> saveOrConfirmCapture(choice, day), null, null, null).show(page, 0);
     }
 
     private void saveOrConfirmCapture(PhotoEngine.Choice choice, LocalDate day) {
@@ -1057,8 +1199,11 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showCaptureConflict(PhotoEngine.Choice choice, LocalDate day, ProjectStore.Frame existing) {
+        ProjectSession.BatchState batchState = session.batchState();
+        batchState.reviewingChoice = choice;
+        batchState.conflictDay = day;
         openPage("captureConflict");
-        UiKit.bar(this, root, "Replace today’s photo?", () -> reviewBatchChoice(choice), null, null, null);
+        UiKit.bar(this, root, "Replace saved photo?", () -> reviewBatchChoice(choice), null, null, null);
         root.addView(UiKit.text(this,
                 "There’s already a saved photo for " + UiKit.dayLabel(day)
                         + ". Keep it, save this shot to another date, or replace it (undoable).",
@@ -1077,11 +1222,11 @@ public final class MainActivity extends ComponentActivity {
         ImageView currentView = UiKit.imagePanel(this);
         currentView.setContentDescription("Existing photo for " + UiKit.dayLabel(day));
         int generation = pageGeneration;
-        session.loadPreviewAsync(store.preview(existing), bundle -> {
-            if (!isDestroyed() && pageGeneration == generation && bundle != null) {
-                currentView.setImageBitmap(bundle.preview());
-            }
-        });
+        session.loadPreviewAsync(snapshot.previewFile(existing),
+                () -> !isDestroyed() && pageGeneration == generation,
+                bundle -> {
+                    if (bundle != null) currentView.setImageBitmap(bundle.preview());
+                });
         LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -1, 1);
         left.rightMargin = UiKit.dp(this, 6);
         previewRow.addView(currentView, left);
@@ -1103,10 +1248,11 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void saveChoice(PhotoEngine.Choice choice, LocalDate day) {
-        List<File> submitted = List.copyOf(batch);
+        ProjectSession.BatchState batchState = session.batchState();
+        List<File> submitted = List.copyOf(batchState.files);
         boolean copyToGallery = copyCapturesToGallery();
-        run("Saving today’s photo", "Aligning the selected shot…", () -> {
-            ProjectStore.Candidate candidate = ProjectStore.candidate(choice.file(), "Today’s photo", day, choice.pose());
+        run("Saving photo", "Aligning the selected shot…", () -> {
+            ProjectStore.Candidate candidate = ProjectStore.candidate(choice.file(), "Captured photo", day, choice.pose());
             store.save(List.of(new ProjectStore.Selection(candidate, day)), count -> {});
             if (choice.pose() != null) {
                 var preferences = getPreferences(MODE_PRIVATE);
@@ -1123,7 +1269,7 @@ public final class MainActivity extends ComponentActivity {
             }
             progress("Saving the original to your gallery…");
             try {
-                GalleryExport.save(getContentResolver(), store.original(winner), winner);
+                GalleryExport.save(getContentResolver(), updated.originalFile(winner), winner);
                 return new BatchSave(updated, true, true);
             } catch (IOException | RuntimeException error) {
                 android.util.Log.w("Facelapse", "Couldn’t save the winning photo to the gallery", error);
@@ -1132,9 +1278,11 @@ public final class MainActivity extends ComponentActivity {
         }, saved -> {
             snapshot = saved.snapshot();
             session.evictPreviews();
-            batch.clear();
-            choices = List.of();
-            confirmBatchWinner = false;
+            batchState.files.clear();
+            batchState.choices = List.of();
+            batchState.confirmWinner = false;
+            batchState.reviewingChoice = null;
+            batchState.conflictDay = null;
             selectDay(day);
             showSaved(saved.galleryRequested(), saved.gallerySaved());
         }, error -> {
@@ -1145,16 +1293,17 @@ public final class MainActivity extends ComponentActivity {
 
     private void showSaved(boolean galleryRequested, boolean gallerySaved) {
         openPage("saved");
-        UiKit.bar(this, root, "Saved for today", this::showTimeline, null, null, null);
         ProjectStore.Frame frame = snapshot.frames().get(selected);
+        String heading = frame.day().equals(today()) ? "Saved for today" : "Saved for " + UiKit.dayLabel(frame.day());
+        UiKit.bar(this, root, heading, this::showTimeline, null, null, null);
         ImageView image = UiKit.imagePanel(this);
         image.setContentDescription("The photo saved for " + UiKit.dayLabel(frame.day()));
         int generation = pageGeneration;
-        session.loadPreviewAsync(store.preview(frame), bundle -> {
-            if (!isDestroyed() && pageGeneration == generation && bundle != null) {
-                image.setImageBitmap(bundle.preview());
-            }
-        });
+        session.loadPreviewAsync(snapshot.previewFile(frame),
+                () -> !isDestroyed() && pageGeneration == generation,
+                bundle -> {
+                    if (bundle != null) image.setImageBitmap(bundle.preview());
+                });
         root.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
         String galleryStatus = !galleryRequested ? "Saved to timeline"
                 : gallerySaved ? "Original saved to gallery" : "Gallery copy couldn’t be saved";
@@ -1169,7 +1318,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void retryGallerySave(ProjectStore.Frame frame) {
         run("Saving to gallery", "Copying the full-resolution photo…", () ->
-                        GalleryExport.save(getContentResolver(), store.original(frame), frame),
+                        GalleryExport.save(getContentResolver(), snapshot.originalFile(frame), frame),
                 result -> showSaved(true, true), error -> {
                     showSaved(true, false);
                     showError(error);
@@ -1177,15 +1326,18 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showChoices(String cue) {
+        ProjectSession.BatchState batchState = session.batchState();
+        batchState.lastCue = cue;
         openPage("choices");
         boolean noBaseplate = snapshot.reference() == null;
         String heading = noBaseplate ? "Choose your first photo"
-                : confirmBatchWinner ? "Confirm today’s photo"
+                : batchState.confirmWinner ? "Confirm today’s photo"
                 : cue == null ? "Choose a photo" : "Try another shot";
         UiKit.bar(this, root, heading, () -> showCamera(cue), null, null, null);
         String prompt = noBaseplate && cue == null
                 ? "Your first saved photo becomes your framing guide."
-                : confirmBatchWinner ? "The top shots scored closely. Choose which photo to save."
+                : batchState.confirmWinner && cue == null
+                ? "The top shots scored closely. Choose which photo to save."
                 : cue;
         if (prompt != null) {
             TextView hint = UiKit.text(this, prompt, 17, UiKit.ACCENT);
@@ -1195,23 +1347,31 @@ public final class MainActivity extends ComponentActivity {
         ScrollView scroll = new ScrollView(this);
         LinearLayout list = UiKit.column(this);
         scroll.addView(list);
-        for (int i = 0; i < choices.size(); i++) {
-            PhotoEngine.Choice choice = choices.get(i);
-            int number = batch.indexOf(choice.file()) + 1;
+        for (int i = 0; i < batchState.choices.size(); i++) {
+            PhotoEngine.Choice choice = batchState.choices.get(i);
+            int number = batchState.files.indexOf(choice.file()) + 1;
             String prefix = i == 0 && choice.cue() == null
                     ? (choice.unreferenced() ? "Recommended · " : "Best match · ") : "";
             String label = prefix + "Shot " + number + (choice.cue() != null ? " · " + choice.cue() : "");
             addPhotoRow(list, choice.file(), choice.pose(), label, "Review", () -> reviewBatchChoice(choice));
             if (choice.pose() == null) {
                 list.addView(UiKit.button(this, "Choose face in shot " + number, false, () -> chooseFace(
-                        choice.file(), store.alignment(), false, () -> showChoices(cue), selectedPose -> {
+                        choice.file(), snapshot.alignment(), false, () -> showChoices(cue), selectedPose -> {
                             PhotoEngine.Pose reference = snapshot.reference() == null
                                     ? null : snapshot.reference().pose();
-                            List<PhotoEngine.Choice> updated = new ArrayList<>(choices);
-                            updated.set(updated.indexOf(choice),
-                                    PhotoEngine.score(choice.file(), selectedPose, reference, store.alignment()));
-                            choices = updated;
-                            showChoices(cue);
+                            List<PhotoEngine.Choice> updated = new ArrayList<>(batchState.choices);
+                            int idx = updated.indexOf(choice);
+                            if (idx >= 0) {
+                                updated.set(idx, PhotoEngine.score(choice.file(), selectedPose, reference,
+                                        snapshot.alignment()));
+                                updated.sort(PhotoEngine.bestFirst(PhotoEngine.Choice::score));
+                                batchState.choices = updated;
+                                PhotoEngine.Choice top = updated.get(0);
+                                batchState.confirmWinner = updated.size() > 1
+                                        && (PhotoEngine.needsWinnerConfirmation(top, updated.get(1))
+                                        || top.needsBaseplateUpgrade());
+                            }
+                            showChoices(batchState.choices.get(0).cue());
                         })));
             }
         }
@@ -1247,10 +1407,23 @@ public final class MainActivity extends ComponentActivity {
         selected = Math.max(0, updated.size() - 1);
     }
 
-    // --- Date & undated-sequence pickers ---
+    // --- Date & undated-sequence pickers (supports mixed timelines) ---
 
-    void pickDateOrSequence(LocalDate initial, Consumer<LocalDate> selection) {
-        if (ProjectDay.isOrdered(initial)) {
+    void pickTimelineDay(LocalDate initial, Consumer<LocalDate> selection) {
+        boolean hasDated = false;
+        boolean hasUndated = false;
+        for (ProjectStore.Frame frame : snapshot.frames()) {
+            if (ProjectDay.isOrdered(frame.day())) hasUndated = true;
+            else hasDated = true;
+        }
+        if (hasDated && hasUndated) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Choose how to select")
+                    .setItems(new String[]{"Calendar date", "Undated frame number"}, (d, which) -> {
+                        if (which == 0) pickDate(ProjectDay.isOrdered(initial) ? LocalDate.now() : initial, selection);
+                        else pickSequencePosition(initial, selection);
+                    }).show();
+        } else if (hasUndated) {
             pickSequencePosition(initial, selection);
         } else {
             pickDate(initial, selection);
@@ -1264,7 +1437,8 @@ public final class MainActivity extends ComponentActivity {
                 maxPos = Math.max(maxPos, ProjectDay.position(frame.day()));
             }
         }
-        int currentPos = Math.max(1, Math.min(maxPos, ProjectDay.position(initial)));
+        int currentPos = ProjectDay.isOrdered(initial)
+                ? Math.max(1, Math.min(maxPos, ProjectDay.position(initial))) : 1;
         NumberPicker picker = new NumberPicker(this);
         picker.setMinValue(1);
         picker.setMaxValue(maxPos);
@@ -1289,38 +1463,48 @@ public final class MainActivity extends ComponentActivity {
 
     // --- Face selection & baseplate helpers ---
 
-    void openFrameBaseplate(ProjectStore.Frame frame, Runnable returnTo) {
+    void openFrameBaseplate(ProjectStore.Frame frame, String returnScreen) {
+        Runnable back = "editor".equals(returnScreen) ? this::showEditor
+                : "timeline".equals(returnScreen) ? this::showTimeline : this::showSettings;
         if (frame.pose() != null && (frame.pose().anchors() != null || !PhotoEngine.usesHermes(this))) {
-            settingsController.previewBaseplate(frame, null, returnTo);
+            settingsController.previewBaseplate(frame, null, returnScreen);
         } else {
-            File source = store.original(frame);
-            chooseFace(source, null, true, returnTo, selectedPose -> settingsController.previewBaseplate(null,
+            File source = snapshot.originalFile(frame);
+            chooseFace(source, null, true, back, selectedPose -> settingsController.previewBaseplate(null,
                     new ProjectStore.Candidate(source, "", frame.day(), frame.digest(), selectedPose, false, false),
-                    returnTo));
+                    returnScreen));
         }
     }
 
     void chooseFrameFace(ProjectStore.Frame frame, Runnable returnTo) {
-        chooseFace(store.original(frame), store.alignment(), false, returnTo,
+        chooseFace(snapshot.originalFile(frame), snapshot.alignment(), false, returnTo,
                 selectedPose -> saveFrameFace(frame, selectedPose, returnTo));
     }
 
     void saveFrameFace(ProjectStore.Frame frame, PhotoEngine.Pose pose, Runnable returnTo) {
-        run("Updating face", "Saving the new crop…", () -> {
-            store.selectFace(frame, pose);
-            return store.snapshot();
-        }, updated -> {
-            snapshot = updated;
-            session.evictPreviews();
-            selectDay(frame.day());
-            ProjectStore.Frame replacement = updated.frames().get(selected);
-            int position = draftOrder.indexOf(frame);
-            if (position >= 0) draftOrder.set(position, replacement);
-            returnTo.run();
-        }, error -> {
-            returnTo.run();
-            showError(error);
-        });
+        boolean isBaseplate = snapshot.reference() != null && snapshot.reference().id().equals(frame.id())
+                && snapshot.framed();
+        int total = snapshot.frames().size();
+        runCancellable("Updating face",
+                isBaseplate ? "Re-aligning timeline with updated baseplate…" : "Saving the new crop…",
+                cancelled -> {
+                    store.selectFace(frame, pose, count -> {
+                        if (isBaseplate) progress("Aligned " + count + " of " + total + " photos…");
+                    }, cancelled);
+                    return store.snapshot();
+                }, updated -> {
+                    snapshot = updated;
+                    session.evictPreviews();
+                    selectDay(frame.day());
+                    ProjectStore.Frame replacement = updated.frames().get(selected);
+                    List<ProjectStore.Frame> draftOrder = session.editorState().draftOrder;
+                    int position = draftOrder.indexOf(frame);
+                    if (position >= 0) draftOrder.set(position, replacement);
+                    returnTo.run();
+                }, error -> {
+                    returnTo.run();
+                    if (!(error instanceof CancellationException)) showError(error);
+                });
     }
 
     void chooseFace(File file, PhotoEngine.Pose target, boolean isBaseplate,
@@ -1405,7 +1589,7 @@ public final class MainActivity extends ComponentActivity {
         });
     }
 
-    // --- Shared rendering & async task runner ---
+    // --- Shared rendering & lifecycle-safe job runner ---
 
     void addPhotoRow(LinearLayout list, File filename, PhotoEngine.Pose pose,
                      String description, String action, Runnable click) {
@@ -1428,17 +1612,23 @@ public final class MainActivity extends ComponentActivity {
     }
 
     void showRendered(ImageView image, File file, PhotoEngine.Pose pose) {
-        showRendered(image, file, pose, store.alignment());
+        showRendered(image, file, pose, snapshot == null ? null : snapshot.alignment());
     }
 
     void showRendered(ImageView image, File file, PhotoEngine.Pose pose, PhotoEngine.Pose target) {
         int generation = pageGeneration;
+        int viewToken = renderTokenCounter.incrementAndGet();
+        image.setTag(viewToken);
         session.decodePool().execute(() -> {
             try {
                 Bitmap bitmap = PhotoEngine.render(file, pose, target, 270, 360, 1100);
                 main.post(() -> {
-                    if (pageGeneration == generation && !isDestroyed()) image.setImageBitmap(bitmap);
-                    else bitmap.recycle();
+                    if (pageGeneration == generation && !isDestroyed()
+                            && Integer.valueOf(viewToken).equals(image.getTag())) {
+                        image.setImageBitmap(bitmap);
+                    } else {
+                        bitmap.recycle();
+                    }
                 });
             } catch (IOException unreadable) {
                 android.util.Log.w("Facelapse", "Preview unavailable", unreadable);
@@ -1477,52 +1667,113 @@ public final class MainActivity extends ComponentActivity {
     private <T> void executeJob(String title, String status, boolean cancellable,
                                 CancellableTask<T> operation, Consumer<T> complete,
                                 Consumer<Exception> failure) {
-        busy = true;
-        AtomicBoolean cancelFlag = cancellable ? new AtomicBoolean(false) : null;
-        activeCancel = cancelFlag;
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-
-        openPage("busy");
-        UiKit.bar(this, root, title, null, null, null, null);
-        LinearLayout panel = UiKit.card(this);
-        ProgressBar spinner = new ProgressBar(this);
-        spinner.setIndeterminateTintList(ColorStateList.valueOf(UiKit.ACCENT));
-        panel.addView(spinner, new LinearLayout.LayoutParams(UiKit.dp(this, 32), UiKit.dp(this, 32)));
-        progressText = UiKit.text(this, status, 16, UiKit.MUTED);
-        progressText.setPadding(0, UiKit.dp(this, 14), 0, 0);
-        panel.addView(progressText);
-        root.addView(panel);
-        if (cancellable) {
-            cancelJobButton = UiKit.addButton(this, root, "Cancel", false, this::requestCancelActiveJob, 14);
-        } else {
-            cancelJobButton = null;
-        }
+        ProjectSession.ActiveJob<T> job = new ProjectSession.ActiveJob<>(
+                title, status, cancellable,
+                (live, result) -> {
+                    if (live == this) complete.accept(result);
+                    else live.onRetainedJobCompleted(result);
+                },
+                (live, error) -> {
+                    if (live == this) failure.accept(error);
+                    else live.onRetainedJobFailed(error);
+                });
+        session.setActiveJob(job);
+        showBusyScreen(job);
 
         session.projectWriter().submit(() -> {
             try {
-                T result = operation.run(() -> cancelFlag != null && cancelFlag.get());
-                main.post(() -> {
-                    if (isDestroyed()) return;
-                    finishBusy();
-                    complete.accept(result);
-                });
+                T result = operation.run(job::isCancelled);
+                job.result = result;
+                job.finished = true;
             } catch (Exception error) {
                 if (!(error instanceof CancellationException)) {
                     android.util.Log.e("Facelapse", title, error);
                 }
-                main.post(() -> {
-                    if (isDestroyed()) return;
-                    finishBusy();
-                    failure.accept(error);
-                });
+                job.error = error;
+                job.finished = true;
             }
+            main.post(() -> {
+                MainActivity live = session.attachedActivity();
+                if (live != null) live.deliverJobIfAttached(job);
+            });
         });
     }
 
+    private void onRetainedJobCompleted(Object result) {
+        try {
+            store = session.openStore();
+            snapshot = store.snapshot();
+        } catch (Exception ignored) {}
+        session.evictPreviews();
+        if (result instanceof ProjectStore.Snapshot updated) {
+            snapshot = updated;
+        } else if (result instanceof ProjectBackup.RestoreResult restored) {
+            onBackupRestored(restored);
+            return;
+        }
+        resumeRetainedScreen();
+    }
+
+    private void onRetainedJobFailed(Exception error) {
+        try {
+            store = session.openStore();
+            snapshot = store.snapshot();
+        } catch (Exception ignored) {}
+        resumeRetainedScreen();
+        if (!(error instanceof CancellationException)) showError(error);
+    }
+
+    private <T> void reattachActiveJob(ProjectSession.ActiveJob<T> job) {
+        try {
+            store = session.openStore();
+            snapshot = store.snapshot();
+        } catch (Exception ignored) {}
+        if (job.finished) {
+            deliverJobIfAttached(job);
+            return;
+        }
+        showBusyScreen(job);
+    }
+
+    private void showBusyScreen(ProjectSession.ActiveJob<?> job) {
+        busy = true;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        openPage("busy");
+        UiKit.bar(this, root, job.title, null, null, null, null);
+        LinearLayout panel = UiKit.card(this);
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(UiKit.ACCENT));
+        panel.addView(spinner, new LinearLayout.LayoutParams(UiKit.dp(this, 32), UiKit.dp(this, 32)));
+        progressText = UiKit.text(this, job.status, 16, UiKit.MUTED);
+        progressText.setPadding(0, UiKit.dp(this, 14), 0, 0);
+        panel.addView(progressText);
+        root.addView(panel);
+        if (job.cancellable) {
+            cancelJobButton = UiKit.addButton(this, root, "Cancel", false, this::requestCancelActiveJob, 14);
+            if (job.isCancelled()) {
+                cancelJobButton.setEnabled(false);
+                progressText.setText(getString(R.string.cancelling));
+            }
+        } else {
+            cancelJobButton = null;
+        }
+    }
+
+    private <T> void deliverJobIfAttached(ProjectSession.ActiveJob<T> job) {
+        if (isDestroyed() || isFinishing()) return;
+        session.clearActiveJob(job);
+        finishBusy();
+        if (job.error != null) {
+            if (job.onFailure != null) job.onFailure.accept(this, job.error);
+        } else {
+            if (job.onComplete != null) job.onComplete.accept(this, job.result);
+        }
+    }
+
     private void requestCancelActiveJob() {
-        AtomicBoolean flag = activeCancel;
-        if (flag == null) return;
-        if (flag.compareAndSet(false, true)) {
+        ProjectSession.ActiveJob<?> job = session.activeJob();
+        if (job != null && job.requestCancel()) {
+            job.status = getString(R.string.cancelling);
             if (progressText != null) progressText.setText(getString(R.string.cancelling));
             if (cancelJobButton != null) cancelJobButton.setEnabled(false);
         }
@@ -1530,11 +1781,12 @@ public final class MainActivity extends ComponentActivity {
 
     private void finishBusy() {
         busy = false;
-        activeCancel = null;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     void progress(String status) {
+        ProjectSession.ActiveJob<?> job = session.activeJob();
+        if (job != null) job.status = status;
         main.post(() -> {
             if (busy && !isDestroyed() && progressText != null) progressText.setText(status);
         });
@@ -1564,6 +1816,9 @@ public final class MainActivity extends ComponentActivity {
         }
         stopPlayback();
         screen = name;
+        if (!name.equals("busy") && !name.equals("unavailable")) {
+            session.setActiveScreen(name);
+        }
         pageGeneration++;
         root = UiKit.column(this);
         root.setBackgroundColor(UiKit.BACKGROUND);
@@ -1594,10 +1849,14 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void clearBatch() {
-        List<File> discarded = List.copyOf(batch);
-        batch.clear();
-        choices = List.of();
-        confirmBatchWinner = false;
+        ProjectSession.BatchState bs = session.batchState();
+        List<File> discarded = List.copyOf(bs.files);
+        bs.files.clear();
+        bs.choices = List.of();
+        bs.confirmWinner = false;
+        bs.reviewingChoice = null;
+        bs.conflictDay = null;
+        bs.lastCue = null;
         if (!discarded.isEmpty()) {
             session.decodePool().execute(() -> ProjectStore.discardDrafts(discarded));
         }
@@ -1609,14 +1868,17 @@ public final class MainActivity extends ComponentActivity {
     }
 
     @Override protected void onDestroy() {
+        session.detachActivity(this);
         main.removeCallbacksAndMessages(null);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (editorController != null) {
             editorController.dispose();
             editorController = null;
         }
-        if (activeCancel != null) activeCancel.set(true);
-        if (!isChangingConfigurations()) {
+        // Only cancel jobs and discard temporary sessions when truly finishing (not rotating).
+        if (!isChangingConfigurations() && isFinishing()) {
+            ProjectSession.ActiveJob<?> job = session.activeJob();
+            if (job != null) job.requestCancel();
             clearBatch();
             importController.clear();
             settingsController.clearBaseplate();

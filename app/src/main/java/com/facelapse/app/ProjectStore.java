@@ -27,8 +27,10 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -48,6 +50,7 @@ import java.util.zip.ZipInputStream;
 
 final class ProjectStore {
     private static final Pattern DATE = Pattern.compile("(?<![0-9])(19[0-9]{2}|20[0-9]{2})[-_:]?([0-9]{2})[-_:]?([0-9]{2})(?![0-9])");
+    private static final Pattern SAFE_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     static final long MAX_IMAGE_BYTES = 64L * 1024 * 1024;
     static final int MAX_IMPORT_ENTRIES = 5_000;
     static final long MAX_IMPORT_TOTAL_BYTES = 1024L * 1024 * 1024;
@@ -67,8 +70,28 @@ final class ProjectStore {
     }
     record Selection(Candidate photo, LocalDate day) {}
     record Scan(List<Candidate> ready, int unreadable) {}
+
+    /**
+     * Immutable point-in-time snapshot that derives original/preview paths and alignment target
+     * without acquiring ProjectStore's monitor on the UI thread.
+     */
     record Snapshot(List<Frame> frames, Frame reference, boolean customOrder, boolean framed,
-                    int dayStart) {}
+                    int dayStart, File originalsDir, File previewsDir) {
+        File originalFile(Frame frame) {
+            return new File(originalsDir, frame.id());
+        }
+
+        File previewFile(Frame frame) {
+            Frame baseplate = framed ? reference : null;
+            String suffix = baseplate == null ? "" : "-" + baseplate.id();
+            return new File(previewsDir, frame.id() + suffix + ".jpg");
+        }
+
+        PhotoEngine.Pose alignment() {
+            return framed && reference != null ? reference.pose() : null;
+        }
+    }
+
     private record UndoState(List<Frame> frames, Frame reference, boolean framed,
                              List<String> customOrder, String label) {}
     private record CaptureDate(LocalDate day, boolean dateOnly, boolean shifted) {}
@@ -78,6 +101,7 @@ final class ProjectStore {
     private static final DateTimeFormatter ARCHIVE_FORMAT = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss");
     private static final DateTimeFormatter EXIF_FORMAT = DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss");
 
+    private final File rootDir;
     private final File drafts;
     private final File originals;
     private final File previews;
@@ -93,10 +117,20 @@ final class ProjectStore {
     private UndoState undo;
 
     ProjectStore(File files) throws Exception {
-        this(files, ProjectStore::renderAndWritePreview);
+        this(files, ProjectStore::renderAndWritePreview, true);
     }
 
     ProjectStore(File files, PreviewWriter previewWriter) throws Exception {
+        this(files, previewWriter, true);
+    }
+
+    /** Creates an empty recovery store shell (used only when restoring a backup over a corrupt index). */
+    static ProjectStore openForRecovery(File files) throws Exception {
+        return new ProjectStore(files, ProjectStore::renderAndWritePreview, false);
+    }
+
+    private ProjectStore(File files, PreviewWriter previewWriter, boolean loadExisting) throws Exception {
+        this.rootDir = files;
         this.previewWriter = previewWriter;
         originals = directory(files, "originals");
         previews = directory(files, "previews");
@@ -104,35 +138,55 @@ final class ProjectStore {
         indexFile = new File(files, "timeline.json");
         indexBackupFile = new File(files, "timeline.json.bak");
 
-        if (indexBackupFile.exists() && !indexFile.exists()) {
-            Files.move(indexBackupFile.toPath(), indexFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        } else if (indexBackupFile.exists()) {
-            // Legacy AtomicFile recovery: if .bak exists, it holds the last committed state.
-            Files.move(indexBackupFile.toPath(), indexFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        if (loadExisting) {
+            if (indexBackupFile.exists()) {
+                Files.move(indexBackupFile.toPath(), indexFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (indexFile.exists()) {
+                JSONObject json = new JSONObject(new String(Files.readAllBytes(indexFile.toPath()), StandardCharsets.UTF_8));
+                JSONArray days = json.getJSONArray("frames");
+                for (int i = 0; i < days.length(); i++) {
+                    Frame frame = readFrame(days.getJSONObject(i));
+                    frames.put(frame.day(), frame);
+                }
+                JSONObject savedReference = json.optJSONObject("reference");
+                if (savedReference != null) reference = readFrame(savedReference);
+                framed = json.optBoolean("framed", false);
+                legacyTimelineFraming = TimelineFraming.fromJson(json.optJSONObject("timelineFraming"));
+                dayStart = Math.max(0, Math.min(1439, json.optInt("dayStart", ProjectDay.DEFAULT_START)));
+                JSONArray order = json.optJSONArray("customOrder");
+                if (order != null) {
+                    List<String> ids = new ArrayList<>();
+                    for (int i = 0; i < order.length(); i++) ids.add(validateFrameId(order.getString(i)));
+                    customOrder = List.copyOf(ids);
+                }
+            }
+            removeUnusedFiles();
         }
+    }
 
-        if (indexFile.exists()) {
-            JSONObject json = new JSONObject(new String(Files.readAllBytes(indexFile.toPath()), StandardCharsets.UTF_8));
-            JSONArray days = json.getJSONArray("frames");
-            for (int i = 0; i < days.length(); i++) {
-                Frame frame = readFrame(days.getJSONObject(i));
-                frames.put(frame.day(), frame);
-            }
-            JSONObject savedReference = json.optJSONObject("reference");
-            if (savedReference != null) reference = readFrame(savedReference);
-            framed = json.optBoolean("framed", false);
-            legacyTimelineFraming = TimelineFraming.fromJson(json.optJSONObject("timelineFraming"));
-            dayStart = Math.max(0, Math.min(1439, json.optInt("dayStart", ProjectDay.DEFAULT_START)));
-            JSONArray order = json.optJSONArray("customOrder");
-            if (order != null) {
-                List<String> ids = new ArrayList<>();
-                for (int i = 0; i < order.length(); i++) ids.add(order.getString(i));
-                customOrder = List.copyOf(ids);
-            }
+    static String validateFrameId(String id) throws IOException {
+        if (id == null || !SAFE_ID.matcher(id).matches()) {
+            throw new IOException("Invalid photo identifier in project metadata.");
         }
-        removeUnusedFiles();
-        File[] oldDrafts = drafts.listFiles(File::isFile);
-        if (oldDrafts != null) discardDrafts(java.util.Arrays.asList(oldDrafts));
+        return id;
+    }
+
+    File rootDirectory() {
+        return rootDir;
+    }
+
+    File newRestoreStageDir() throws IOException {
+        File stage = new File(rootDir, "restore-stage-" + UUID.randomUUID());
+        if (!stage.mkdirs()) throw new IOException("Couldn't create restore staging directory.");
+        return stage;
+    }
+
+    List<File> recoveredDrafts() {
+        File[] files = drafts.listFiles(File::isFile);
+        if (files == null || files.length == 0) return List.of();
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        return List.of(files);
     }
 
     static void discardDrafts(Collection<File> files) {
@@ -150,7 +204,9 @@ final class ProjectStore {
     }
 
     synchronized Snapshot snapshot() {
-        if (customOrder.isEmpty()) return new Snapshot(List.copyOf(frames.values()), reference, false, framed, dayStart);
+        if (customOrder.isEmpty()) {
+            return new Snapshot(List.copyOf(frames.values()), reference, false, framed, dayStart, originals, previews);
+        }
         Map<String, Frame> remaining = new LinkedHashMap<>();
         for (Frame frame : frames.values()) remaining.put(frame.id(), frame);
         List<Frame> ordered = new ArrayList<>();
@@ -159,7 +215,19 @@ final class ProjectStore {
             if (frame != null) ordered.add(frame);
         }
         ordered.addAll(remaining.values());
-        return new Snapshot(List.copyOf(ordered), reference, true, framed, dayStart);
+        return new Snapshot(List.copyOf(ordered), reference, true, framed, dayStart, originals, previews);
+    }
+
+    synchronized long projectSizeBytes() {
+        long total = indexFile.isFile() ? indexFile.length() : 0L;
+        LinkedHashSet<String> ids = new LinkedHashSet<>();
+        for (Frame frame : frames.values()) ids.add(frame.id());
+        if (reference != null) ids.add(reference.id());
+        for (String id : ids) {
+            File file = new File(originals, id);
+            if (file.isFile()) total += file.length();
+        }
+        return total;
     }
 
     File original(Frame frame) {
@@ -234,7 +302,11 @@ final class ProjectStore {
         }
     }
 
-    synchronized void deleteFrame(Frame target) throws Exception {
+    void deleteFrame(Frame target) throws Exception {
+        deleteFrame(target, count -> {}, () -> false);
+    }
+
+    synchronized void deleteFrame(Frame target, Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
         Frame existing = frames.get(target.day());
         if (existing == null || !existing.id().equals(target.id())) {
             throw new IOException("This photo is no longer in the timeline.");
@@ -251,8 +323,11 @@ final class ProjectStore {
             if (nextRef != null && nextRef.id().equals(target.id())) {
                 nextRef = chooseFallbackReference(updated.values());
                 if (nextRef == null) nextFramed = false;
+                int count = 0;
                 for (Frame remaining : updated.values()) {
+                    if (cancelled.getAsBoolean()) throw new CancellationException("Delete cancelled.");
                     savePreview(remaining, nextFramed ? nextRef : null);
+                    progress.accept(++count);
                 }
                 if (nextRef != null) savePreview(nextRef, nextFramed ? nextRef : null);
             }
@@ -375,7 +450,12 @@ final class ProjectStore {
         }
     }
 
-    synchronized void selectFace(Frame frame, PhotoEngine.Pose pose) throws Exception {
+    void selectFace(Frame frame, PhotoEngine.Pose pose) throws Exception {
+        selectFace(frame, pose, count -> {}, () -> false);
+    }
+
+    synchronized void selectFace(Frame frame, PhotoEngine.Pose pose, Consumer<Integer> progress,
+                                 BooleanSupplier cancelled) throws Exception {
         Frame current = frames.get(frame.day());
         if (!frame.equals(current)) throw new IOException("This photo has changed.");
         boolean updatingBaseplate = reference != null && reference.id().equals(frame.id());
@@ -391,11 +471,15 @@ final class ProjectStore {
                 if (slot >= 0) order.set(slot, replacement.id());
             }
             if (updatingBaseplate && framed) {
+                int count = 0;
                 for (Frame existing : updated.values()) {
+                    if (cancelled.getAsBoolean()) throw new CancellationException("Face update cancelled.");
                     savePreview(existing, nextRef);
+                    progress.accept(++count);
                 }
             } else {
                 savePreview(replacement, framed ? nextRef : null);
+                progress.accept(1);
             }
             UndoState previous = captureUndo("Face selection updated");
             writeIndex(updated, nextRef, framed, dayStart, order);
@@ -460,31 +544,42 @@ final class ProjectStore {
         }
     }
 
+    /**
+     * Atomically replaces the entire project using freshly-assigned local IDs and verified staged files.
+     * Existing originals are never reused without verification; move is zero-copy when on the same volume.
+     */
     synchronized void replaceAll(List<Frame> restoredFrames, Map<String, File> sourceFiles,
                                  Frame restoredReference, boolean restoredFramed, int restoredDayStart,
                                  List<String> restoredOrder, Consumer<Integer> progress,
                                  BooleanSupplier cancelled) throws Exception {
         TreeMap<LocalDate, Frame> updated = new TreeMap<>();
         try {
-            int count = 0;
             for (Frame frame : restoredFrames) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
+                validateFrameId(frame.id());
+                if (updated.containsKey(frame.day())) {
+                    throw new IOException("Backup contains duplicate photo for " + frame.day());
+                }
                 File source = sourceFiles.get(frame.id());
                 if (source == null || !source.isFile()) {
                     throw new IOException("Backup is missing photo data for " + frame.day());
                 }
-                File target = original(frame);
-                if (!target.isFile()) Files.copy(source.toPath(), target.toPath());
+                moveOrCopyVerified(source, original(frame));
                 updated.put(frame.day(), frame);
             }
-            if (restoredReference != null && !updated.containsValue(restoredReference)) {
-                File refSource = sourceFiles.get(restoredReference.id());
-                if (refSource == null || !refSource.isFile()) {
-                    throw new IOException("Backup is missing the baseplate photo.");
+            if (restoredReference != null) {
+                validateFrameId(restoredReference.id());
+                boolean inFrames = updated.values().stream()
+                        .anyMatch(f -> f.id().equals(restoredReference.id()));
+                if (!inFrames) {
+                    File refSource = sourceFiles.get(restoredReference.id());
+                    if (refSource == null || !refSource.isFile()) {
+                        throw new IOException("Backup is missing the baseplate photo.");
+                    }
+                    moveOrCopyVerified(refSource, original(restoredReference));
                 }
-                File refTarget = original(restoredReference);
-                if (!refTarget.isFile()) Files.copy(refSource.toPath(), refTarget.toPath());
             }
+            int count = 0;
             for (Frame frame : updated.values()) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
                 savePreview(frame, restoredFramed ? restoredReference : null);
@@ -504,6 +599,14 @@ final class ProjectStore {
             undo = null;
         } finally {
             removeUnusedFiles();
+        }
+    }
+
+    private static void moveOrCopyVerified(File source, File target) throws IOException {
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException crossDevice) {
+            Files.copy(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -546,7 +649,8 @@ final class ProjectStore {
     }
 
     static Frame readFrame(JSONObject json) throws Exception {
-        return new Frame(LocalDate.parse(json.getString("day")), json.getString("id"),
+        String id = validateFrameId(json.getString("id"));
+        return new Frame(LocalDate.parse(json.getString("day")), id,
                 json.getString("digest"), PhotoEngine.Pose.fromJson(json.optJSONObject("pose")));
     }
 
@@ -607,10 +711,12 @@ final class ProjectStore {
             for (Uri uri : uris) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Import cancelled.");
                 String name = displayName(resolver, uri);
+                String mime = resolver.getType(uri);
                 try (InputStream input = resolver.openInputStream(uri)) {
                     if (input == null) throw new IOException("Couldn't open " + name);
                     if (name.toLowerCase(Locale.ROOT).endsWith(".zip")
-                            || "application/zip".equals(resolver.getType(uri))) {
+                            || "application/zip".equals(mime)
+                            || "application/x-zip-compressed".equals(mime)) {
                         try (ZipInputStream zip = new ZipInputStream(input)) {
                             ZipEntry entry;
                             while ((entry = zip.getNextEntry()) != null) {
