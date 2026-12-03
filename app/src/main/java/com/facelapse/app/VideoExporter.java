@@ -3,6 +3,7 @@ package com.facelapse.app;
 import android.graphics.Bitmap;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.opengl.EGL14;
@@ -21,15 +22,20 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 final class VideoExporter {
     private static final int OUTPUT_FPS = 30;
+    private static final int MIN_DECODE_LIMIT = 1600;
+    private static final int MAX_DECODE_LIMIT = 3200;
 
     enum Framing {
-        PORTRAIT("Portrait · 3:4", 810, 1080),
+        // Every preset uses mod-16 dimensions so hardware AVC encoders accept them cleanly.
+        PORTRAIT("Portrait · 3:4", 816, 1088),
         VERTICAL("Vertical · 9:16", 720, 1280),
-        SQUARE("Square · 1:1", 1080, 1080),
+        SQUARE("Square · 1:1", 1088, 1088),
         LANDSCAPE("Landscape · 16:9", 1280, 720);
 
         final String label;
@@ -45,17 +51,47 @@ final class VideoExporter {
         @Override public String toString() { return label; }
     }
 
+    record EncoderPlan(String codecName, int width, int height) {}
+
+    static int decodeLimitFor(TimelinePresentation presentation) {
+        Framing framing = presentation.framing();
+        int maxOutput = Math.max(framing.width, framing.height);
+        float zoomScale = Math.max(1f, presentation.zoom() / 100f);
+        int target = Math.round(maxOutput * zoomScale * 1.5f);
+        return Math.max(MIN_DECODE_LIMIT, Math.min(MAX_DECODE_LIMIT, target));
+    }
+
+    static int alignDimension(int size, int alignment) {
+        int step = Math.max(2, alignment);
+        int rounded = Math.round(size / (float) step) * step;
+        return Math.max(step, rounded);
+    }
+
     static void export(ProjectStore store, List<ProjectStore.Frame> frames, TimelinePresentation presentation,
                        File output, Consumer<Integer> progress) throws Exception {
+        export(store, frames, presentation, output, progress, () -> false);
+    }
+
+    static void export(ProjectStore store, List<ProjectStore.Frame> frames, TimelinePresentation presentation,
+                       File output, Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
         Framing framing = presentation.framing();
         if (frames.isEmpty()) throw new IOException("There are no photos in that range.");
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
-                framing.width, framing.height);
+        if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
+
+        EncoderPlan plan = selectEncoder(framing.width, framing.height);
+        int width = plan.width();
+        int height = plan.height();
+        int decodeLimit = decodeLimitFor(presentation);
+
+        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+
+        MediaCodec codec = plan.codecName() != null
+                ? MediaCodec.createByCodecName(plan.codecName())
+                : MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         Surface surface = null;
         MediaMuxer muxer = null;
         boolean started = false;
@@ -71,9 +107,10 @@ final class VideoExporter {
             try (EncoderSurface renderer = new EncoderSurface(surface)) {
                 int videoFrame = 0;
                 for (int i = 0; i < frames.size(); i++) {
+                    if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
                     ProjectStore.Frame frame = frames.get(i);
                     Bitmap bitmap = PhotoEngine.renderTimeline(store.original(frame), frame.pose(), store.alignment(),
-                            presentation, 6000);
+                            presentation, width, height, decodeLimit);
                     try {
                         renderer.load(bitmap);
                     } finally {
@@ -81,8 +118,9 @@ final class VideoExporter {
                     }
                     int next = (int) Math.round((i + 1) * (double) OUTPUT_FPS / presentation.speed());
                     while (videoFrame < next) {
+                        if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
                         drain.read(false);
-                        renderer.frame(videoFrame * 1_000_000_000L / OUTPUT_FPS, framing.width, framing.height);
+                        renderer.frame(videoFrame * 1_000_000_000L / OUTPUT_FPS, width, height);
                         videoFrame++;
                     }
                     progress.accept(i + 1);
@@ -96,13 +134,65 @@ final class VideoExporter {
         } finally {
             try {
                 if (started) codec.stop();
+            } catch (RuntimeException ignored) {
+                // Ensure release still runs if stopping a failed or cancelled codec throws.
             } finally {
                 codec.release();
                 if (surface != null) surface.release();
-                if (muxer != null) muxer.release();
+                if (muxer != null) {
+                    try {
+                        muxer.release();
+                    } catch (RuntimeException ignored) {
+                        // Muxer may not have started if cancelled early.
+                    }
+                }
                 if (!success) output.delete();
             }
         }
+    }
+
+    private static EncoderPlan selectEncoder(int desiredWidth, int desiredHeight) {
+        MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        EncoderPlan softwareFallback = null;
+        EncoderPlan alignedFallback = null;
+        for (MediaCodecInfo info : codecs) {
+            if (!info.isEncoder()) continue;
+            MediaCodecInfo.CodecCapabilities capabilities = avcCapabilities(info);
+            if (capabilities == null || !supportsSurfaceInput(capabilities)) continue;
+            MediaCodecInfo.VideoCapabilities video = capabilities.getVideoCapabilities();
+            if (video == null) continue;
+            boolean hardware = info.isHardwareAccelerated();
+            if (video.isSizeSupported(desiredWidth, desiredHeight)) {
+                EncoderPlan match = new EncoderPlan(info.getName(), desiredWidth, desiredHeight);
+                if (hardware) return match;
+                if (softwareFallback == null) softwareFallback = match;
+            } else if (alignedFallback == null) {
+                int w = alignDimension(desiredWidth, video.getWidthAlignment());
+                int h = alignDimension(desiredHeight, video.getHeightAlignment());
+                if (video.isSizeSupported(w, h)) {
+                    alignedFallback = new EncoderPlan(info.getName(), w, h);
+                }
+            }
+        }
+        if (softwareFallback != null) return softwareFallback;
+        if (alignedFallback != null) return alignedFallback;
+        return new EncoderPlan(null, desiredWidth, desiredHeight);
+    }
+
+    private static MediaCodecInfo.CodecCapabilities avcCapabilities(MediaCodecInfo info) {
+        for (String type : info.getSupportedTypes()) {
+            if (MediaFormat.MIMETYPE_VIDEO_AVC.equalsIgnoreCase(type)) {
+                return info.getCapabilitiesForType(type);
+            }
+        }
+        return null;
+    }
+
+    private static boolean supportsSurfaceInput(MediaCodecInfo.CodecCapabilities capabilities) {
+        for (int format : capabilities.colorFormats) {
+            if (format == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) return true;
+        }
+        return false;
     }
 
     private static final class Muxing {

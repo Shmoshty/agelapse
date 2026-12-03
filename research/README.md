@@ -59,13 +59,16 @@ its mesh anchors. Existing saves keep their eye anchors and remain readable.
 Competing shots require a manual pick until a mesh baseplate is available.
 
 Hermes aligns the midpoints of the inner and outer eye corners by translation,
-rotation, and uniform scale. It scores facial regions after alignment, using
+rotation, and uniform scale, and supports detecting up to 10 faces per photo for
+group-photo face selection. It scores facial regions after alignment, using
 each region's mean distance from the reference and normalizing by reference
 eye distance. The weights are **central face 40%, mouth 20%, eyelids 18%,
-brows 12%, and jaw 10%**. The highest similarity wins. Similarity is one minus
-the original Hermes weighted error. Scores within one millionth in these units
+brows 12%, and jaw 10%**. Scoring also enforces sharpness, eye-aspect-ratio blink,
+and crop-coverage quality gates so blurry, blinked, or heavily clipped shots do
+not silently win a batch. Clean shots within `0.015` interocular residual units
 go to the confirmation screen. The headless report includes the scores for
-aligned frames and ranking agreement for explicitly marked batches.
+aligned frames, adjacent-frame landmark drift, and ranking agreement for
+explicitly marked batches.
 
 The Android path uses the pinned Hermes model with the app's preview canvas and
 image decoder. Images are capped at 2,000 pixels on the long side for inference.

@@ -32,6 +32,7 @@ public final class FaceResearchRunner extends Instrumentation {
     private boolean fill;
     private String expectedMethod;
     private boolean checkSelection;
+    private boolean selfTest;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -39,12 +40,22 @@ public final class FaceResearchRunner extends Instrumentation {
         fill = "fill".equals(arguments.getString("alignment"));
         expectedMethod = arguments.getString("method");
         checkSelection = "true".equals(arguments.getString("checkSelection"));
+        selfTest = "true".equals(arguments.getString("selfTest"));
         start();
     }
 
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
+            if (selfTest) {
+                verifyTimelinePan();
+                verifyBatchShotAdvice();
+                verifyIconBadge();
+                verifyRuntimeStoreBackupAndMp4Export();
+                result.putString("stream", "Facelapse runtime self-test passed (store, backup, all 4 MP4 presets)\n");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (runId == null || !runId.matches("[0-9a-f]{32}")) throw new IOException("Invalid run ID");
             if (checkSelection) {
                 verifyTimelinePan();
@@ -57,6 +68,106 @@ public final class FaceResearchRunner extends Instrumentation {
         } catch (Exception error) {
             result.putString("stream", "Face research failed: " + error + "\n");
             finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void verifyRuntimeStoreBackupAndMp4Export() throws Exception {
+        File work = new File(getTargetContext().getCacheDir(), "selftest-" + java.util.UUID.randomUUID());
+        if (!work.mkdirs()) throw new IOException("Couldn't create selftest directory");
+        try {
+            File storeDir = new File(work, "store");
+            ProjectStore store = new ProjectStore(storeDir);
+            File sample1 = new File(work, "sample1.jpg");
+            File sample2 = new File(work, "sample2.jpg");
+            writeSyntheticPhoto(sample1, 0xFF335577, 0xFFCC9966);
+            writeSyntheticPhoto(sample2, 0xFF446655, 0xFFDDBB88);
+
+            java.time.LocalDate d1 = java.time.LocalDate.of(2026, 10, 1);
+            java.time.LocalDate d2 = java.time.LocalDate.of(2026, 10, 2);
+            PhotoEngine.Pose pose = new PhotoEngine.Pose(0.35f, 0.42f, 0.65f, 0.42f, 0, 0, 0.9f, 10f, 0.75f, null);
+            store.save(List.of(
+                    new ProjectStore.Selection(ProjectStore.candidate(sample1, "s1.jpg", d1, pose), d1),
+                    new ProjectStore.Selection(ProjectStore.candidate(sample2, "s2.jpg", d2, pose), d2)
+            ), c -> {});
+
+            // Verify delete + undo on Android storage
+            ProjectStore.Frame first = store.snapshot().frames().get(0);
+            store.deleteFrame(first);
+            if (store.snapshot().frames().size() != 1) throw new IOException("Delete failed");
+            store.undoLastChange();
+            if (store.snapshot().frames().size() != 2) throw new IOException("Undo after delete failed");
+
+            // Verify backup ZIP export + restore round-trip on Android
+            File backupZip = new File(work, "backup.zip");
+            try (var out = Files.newOutputStream(backupZip.toPath())) {
+                ProjectBackup.exportBackup(store, TimelinePresentation.DEFAULT, out, c -> {}, () -> false);
+            }
+            File restoredDir = new File(work, "restored");
+            ProjectStore restoredStore = new ProjectStore(restoredDir);
+            try (var in = Files.newInputStream(backupZip.toPath())) {
+                ProjectBackup.RestoreResult res = ProjectBackup.restoreBackup(
+                        in, new File(work, "stage"), restoredStore, c -> {}, () -> false);
+                if (res.snapshot().frames().size() != 2) throw new IOException("Backup restore count mismatch");
+            }
+
+            // Verify real MediaCodec + EGL MP4 export on ALL FOUR aspect ratio presets
+            List<ProjectStore.Frame> frames = restoredStore.snapshot().frames();
+            for (VideoExporter.Framing framing : VideoExporter.Framing.values()) {
+                File mp4 = new File(work, "export-" + framing.name().toLowerCase(Locale.ROOT) + ".mp4");
+                TimelinePresentation pres = new TimelinePresentation(framing, 6, new TimelineFraming(140, 5, -5));
+                VideoExporter.export(restoredStore, frames, pres, mp4, c -> {}, () -> false);
+                if (!mp4.isFile() || mp4.length() < 1024) {
+                    throw new IOException("Export produced empty MP4 for " + framing.name());
+                }
+                android.media.MediaExtractor extractor = new android.media.MediaExtractor();
+                try {
+                    extractor.setDataSource(mp4.getAbsolutePath());
+                    boolean foundVideo = false;
+                    for (int t = 0; t < extractor.getTrackCount(); t++) {
+                        android.media.MediaFormat format = extractor.getTrackFormat(t);
+                        String mime = format.getString(android.media.MediaFormat.KEY_MIME);
+                        if (mime != null && mime.startsWith("video/")) {
+                            int w = format.getInteger(android.media.MediaFormat.KEY_WIDTH);
+                            int h = format.getInteger(android.media.MediaFormat.KEY_HEIGHT);
+                            long durationUs = format.getLong(android.media.MediaFormat.KEY_DURATION);
+                            if (w != framing.width || h != framing.height || durationUs <= 0) {
+                                throw new IOException("Unexpected MP4 format for " + framing.name()
+                                        + ": " + w + "x" + h + " dur=" + durationUs);
+                            }
+                            extractor.selectTrack(t);
+                            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(256 * 1024);
+                            if (extractor.readSampleData(buf, 0) <= 0) {
+                                throw new IOException("MP4 has no video samples for " + framing.name());
+                            }
+                            foundVideo = true;
+                            break;
+                        }
+                    }
+                    if (!foundVideo) throw new IOException("No video track in MP4 for " + framing.name());
+                } finally {
+                    extractor.release();
+                }
+            }
+        } finally {
+            ProjectSession.deleteRecursively(work);
+        }
+    }
+
+    private static void writeSyntheticPhoto(File file, int bgColor, int fgColor) throws IOException {
+        Bitmap bmp = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bmp);
+            canvas.drawColor(bgColor);
+            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setColor(fgColor);
+            canvas.drawCircle(450, 520, 220, p);
+            try (var out = Files.newOutputStream(file.toPath())) {
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                    throw new IOException("Synthetic JPEG compression failed");
+                }
+            }
+        } finally {
+            bmp.recycle();
         }
     }
 

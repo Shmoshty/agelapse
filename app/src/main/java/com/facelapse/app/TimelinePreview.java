@@ -27,6 +27,8 @@ final class TimelinePreview extends View {
     private final int touchSlop;
     private boolean dragging;
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint maskPaint = new Paint();
+    private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF viewport = new RectF();
     private final Matrix transform = new Matrix();
     private final Path footprint = new Path();
@@ -41,6 +43,10 @@ final class TimelinePreview extends View {
     TimelinePreview(Context context) {
         super(context);
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        maskPaint.setColor(0xB8000000);
+        borderPaint.setColor(0x66FFFFFF);
+        borderPaint.setStyle(Paint.Style.STROKE);
+        borderPaint.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density));
     }
 
     void setPanListener(PanListener listener) {
@@ -103,9 +109,14 @@ final class TimelinePreview extends View {
     }
 
     void setPhoto(Bitmap bitmap, PhotoEngine.Pose pose, PhotoEngine.Pose target) {
-        if (this.bitmap == bitmap) return;
+        setPhoto(bitmap, bitmap == null ? null : PhotoBackdrop.create(bitmap, null, bitmap.getWidth(), bitmap.getHeight()),
+                pose, target);
+    }
+
+    void setPhoto(Bitmap bitmap, Bitmap precomputedBackdrop, PhotoEngine.Pose pose, PhotoEngine.Pose target) {
+        if (this.bitmap == bitmap && this.backdrop == precomputedBackdrop) return;
         this.bitmap = bitmap;
-        backdrop = bitmap == null ? null : PhotoBackdrop.create(bitmap, null, bitmap.getWidth(), bitmap.getHeight());
+        this.backdrop = precomputedBackdrop;
         faceFocus = bitmap == null ? null : PhotoEngine.timelineFocus(pose, target, bitmap.getWidth(), bitmap.getHeight());
         photoCorners = pose == null || bitmap == null ? null :
                 PhotoEngine.alignedCorners(pose, target, bitmap.getWidth(), bitmap.getHeight());
@@ -126,14 +137,25 @@ final class TimelinePreview extends View {
         super.onDraw(canvas);
         canvas.drawColor(Color.BLACK);
         if (bitmap == null) return;
-        PhotoBackdrop.draw(canvas, backdrop, getWidth(), getHeight(), transform, paint);
+        float viewW = getWidth();
+        float viewH = getHeight();
+        if (viewW <= 0 || viewH <= 0) return;
 
         float aspect = presentation.framing().width / (float) presentation.framing().height;
-        float width = Math.min(getWidth(), getHeight() * aspect);
+        float width = Math.min(viewW, viewH * aspect);
         float height = width / aspect;
-        float left = (getWidth() - width) / 2f;
-        float top = (getHeight() - height) / 2f;
+        float left = (viewW - width) / 2f;
+        float top = (viewH - height) / 2f;
         viewport.set(left, top, left + width, top + height);
+
+        if (backdrop != null) {
+            int backdropState = canvas.save();
+            canvas.clipRect(viewport);
+            canvas.translate(left, top);
+            PhotoBackdrop.draw(canvas, backdrop, width, height, transform, paint);
+            canvas.restoreToCount(backdropState);
+        }
+
         presentation.mapAlignedFrame(transform, bitmap.getWidth(), bitmap.getHeight(), width, height, faceFocus);
         transform.postTranslate(left, top);
         int state = canvas.save();
@@ -150,6 +172,21 @@ final class TimelinePreview extends View {
         }
         canvas.drawBitmap(bitmap, transform, paint);
         canvas.restoreToCount(state);
+
+        // Outline the exact export crop when letterboxing/pillarboxing occurs.
+        boolean letterboxed = left > 1.5f || top > 1.5f;
+        if (letterboxed) {
+            if (left > 0) {
+                canvas.drawRect(0, 0, left, viewH, maskPaint);
+                canvas.drawRect(left + width, 0, viewW, viewH, maskPaint);
+            }
+            if (top > 0) {
+                canvas.drawRect(left, 0, left + width, top, maskPaint);
+                canvas.drawRect(left, top + height, left + width, viewH, maskPaint);
+            }
+            canvas.drawRect(viewport, borderPaint);
+        }
+
         if (showGrid) {
             paint.setColor(0xAAFFFFFF);
             paint.setStrokeWidth(getResources().getDisplayMetrics().density);

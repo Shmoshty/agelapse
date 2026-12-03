@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 
 import com.google.mediapipe.framework.image.BitmapImageBuilder;
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
 import com.google.mediapipe.tasks.core.BaseOptions;
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker;
 
@@ -12,6 +13,9 @@ import java.util.List;
 
 final class HermesAlignment {
     static final String MODEL = "hermes-face-landmarker.task";
+    static final int MAX_FACES = 10;
+    static final float MIN_EYE_SPAN_PX = 15f;
+    static final float MIN_EYE_SPAN_NORMALIZED = 0.03f;
     private static final int[][] REGIONS = {
             {33,133,362,263,168,6,197,195,5,4,1,2,98,327},
             {61,40,37,0,267,270,291,321,314,17,84,91,78,13,308,14},
@@ -24,9 +28,13 @@ final class HermesAlignment {
     static final int COORDINATE_COUNT = 2 * (14 + 16 + 12 + 10 + 21);
 
     static FaceLandmarker detector(Context context) {
+        return detector(context, MAX_FACES);
+    }
+
+    static FaceLandmarker detector(Context context, int maxFaces) {
         var base = BaseOptions.builder().setModelAssetPath(MODEL).build();
         var options = FaceLandmarker.FaceLandmarkerOptions.builder()
-                .setBaseOptions(base).setNumFaces(2)
+                .setBaseOptions(base).setNumFaces(Math.max(1, maxFaces))
                 .setMinFaceDetectionConfidence(0.5f).setMinFacePresenceConfidence(0.5f).build();
         return FaceLandmarker.createFromOptions(context, options);
     }
@@ -36,7 +44,10 @@ final class HermesAlignment {
         try {
             var faces = detector.detect(image).faceLandmarks();
             List<PhotoEngine.DetectedFace> detected = new ArrayList<>();
-            float aspect = bitmap.getWidth() / (float) bitmap.getHeight();
+            int width = bitmap.getWidth();
+            int height = bitmap.getHeight();
+            float aspect = width / (float) height;
+            boolean singleEyeSpanTooSmall = false;
             for (var mesh : faces) {
                 if (mesh.size() != 478) continue;
                 float lx = (mesh.get(33).x() + mesh.get(133).x()) / 2;
@@ -60,19 +71,59 @@ final class HermesAlignment {
                     right = Math.max(right, point.x());
                     bottom = Math.max(bottom, point.y());
                 }
-                var pose = Math.hypot((rx - lx) * aspect, ry - ly) > 1e-6
-                        && anchors.stream().allMatch(Float::isFinite)
-                        ? new PhotoEngine.Pose(lx, ly, rx, ry, 0, 0, 1, 12, aspect, List.copyOf(anchors)) : null;
+                double eyeSpanNorm = Math.hypot((rx - lx) * aspect, ry - ly);
+                float eyeSpanPx = (float) Math.hypot((rx - lx) * width, (ry - ly) * height);
+                boolean spanValid = eyeSpanPx >= MIN_EYE_SPAN_PX && eyeSpanNorm >= MIN_EYE_SPAN_NORMALIZED;
+                if (!spanValid && faces.size() == 1) singleEyeSpanTooSmall = true;
+                PhotoEngine.Pose pose = null;
+                if (spanValid && anchors.stream().allMatch(Float::isFinite)) {
+                    float leftEar = eyeAspectRatio(mesh, 33, 133, 160, 144, 159, 145, 158, 153, aspect);
+                    float rightEar = eyeAspectRatio(mesh, 362, 263, 385, 380, 386, 374, 387, 373, aspect);
+                    float openness = opennessFromEar(Math.min(leftEar, rightEar));
+                    float sharpness = PhotoEngine.sharpness(bitmap, (lx + rx) * width / 2f,
+                            (ly + ry) * height / 2f, eyeSpanPx);
+                    pose = new PhotoEngine.Pose(lx, ly, rx, ry, 0, 0, openness, sharpness, aspect,
+                            List.copyOf(anchors));
+                }
                 detected.add(new PhotoEngine.DetectedFace(pose, new float[]{left, top, right, bottom},
                         new float[]{mesh.get(1).x(), mesh.get(1).y()},
                         new float[]{mesh.get(17).x(), mesh.get(17).y()}));
             }
             String fallback = faces.isEmpty() ? "no_face" : faces.size() > 1 ? "multiple_faces"
+                    : singleEyeSpanTooSmall ? "eye_span_too_small"
                     : detected.isEmpty() || detected.get(0).pose() == null ? "invalid_landmarks" : null;
             return new PhotoEngine.Detection(List.copyOf(detected), fallback);
         } finally {
             image.close();
         }
+    }
+
+    private static float eyeAspectRatio(List<NormalizedLandmark> mesh, int outer, int inner,
+                                        int u1, int d1, int u2, int d2, int u3, int d3, float aspect) {
+        return eyeAspectRatio(
+                mesh.get(outer).x(), mesh.get(outer).y(),
+                mesh.get(inner).x(), mesh.get(inner).y(),
+                mesh.get(u1).x(), mesh.get(u1).y(), mesh.get(d1).x(), mesh.get(d1).y(),
+                mesh.get(u2).x(), mesh.get(u2).y(), mesh.get(d2).x(), mesh.get(d2).y(),
+                mesh.get(u3).x(), mesh.get(u3).y(), mesh.get(d3).x(), mesh.get(d3).y(),
+                aspect);
+    }
+
+    static float eyeAspectRatio(float c1x, float c1y, float c2x, float c2y,
+                                float u1x, float u1y, float d1x, float d1y,
+                                float u2x, float u2y, float d2x, float d2y,
+                                float u3x, float u3y, float d3x, float d3y, float aspect) {
+        double width = Math.hypot((c2x - c1x) * aspect, c2y - c1y);
+        if (width <= 1e-6) return 0f;
+        double v1 = Math.hypot((u1x - d1x) * aspect, u1y - d1y);
+        double v2 = Math.hypot((u2x - d2x) * aspect, u2y - d2y);
+        double v3 = Math.hypot((u3x - d3x) * aspect, u3y - d3y);
+        return (float) ((v1 + v2 + v3) / (3.0 * width));
+    }
+
+    static float opennessFromEar(double ear) {
+        if (!Double.isFinite(ear) || ear <= 0.10) return 0f;
+        return (float) Math.min(1.0, (ear - 0.10) / 0.15);
     }
 
     record RegionError(String name, double weight, double meanError, double contribution) {}
