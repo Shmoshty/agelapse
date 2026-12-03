@@ -2,6 +2,7 @@ package com.facelapse.app;
 
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.provider.DocumentsContract;
@@ -144,84 +145,65 @@ final class ExportController {
         Spec spec = state.pendingSpec;
         state.pendingSpec = null;
         List<ProjectStore.Frame> photos = photosInRange(spec.from(), spec.through());
+        Context appContext = host.getApplicationContext();
+        ProjectSession session = host.session();
+        ProjectStore targetStore = host.store();
+        ProjectSession.ExportState exportState = state;
         host.runCancellable("Exporting video", "Preparing the video…", cancelled -> {
-            File output = File.createTempFile("facelapse-", ".mp4", host.getCacheDir());
-            host.session().registerStage(output);
+            File output = File.createTempFile("facelapse-", ".mp4", appContext.getCacheDir());
+            session.registerStage(output);
             try {
-                VideoExporter.export(host.store(), photos, spec.presentation(), output,
-                        count -> host.progress("Rendered " + count + " of " + photos.size() + " photos…"),
+                VideoExporter.export(targetStore, photos, spec.presentation(), output,
+                        count -> session.updateProgress("Rendered " + count + " of " + photos.size() + " photos…"),
                         cancelled);
             } catch (Exception error) {
-                host.session().releaseStage(output);
+                session.releaseStage(output);
                 throw error;
             }
             try {
-                host.progress("Saving MP4 to the chosen location…");
-                copyToUri(output, destination, cancelled);
-                host.session().releaseStage(output);
+                session.updateProgress("Saving MP4 to the chosen location…");
+                copyToUri(appContext, output, destination, cancelled);
+                session.releaseStage(output);
                 return destination;
             } catch (CancellationException cancelledCopy) {
-                deletePartialDocument(destination);
-                host.session().releaseStage(output);
+                deletePartialDocument(appContext, destination);
+                session.releaseStage(output);
                 throw cancelledCopy;
             } catch (Exception copyError) {
-                deletePartialDocument(destination);
-                state.renderedRetryFile = output;
+                deletePartialDocument(appContext, destination);
+                exportState.renderedRetryFile = output;
                 throw new DestinationCopyException("Couldn’t save the video to that location. You can retry without re-rendering.", copyError);
             }
-        }, this::onExportSuccess, error -> {
-            if (error instanceof CancellationException) {
-                host.showExport();
-            } else if (error instanceof DestinationCopyException) {
-                host.showExport();
-                new AlertDialog.Builder(host)
-                        .setTitle("Couldn’t save video")
-                        .setMessage("The video finished rendering, but saving to the selected location failed. Choose another location to save it without re-encoding.")
-                        .setNegativeButton("Discard", (d, w) -> clearRetryFile())
-                        .setPositiveButton("Choose location", (d, w) ->
-                                host.launchVideoDestination("Facelapse-" + LocalDate.now() + ".mp4"))
-                        .show();
-            } else {
-                host.showExport();
-                host.showError(error);
-            }
-        });
+        }, (live, uri) -> live.exportController().onExportSuccess(uri),
+                (live, error) -> live.exportController().onExportFailure(error, false));
     }
 
     private void copyRenderedToDestination(File rendered, Uri destination) {
+        Context appContext = host.getApplicationContext();
+        ProjectSession session = host.session();
+        ProjectSession.ExportState exportState = state;
         host.runCancellable("Saving video", "Copying MP4 to the chosen location…", cancelled -> {
             try {
-                copyToUri(rendered, destination, cancelled);
-                clearRetryFile();
+                copyToUri(appContext, rendered, destination, cancelled);
+                File stale = exportState.renderedRetryFile;
+                exportState.renderedRetryFile = null;
+                if (stale != null) session.releaseStage(stale);
                 return destination;
             } catch (CancellationException cancelledCopy) {
-                deletePartialDocument(destination);
+                deletePartialDocument(appContext, destination);
                 throw cancelledCopy;
             } catch (Exception copyError) {
-                deletePartialDocument(destination);
+                deletePartialDocument(appContext, destination);
                 throw new DestinationCopyException("Couldn’t save the video to that location.", copyError);
             }
-        }, this::onExportSuccess, error -> {
-            host.showExport();
-            if (error instanceof CancellationException) {
-                // Keep rendered file available if user wants to retry or discard.
-            } else if (error instanceof DestinationCopyException) {
-                new AlertDialog.Builder(host)
-                        .setTitle("Couldn’t save video")
-                        .setMessage("Saving to that location failed. Choose another location or discard the rendered video.")
-                        .setNegativeButton("Discard", (d, w) -> clearRetryFile())
-                        .setPositiveButton("Choose location", (d, w) ->
-                                host.launchVideoDestination("Facelapse-" + LocalDate.now() + ".mp4"))
-                        .show();
-            } else {
-                host.showError(error);
-            }
-        });
+        }, (live, uri) -> live.exportController().onExportSuccess(uri),
+                (live, error) -> live.exportController().onExportFailure(error, true));
     }
 
-    private void copyToUri(File source, Uri destination, BooleanSupplier cancelled) throws IOException {
+    private static void copyToUri(Context appContext, File source, Uri destination, BooleanSupplier cancelled)
+            throws IOException {
         try (InputStream in = Files.newInputStream(source.toPath());
-             OutputStream stream = host.getContentResolver().openOutputStream(destination, "wt")) {
+             OutputStream stream = appContext.getContentResolver().openOutputStream(destination, "wt")) {
             if (stream == null) throw new IOException("Couldn’t open the selected location.");
             byte[] buffer = new byte[64 * 1024];
             int read;
@@ -233,11 +215,32 @@ final class ExportController {
         }
     }
 
-    private void deletePartialDocument(Uri uri) {
+    private static void deletePartialDocument(Context appContext, Uri uri) {
         try {
-            DocumentsContract.deleteDocument(host.getContentResolver(), uri);
+            DocumentsContract.deleteDocument(appContext.getContentResolver(), uri);
         } catch (Exception ignored) {
             // Best-effort cleanup of partial SAF document.
+        }
+    }
+
+    private void onExportFailure(Exception error, boolean retryCopy) {
+        host.showExport();
+        if (error instanceof CancellationException) {
+            return;
+        }
+        if (error instanceof DestinationCopyException) {
+            String message = retryCopy
+                    ? "Saving to that location failed. Choose another location or discard the rendered video."
+                    : "The video finished rendering, but saving to the selected location failed. Choose another location to save it without re-encoding.";
+            new AlertDialog.Builder(host)
+                    .setTitle("Couldn’t save video")
+                    .setMessage(message)
+                    .setNegativeButton("Discard", (d, w) -> clearRetryFile())
+                    .setPositiveButton("Choose location", (d, w) ->
+                            host.launchVideoDestination("Facelapse-" + LocalDate.now() + ".mp4"))
+                    .show();
+        } else {
+            host.showError(error);
         }
     }
 

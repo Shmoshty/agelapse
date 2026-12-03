@@ -7,9 +7,11 @@ import com.google.mediapipe.framework.image.BitmapImageBuilder;
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
 import com.google.mediapipe.tasks.core.BaseOptions;
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker;
+import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 final class HermesAlignment {
     static final String MODEL = "hermes-face-landmarker.task";
@@ -35,6 +37,7 @@ final class HermesAlignment {
         var base = BaseOptions.builder().setModelAssetPath(MODEL).build();
         var options = FaceLandmarker.FaceLandmarkerOptions.builder()
                 .setBaseOptions(base).setNumFaces(Math.max(1, maxFaces))
+                .setOutputFacialTransformationMatrixes(true)
                 .setMinFaceDetectionConfidence(0.5f).setMinFacePresenceConfidence(0.5f).build();
         return FaceLandmarker.createFromOptions(context, options);
     }
@@ -42,13 +45,16 @@ final class HermesAlignment {
     static PhotoEngine.Detection detect(Bitmap bitmap, FaceLandmarker detector) {
         var image = new BitmapImageBuilder(bitmap).build();
         try {
-            var faces = detector.detect(image).faceLandmarks();
+            FaceLandmarkerResult result = detector.detect(image);
+            var faces = result.faceLandmarks();
+            Optional<List<float[]>> matrices = result.facialTransformationMatrixes();
             List<PhotoEngine.DetectedFace> detected = new ArrayList<>();
             int width = bitmap.getWidth();
             int height = bitmap.getHeight();
             float aspect = width / (float) height;
             boolean singleEyeSpanTooSmall = false;
-            for (var mesh : faces) {
+            for (int faceIdx = 0; faceIdx < faces.size(); faceIdx++) {
+                var mesh = faces.get(faceIdx);
                 if (mesh.size() != 478) continue;
                 float lx = (mesh.get(33).x() + mesh.get(133).x()) / 2;
                 float ly = (mesh.get(33).y() + mesh.get(133).y()) / 2;
@@ -82,11 +88,15 @@ final class HermesAlignment {
                     float openness = opennessFromEar(Math.min(leftEar, rightEar));
                     float sharpness = PhotoEngine.sharpness(bitmap, (lx + rx) * width / 2f,
                             (ly + ry) * height / 2f, eyeSpanPx);
-                    float yaw = estimateYawDegrees(lx, ly, rx, ry,
+                    float[] yawPitch = null;
+                    if (matrices.isPresent() && faceIdx < matrices.get().size()) {
+                        yawPitch = yawPitchFromTransformMatrix(matrices.get().get(faceIdx));
+                    }
+                    float yaw = yawPitch != null ? yawPitch[0] : estimateYawDegrees(lx, ly, rx, ry,
                             mesh.get(1).x(), mesh.get(1).y(),
                             mesh.get(234).x(), mesh.get(234).y(),
                             mesh.get(454).x(), mesh.get(454).y(), aspect);
-                    float pitch = estimatePitchDegrees(lx, ly, rx, ry,
+                    float pitch = yawPitch != null ? yawPitch[1] : estimatePitchDegrees(lx, ly, rx, ry,
                             mesh.get(1).x(), mesh.get(1).y(),
                             mesh.get(152).x(), mesh.get(152).y(), aspect);
                     pose = new PhotoEngine.Pose(lx, ly, rx, ry, yaw, pitch, openness, sharpness, aspect,
@@ -106,9 +116,29 @@ final class HermesAlignment {
     }
 
     /**
-     * Estimates head yaw in degrees from nose-tip asymmetry between the left/right cheek edges
-     * projected onto the eye-line axis (0 deg = frontal, positive/negative = turned left/right).
+     * Extracts 3D head yaw and pitch (in degrees) from MediaPipe's 4x4 column-major facial
+     * transformation matrix. Returns null if the matrix is missing or non-finite.
      */
+    static float[] yawPitchFromTransformMatrix(float[] m) {
+        if (m == null || m.length < 16) return null;
+        for (int i = 0; i < 16; i++) {
+            if (!Float.isFinite(m[i])) return null;
+        }
+        // Column-major 4x4 rotation block: R(row, col) = m[col * 4 + row].
+        // Orthonormalize Z axis (column 2: [m[8], m[9], m[10]]) to handle any uniform scale.
+        double r02 = m[8];
+        double r12 = m[9];
+        double r22 = m[10];
+        double norm = Math.sqrt(r02 * r02 + r12 * r12 + r22 * r22);
+        if (norm <= 1e-6) return null;
+        r02 /= norm;
+        r12 /= norm;
+        r22 /= norm;
+        double yaw = Math.toDegrees(Math.atan2(r02, r22));
+        double pitch = Math.toDegrees(Math.atan2(-r12, Math.hypot(r02, r22)));
+        return new float[]{(float) yaw, (float) pitch};
+    }
+
     static float estimateYawDegrees(float lx, float ly, float rx, float ry,
                                     float noseX, float noseY,
                                     float leftCheekX, float leftCheekY,
@@ -130,10 +160,6 @@ final class HermesAlignment {
         return (float) (clamped * 55.0);
     }
 
-    /**
-     * Estimates head pitch in degrees from nose-tip vertical ratio between the eye midpoint and chin
-     * along the face vertical axis (0 deg = neutral ~0.46 ratio, positive = chin down, negative = chin up).
-     */
     static float estimatePitchDegrees(float lx, float ly, float rx, float ry,
                                       float noseX, float noseY,
                                       float chinX, float chinY, float aspect) {
@@ -141,7 +167,6 @@ final class HermesAlignment {
         double ey = ry - ly;
         double eyeSpan = Math.hypot(ex, ey);
         if (eyeSpan <= 1e-6) return 0f;
-        // Downward face normal perpendicular to the eye line.
         double vx = -ey / eyeSpan;
         double vy = ex / eyeSpan;
         double midX = (lx + rx) * aspect / 2.0;
@@ -189,14 +214,25 @@ final class HermesAlignment {
     }
 
     static double residual(PhotoEngine.Pose source, PhotoEngine.Pose reference, List<RegionError> details) {
+        if (source == null || reference == null || source.anchors() == null || reference.anchors() == null
+                || source.anchors().size() != COORDINATE_COUNT || reference.anchors().size() != COORDINATE_COUNT) {
+            return Double.POSITIVE_INFINITY;
+        }
         double sourceAspect = source.widthOverHeight();
         double referenceAspect = reference.widthOverHeight();
+        if (!Double.isFinite(sourceAspect) || sourceAspect <= 0
+                || !Double.isFinite(referenceAspect) || referenceAspect <= 0) {
+            return Double.POSITIVE_INFINITY;
+        }
         double ux = (source.rightX() - source.leftX()) * sourceAspect;
         double uy = source.rightY() - source.leftY();
         double vx = (reference.rightX() - reference.leftX()) * referenceAspect;
         double vy = reference.rightY() - reference.leftY();
         double sourceSquared = ux * ux + uy * uy;
         double span = Math.hypot(vx, vy);
+        if (sourceSquared <= 1e-12 || span <= 1e-6) {
+            return Double.POSITIVE_INFINITY;
+        }
         double a = (ux * vx + uy * vy) / sourceSquared;
         double b = (ux * vy - uy * vx) / sourceSquared;
         double sourceX = source.leftX() * sourceAspect + ux / 2;

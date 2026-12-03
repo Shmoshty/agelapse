@@ -1,8 +1,8 @@
 package com.facelapse.app;
 
 import android.app.AlertDialog;
+import android.content.Context;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -67,7 +67,7 @@ final class TimelineEditorController {
     private int request;
     private int loadedRequest = -1;
     private PhotoEngine.Detector sessionDetector;
-    private boolean disposed;
+    private volatile boolean disposed;
     private final Runnable settleStrip = this::settle;
 
     TimelineEditorController(MainActivity host, List<ProjectStore.Frame> draftOrder, int initialPosition) {
@@ -123,11 +123,11 @@ final class TimelineEditorController {
         if (disposed) return;
         disposed = true;
         main.removeCallbacks(settleStrip);
-        PhotoEngine.Detector detector = sessionDetector;
-        sessionDetector = null;
-        if (detector != null) {
-            host.session().detectionPool().execute(detector::close);
-        }
+        host.session().detectionPool().execute(() -> {
+            PhotoEngine.Detector detector = sessionDetector;
+            sessionDetector = null;
+            if (detector != null) detector.close();
+        });
     }
 
     void show(LinearLayout root) {
@@ -247,7 +247,9 @@ final class TimelineEditorController {
         if (host.snapshot().customOrder()) {
             UiKit.addAction(host, actions, "Use date order", () -> {
                 dispose();
-                host.updateProject("Restoring date order", () -> host.store().saveOrder(List.of()), host::showTimeline);
+                ProjectStore targetStore = host.store();
+                host.updateProject("Restoring date order", () -> targetStore.saveOrder(List.of()),
+                        MainActivity::showTimeline);
             });
         }
         UiKit.addAction(host, actions, "Save order", this::saveOrder);
@@ -259,7 +261,8 @@ final class TimelineEditorController {
     private void saveOrder() {
         List<String> ids = draftOrder.stream().map(ProjectStore.Frame::id).collect(Collectors.toList());
         dispose();
-        host.updateProject("Saving playback order", () -> host.store().saveOrder(ids), host::showTimeline);
+        ProjectStore targetStore = host.store();
+        host.updateProject("Saving playback order", () -> targetStore.saveOrder(ids), MainActivity::showTimeline);
     }
 
     private int centerPosition() {
@@ -339,9 +342,10 @@ final class TimelineEditorController {
                     }
                 });
 
+        Context appContext = host.getApplicationContext();
         host.session().detectionPool().execute(() -> {
             if (disposed || !isCurrent()) return;
-            boolean usesHermes = PhotoEngine.usesHermes(host);
+            boolean usesHermes = PhotoEngine.usesHermes(appContext);
             List<PhotoEngine.DetectedFace> detected = host.session().cachedDetections(frame, usesHermes);
             Bitmap displayPhoto = null;
             if (detected != null) {
@@ -355,7 +359,12 @@ final class TimelineEditorController {
             } else {
                 try {
                     if (sessionDetector == null) {
-                        sessionDetector = PhotoEngine.detector(host);
+                        PhotoEngine.Detector created = PhotoEngine.detector(appContext);
+                        if (disposed) {
+                            created.close();
+                            return;
+                        }
+                        sessionDetector = created;
                     }
                     PhotoEngine.DetectionWithBitmap result =
                             PhotoEngine.detectWithBitmap(original, sessionDetector, 1200);
@@ -427,7 +436,7 @@ final class TimelineEditorController {
             Button choice = UiKit.button(host, (active ? "✓ " : "") + "Face " + (index + 1), active, () -> {
                 if (!active) {
                     dispose();
-                    host.saveFrameFace(frame, pose, host::showEditor);
+                    host.saveFrameFace(frame, pose, "editor");
                 }
             });
             choice.setSelected(active);
@@ -469,7 +478,7 @@ final class TimelineEditorController {
             target.setOnClickListener(view -> {
                 if (!active) {
                     dispose();
-                    host.saveFrameFace(frame, face.pose(), host::showEditor);
+                    host.saveFrameFace(frame, face.pose(), "editor");
                 }
             });
             FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(right - x, bottom - y);
@@ -488,7 +497,7 @@ final class TimelineEditorController {
                     else if (which == 2) confirmLeave(() -> host.openFrameBaseplate(frame, "editor"));
                     else if (which == 3) {
                         dispose();
-                        host.chooseFrameFace(frame, host::showEditor);
+                        host.chooseFrameFace(frame, "editor");
                     } else {
                         confirmDeleteFromEditor(frame);
                     }
@@ -496,16 +505,9 @@ final class TimelineEditorController {
     }
 
     private void confirmDeleteFromEditor(ProjectStore.Frame frame) {
-        host.confirmDeleteFrame(frame, () -> {
-            dispose();
-            draftOrder.remove(frame);
-            if (draftOrder.isEmpty()) host.showTimeline();
-            else {
-                editorPosition = Math.min(editorPosition, draftOrder.size() - 1);
-                host.setEditorPosition(editorPosition);
-                host.showEditor();
-            }
-        });
+        host.confirmDeleteFrame(frame,
+                live -> live.onEditorFrameDeleted(frame),
+                MainActivity::showEditor);
     }
 
     private void moveToPosition(ProjectStore.Frame frame) {
@@ -581,23 +583,11 @@ final class TimelineEditorController {
             File file = host.snapshot().previewFile(frame);
             holder.thumbnail.setTag(file);
             holder.thumbnail.setImageDrawable(null);
-            ProjectSession.PreviewBundle cached = host.session().cachedPreview(file);
-            if (cached != null) {
-                holder.thumbnail.setImageBitmap(cached.preview());
-                return;
-            }
-            host.session().decodePool().execute(() -> {
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inSampleSize = 4;
-                Bitmap decoded = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
-                main.post(() -> {
-                    if (isCurrent() && holder.thumbnail.getTag() == file) {
-                        holder.thumbnail.setImageBitmap(decoded);
-                    } else if (decoded != null) {
-                        decoded.recycle();
-                    }
-                });
-            });
+            host.session().loadEditorThumbAsync(file,
+                    () -> isCurrent() && holder.thumbnail.getTag() == file,
+                    bitmap -> {
+                        if (bitmap != null) holder.thumbnail.setImageBitmap(bitmap);
+                    });
         }
 
         @Override public void onViewRecycled(@NonNull TileHolder holder) {

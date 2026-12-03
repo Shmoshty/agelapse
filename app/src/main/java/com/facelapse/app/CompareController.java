@@ -141,7 +141,7 @@ final class CompareController {
             panel.addView(row);
             slider = UiKit.slider(host, frames.size() - 1,
                     "Scrub " + label.toLowerCase(Locale.ROOT), false, this::select);
-            panel.addView(slider, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 36)));
+            panel.addView(slider, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 48)));
             panel.setPadding(0, UiKit.dp(host, 6), 0, 0);
             return panel;
         }

@@ -2,6 +2,7 @@ package com.facelapse.app;
 
 import android.app.AlertDialog;
 import android.app.TimePickerDialog;
+import android.content.Context;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.text.format.DateFormat;
@@ -148,9 +149,10 @@ final class SettingsController {
 
     private void pickDayStart() {
         int minutes = host.snapshot().dayStart();
+        ProjectStore targetStore = host.store();
         new TimePickerDialog(host, (view, hour, minute) ->
-                host.updateProject("Saving day start", () -> host.store().setDayStart(hour * 60 + minute),
-                        host::showSettings), minutes / 60, minutes % 60,
+                host.updateProject("Saving day start", () -> targetStore.setDayStart(hour * 60 + minute),
+                        MainActivity::showSettings), minutes / 60, minutes % 60,
                 DateFormat.is24HourFormat(host)).show();
     }
 
@@ -169,78 +171,97 @@ final class SettingsController {
 
     void exportBackupTo(Uri destination) {
         if (destination == null) return;
+        Context appContext = host.getApplicationContext();
+        ProjectSession session = host.session();
+        ProjectStore targetStore = host.store();
+        TimelinePresentation presentation = host.presentation();
         int total = host.snapshot().frames().size();
         host.runCancellable("Backing up project", "Writing ZIP archive…", cancelled -> {
             boolean ok = false;
-            try (OutputStream out = host.getContentResolver().openOutputStream(destination, "wt")) {
+            try (OutputStream out = appContext.getContentResolver().openOutputStream(destination, "wt")) {
                 if (out == null) throw new IOException("Couldn’t open the selected backup location.");
-                ProjectBackup.exportBackup(host.store(), host.presentation(), out,
-                        count -> host.progress("Backed up " + count + " of " + Math.max(count, total) + " photos…"),
+                ProjectBackup.exportBackup(targetStore, presentation, out,
+                        count -> session.updateProgress("Backed up " + count + " of " + Math.max(count, total) + " photos…"),
                         cancelled);
                 ok = true;
             } finally {
                 if (!ok) {
                     try {
-                        DocumentsContract.deleteDocument(host.getContentResolver(), destination);
+                        DocumentsContract.deleteDocument(appContext.getContentResolver(), destination);
                     } catch (Exception ignored) {}
                 }
             }
             return total;
-        }, count -> {
-            host.setNotice("Project backup saved");
-            host.showSettings();
-            host.message("Saved a backup ZIP with " + count + (count == 1 ? " photo" : " photos") + " and project settings.");
-        }, error -> {
-            host.showSettings();
-            if (!(error instanceof CancellationException)) host.showError(error);
+        }, (live, count) -> {
+            live.setNotice("Project backup saved");
+            live.showSettings();
+            live.message("Saved a backup ZIP with " + count + (count == 1 ? " photo" : " photos") + " and project settings.");
+        }, (live, error) -> {
+            live.showSettings();
+            if (!(error instanceof CancellationException)) live.showError(error);
         });
     }
 
     void restoreBackupFrom(Uri source) {
         if (source == null) return;
+        Context appContext = host.getApplicationContext();
+        ProjectSession session = host.session();
+        ProjectStore existingStore = host.store();
         boolean recoveryMode = host.snapshot() == null;
         host.runCancellable("Restoring backup", "Validating and extracting backup…", cancelled -> {
-            ProjectStore targetStore = host.store() != null ? host.store() : host.session().openRecoveryStore();
+            ProjectStore targetStore = existingStore != null
+                    ? existingStore : session.createUnpublishedRecoveryStore();
             File stage = targetStore.newRestoreStageDir();
-            host.session().registerStage(stage);
-            try (InputStream in = host.getContentResolver().openInputStream(source)) {
+            session.registerStage(stage);
+            try (InputStream in = appContext.getContentResolver().openInputStream(source)) {
                 if (in == null) throw new IOException("Couldn’t open the backup file.");
-                return ProjectBackup.restoreBackup(in, stage, targetStore, 128L * 1024 * 1024,
-                        () -> allocatableBytes(stage),
-                        count -> host.progress("Restored " + count + " photos…"), cancelled);
+                ProjectBackup.RestoreResult restored = ProjectBackup.restoreBackup(in, stage, targetStore,
+                        128L * 1024 * 1024,
+                        () -> allocatableBytes(appContext, stage),
+                        count -> session.updateProgress("Restored " + count + " photos…"), cancelled);
+                if (existingStore == null) {
+                    session.adoptRecoveredStore(targetStore, restored.snapshot());
+                } else {
+                    session.publishSnapshot(restored.snapshot());
+                }
+                return restored;
             } finally {
-                host.session().releaseStage(stage);
+                session.releaseStage(stage);
             }
-        }, host::onBackupRestored, error -> {
-            if (recoveryMode) host.showTimeline();
-            else host.showSettings();
-            if (!(error instanceof CancellationException)) host.showError(error);
+        }, MainActivity::onBackupRestored, (live, error) -> {
+            if (recoveryMode) live.showTimeline();
+            else live.showSettings();
+            if (!(error instanceof CancellationException)) live.showError(error);
         });
     }
 
-    private long allocatableBytes(File path) {
+    private static long allocatableBytes(Context appContext, File path) {
         try {
-            android.os.storage.StorageManager sm = host.getSystemService(android.os.storage.StorageManager.class);
+            android.os.storage.StorageManager sm = appContext.getSystemService(android.os.storage.StorageManager.class);
             if (sm != null) return sm.getAllocatableBytes(sm.getUuidForPath(path));
         } catch (IOException | RuntimeException ignored) {}
-        return 0L;
+        return ProjectBackup.usableSpace(path);
     }
 
     void loadBaseplate(Uri uri) {
         clearBaseplate();
-        state.stage = new File(host.getCacheDir(), "baseplate-" + UUID.randomUUID());
+        Context appContext = host.getApplicationContext();
+        ProjectSession session = host.session();
+        state.stage = new File(appContext.getCacheDir(), "baseplate-" + UUID.randomUUID());
         File stage = state.stage;
-        host.session().registerStage(stage);
+        session.registerStage(stage);
+        int dayStart = host.snapshot().dayStart();
         host.runCancellable("Opening baseplate", "Checking the photo…", cancelled -> {
-            var scan = ProjectStore.scan(host, List.of(uri), stage, host.snapshot().dayStart(),
+            var scan = ProjectStore.scan(appContext, List.of(uri), stage, dayStart,
                     count -> {}, cancelled);
             if (scan.ready().isEmpty()) throw new IOException("Couldn’t read the baseplate photo.");
             return scan.ready().get(0);
-        }, candidate -> previewBaseplate(null, candidate, "settings"), error -> {
-            clearBaseplate();
-            host.showSettings();
-            if (!(error instanceof CancellationException)) host.showError(error);
-        });
+        }, (live, candidate) -> live.settingsController().previewBaseplate(null, candidate, "settings"),
+                (live, error) -> {
+                    live.settingsController().clearBaseplate();
+                    live.showSettings();
+                    if (!(error instanceof CancellationException)) live.showError(error);
+                });
     }
 
     void previewBaseplate(ProjectStore.Frame frame, ProjectStore.Candidate candidate, String returnScreen) {
@@ -269,28 +290,37 @@ final class SettingsController {
             }
         }
         root.addView(samples, new LinearLayout.LayoutParams(-1, 0, 1));
+        ProjectSession session = host.session();
+        ProjectStore targetStore = host.store();
+        int totalFrames = available.size();
+        String activeReturn = state.returnScreen;
         UiKit.addButton(host, root, "Apply baseplate", true, () -> host.runCancellable(
                 "Applying baseplate", "Aligning the timeline…", cancelled -> {
-                    Consumer<Integer> progress = count -> host.progress("Aligned " + count + " of " + available.size() + " photos…");
-                    if (frame == null) host.store().setReference(candidate, progress, cancelled);
-                    else host.store().setReference(frame, progress, cancelled);
-                    return host.store().snapshot();
-                }, updated -> {
-                    clearBaseplate();
-                    host.onBaseplateApplied(updated);
-                }, error -> {
-                    previewBaseplate(frame, candidate, state.returnScreen);
-                    if (!(error instanceof CancellationException)) host.showError(error);
+                    Consumer<Integer> progress = count ->
+                            session.updateProgress("Aligned " + count + " of " + totalFrames + " photos…");
+                    if (frame == null) targetStore.setReference(candidate, progress, cancelled);
+                    else targetStore.setReference(frame, progress, cancelled);
+                    ProjectStore.Snapshot updated = targetStore.snapshot();
+                    session.publishSnapshot(updated);
+                    return updated;
+                }, (live, updated) -> {
+                    live.settingsController().clearBaseplate();
+                    live.onBaseplateApplied(updated);
+                }, (live, error) -> {
+                    live.settingsController().previewBaseplate(frame, candidate, activeReturn);
+                    if (!(error instanceof CancellationException)) live.showError(error);
                 }), 12);
         if (candidate != null) offerBaseplateFace(root, candidate);
     }
 
     private void offerBaseplateFace(LinearLayout root, ProjectStore.Candidate candidate) {
+        String activeReturn = state.returnScreen;
         UiKit.addButton(host, root, candidate.pose() == null ? "Choose face" : "Change face",
                 candidate.pose() == null,
                 () -> host.chooseFace(candidate.file(), null, true,
-                        () -> previewBaseplate(null, candidate, state.returnScreen),
-                        selectedPose -> previewBaseplate(null, candidate.withPose(selectedPose), state.returnScreen)), 8);
+                        live -> live.settingsController().previewBaseplate(null, candidate, activeReturn),
+                        (live, selectedPose) -> live.settingsController().previewBaseplate(null,
+                                candidate.withPose(selectedPose), activeReturn)), 8);
     }
 
     private void addAlignmentSample(LinearLayout row, String label, File file, PhotoEngine.Pose photo,

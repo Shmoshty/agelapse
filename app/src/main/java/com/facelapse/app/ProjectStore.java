@@ -126,7 +126,11 @@ final class ProjectStore {
 
     /** Creates an empty recovery store shell (used only when restoring a backup over a corrupt index). */
     static ProjectStore openForRecovery(File files) throws Exception {
-        return new ProjectStore(files, ProjectStore::renderAndWritePreview, false);
+        return openForRecovery(files, ProjectStore::renderAndWritePreview);
+    }
+
+    static ProjectStore openForRecovery(File files, PreviewWriter previewWriter) throws Exception {
+        return new ProjectStore(files, previewWriter, false);
     }
 
     private ProjectStore(File files, PreviewWriter previewWriter, boolean loadExisting) throws Exception {
@@ -319,6 +323,8 @@ final class ProjectStore {
 
         Frame nextRef = reference;
         boolean nextFramed = framed;
+        List<File> created = new ArrayList<>();
+        boolean committed = false;
         try {
             if (nextRef != null && nextRef.id().equals(target.id())) {
                 nextRef = chooseFallbackReference(updated.values());
@@ -326,10 +332,10 @@ final class ProjectStore {
                 int count = 0;
                 for (Frame remaining : updated.values()) {
                     if (cancelled.getAsBoolean()) throw new CancellationException("Delete cancelled.");
-                    savePreview(remaining, nextFramed ? nextRef : null);
+                    savePreview(remaining, nextFramed ? nextRef : null, created);
                     progress.accept(++count);
                 }
-                if (nextRef != null) savePreview(nextRef, nextFramed ? nextRef : null);
+                if (nextRef != null) savePreview(nextRef, nextFramed ? nextRef : null, created);
             }
             UndoState previous = captureUndo("Photo removed");
             writeIndex(updated, nextRef, nextFramed, dayStart, order);
@@ -339,8 +345,10 @@ final class ProjectStore {
             reference = nextRef;
             framed = nextFramed;
             undo = previous;
+            committed = true;
         } finally {
-            removeUnusedFiles();
+            if (committed) removeUnusedFiles();
+            else deleteCreated(created);
         }
     }
 
@@ -396,22 +404,26 @@ final class ProjectStore {
 
     synchronized void setReference(Frame frame, Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
         if (frame.pose() == null) throw new IOException("Choose a photo with one clearly visible face.");
+        List<File> created = new ArrayList<>();
+        boolean committed = false;
         try {
             int count = 0;
             for (Frame existing : frames.values()) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Baseplate update cancelled.");
-                savePreview(existing, frame);
+                savePreview(existing, frame, created);
                 progress.accept(++count);
             }
             if (cancelled.getAsBoolean()) throw new CancellationException("Baseplate update cancelled.");
-            savePreview(frame, frame);
+            savePreview(frame, frame, created);
             UndoState previous = captureUndo("Baseplate updated");
             writeIndex(frames, frame, true, dayStart, customOrder);
             reference = frame;
             framed = true;
             undo = previous;
+            committed = true;
         } finally {
-            removeUnusedFiles();
+            if (committed) removeUnusedFiles();
+            else deleteCreated(created);
         }
     }
 
@@ -421,18 +433,32 @@ final class ProjectStore {
 
     synchronized void setReference(Candidate photo, Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
         Frame frame = new Frame(LocalDate.now(), UUID.randomUUID().toString(), photo.digest(), photo.pose());
+        File copiedOriginal = original(frame);
+        boolean committed = false;
         try {
-            Files.copy(photo.file().toPath(), original(frame).toPath());
+            Files.copy(photo.file().toPath(), copiedOriginal.toPath());
             setReference(frame, progress, cancelled);
+            committed = true;
         } finally {
-            removeUnusedFiles();
+            if (!committed) copiedOriginal.delete();
         }
     }
 
     private void savePreview(Frame frame, Frame baseplate) throws IOException {
+        savePreview(frame, baseplate, null);
+    }
+
+    private void savePreview(Frame frame, Frame baseplate, List<File> created) throws IOException {
         File output = preview(frame, baseplate);
         if (output.isFile()) return;
         previewWriter.write(original(frame), frame.pose(), baseplate == null ? null : baseplate.pose(), output);
+        if (created != null) created.add(output);
+    }
+
+    private static void deleteCreated(List<File> created) {
+        for (File file : created) {
+            if (file != null && file.exists()) file.delete();
+        }
     }
 
     private static void renderAndWritePreview(File original, PhotoEngine.Pose pose, PhotoEngine.Pose target,
@@ -463,8 +489,12 @@ final class ProjectStore {
         List<String> order = new ArrayList<>(customOrder);
         Frame replacement = new Frame(frame.day(), UUID.randomUUID().toString(), frame.digest(), pose);
         Frame nextRef = updatingBaseplate ? replacement : reference;
+        List<File> created = new ArrayList<>();
+        boolean committed = false;
         try {
-            Files.copy(original(frame).toPath(), original(replacement).toPath());
+            File targetOriginal = original(replacement);
+            Files.copy(original(frame).toPath(), targetOriginal.toPath());
+            created.add(targetOriginal);
             updated.put(replacement.day(), replacement);
             if (!order.isEmpty()) {
                 int slot = order.indexOf(frame.id());
@@ -474,11 +504,11 @@ final class ProjectStore {
                 int count = 0;
                 for (Frame existing : updated.values()) {
                     if (cancelled.getAsBoolean()) throw new CancellationException("Face update cancelled.");
-                    savePreview(existing, nextRef);
+                    savePreview(existing, nextRef, created);
                     progress.accept(++count);
                 }
             } else {
-                savePreview(replacement, framed ? nextRef : null);
+                savePreview(replacement, framed ? nextRef : null, created);
                 progress.accept(1);
             }
             UndoState previous = captureUndo("Face selection updated");
@@ -488,8 +518,10 @@ final class ProjectStore {
             customOrder = List.copyOf(order);
             reference = nextRef;
             undo = previous;
+            committed = true;
         } finally {
-            removeUnusedFiles();
+            if (committed) removeUnusedFiles();
+            else deleteCreated(created);
         }
     }
 
@@ -503,6 +535,8 @@ final class ProjectStore {
         List<String> order = new ArrayList<>(customOrder);
         Frame newReference = reference;
         boolean replacedAny = false;
+        List<File> created = new ArrayList<>();
+        boolean committed = false;
         int count = 0;
         try {
             for (Selection selection : selections) {
@@ -514,13 +548,19 @@ final class ProjectStore {
                     if (previous != null) replacedAny = true;
                     Frame frame = new Frame(selection.day(), UUID.randomUUID().toString(),
                             photo.digest(), photo.pose());
-                    Files.copy(photo.file().toPath(), original(frame).toPath());
-                    savePreview(frame, framed ? reference : null);
+                    File targetOriginal = original(frame);
+                    Files.copy(photo.file().toPath(), targetOriginal.toPath());
+                    created.add(targetOriginal);
+                    savePreview(frame, framed ? reference : null, created);
                     updated.put(frame.day(), frame);
                     if (!customOrder.isEmpty()) {
                         int slot = previous == null ? -1 : order.indexOf(previous.id());
                         if (slot < 0) order.add(frame.id());
                         else order.set(slot, frame.id());
+                    }
+                    // When replacing the auto-selected unframed reference day, keep reference in sync.
+                    if (!framed && previous != null && newReference != null && newReference.id().equals(previous.id())) {
+                        newReference = frame.pose() != null ? frame : null;
                     }
                     if (newReference == null && frame.pose() != null
                             && PhotoEngine.score(null, frame.pose(), null).cue() == null) {
@@ -539,8 +579,10 @@ final class ProjectStore {
             customOrder = List.copyOf(order);
             reference = newReference;
             undo = previousState;
+            committed = true;
         } finally {
-            removeUnusedFiles();
+            if (committed) removeUnusedFiles();
+            else deleteCreated(created);
         }
     }
 
@@ -553,6 +595,8 @@ final class ProjectStore {
                                  List<String> restoredOrder, Consumer<Integer> progress,
                                  BooleanSupplier cancelled) throws Exception {
         TreeMap<LocalDate, Frame> updated = new TreeMap<>();
+        List<File> created = new ArrayList<>();
+        boolean committed = false;
         try {
             for (Frame frame : restoredFrames) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
@@ -564,7 +608,9 @@ final class ProjectStore {
                 if (source == null || !source.isFile()) {
                     throw new IOException("Backup is missing photo data for " + frame.day());
                 }
-                moveOrCopyVerified(source, original(frame));
+                File target = original(frame);
+                moveOrCopyVerified(source, target);
+                created.add(target);
                 updated.put(frame.day(), frame);
             }
             if (restoredReference != null) {
@@ -576,17 +622,19 @@ final class ProjectStore {
                     if (refSource == null || !refSource.isFile()) {
                         throw new IOException("Backup is missing the baseplate photo.");
                     }
-                    moveOrCopyVerified(refSource, original(restoredReference));
+                    File target = original(restoredReference);
+                    moveOrCopyVerified(refSource, target);
+                    created.add(target);
                 }
             }
             int count = 0;
             for (Frame frame : updated.values()) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
-                savePreview(frame, restoredFramed ? restoredReference : null);
+                savePreview(frame, restoredFramed ? restoredReference : null, created);
                 progress.accept(++count);
             }
             if (restoredReference != null) {
-                savePreview(restoredReference, restoredFramed ? restoredReference : null);
+                savePreview(restoredReference, restoredFramed ? restoredReference : null, created);
             }
             int clampedStart = Math.max(0, Math.min(1439, restoredDayStart));
             writeIndex(updated, restoredReference, restoredFramed, clampedStart, restoredOrder);
@@ -597,8 +645,11 @@ final class ProjectStore {
             dayStart = clampedStart;
             customOrder = List.copyOf(restoredOrder);
             undo = null;
+            committed = true;
         } finally {
-            removeUnusedFiles();
+            // Never run orphan cleanup unless the new index committed (preserves existing originals on failed recovery).
+            if (committed) removeUnusedFiles();
+            else deleteCreated(created);
         }
     }
 
@@ -717,12 +768,13 @@ final class ProjectStore {
                     if (name.toLowerCase(Locale.ROOT).endsWith(".zip")
                             || "application/zip".equals(mime)
                             || "application/x-zip-compressed".equals(mime)) {
-                        try (ZipInputStream zip = new ZipInputStream(input)) {
+                        try (ZipInputStream zip = new ZipInputStream(
+                                new BoundedCancellableInputStream(input, MAX_IMPORT_TOTAL_BYTES * 2L, cancelled))) {
                             ZipEntry entry;
                             while ((entry = zip.getNextEntry()) != null) {
                                 if (cancelled.getAsBoolean()) throw new CancellationException("Import cancelled.");
                                 if (++entriesSeen > MAX_IMPORT_ENTRIES) {
-                                    throw new IOException("This archive has more than " + MAX_IMPORT_ENTRIES
+                                    throw new ImportBudgetException("This archive has more than " + MAX_IMPORT_ENTRIES
                                             + " entries. Split it into smaller archives to import.");
                                 }
                                 String entryName = new File(entry.getName()).getName();
@@ -743,7 +795,7 @@ final class ProjectStore {
                         }
                     } else {
                         if (++entriesSeen > MAX_IMPORT_ENTRIES) {
-                            throw new IOException("Too many photos selected in one import.");
+                            throw new ImportBudgetException("Too many photos selected in one import.");
                         }
                         result.add(stagePhoto(input, stage, name, providerDate(resolver, uri), dayStart, detector,
                                 totalBytes, cancelled));
@@ -762,6 +814,45 @@ final class ProjectStore {
     static final class ImportBudgetException extends IOException {
         ImportBudgetException(String message) {
             super(message);
+        }
+    }
+
+    /** Enforces cancellation and compressed-stream byte budgets even while ZipInputStream skips non-image entries. */
+    static final class BoundedCancellableInputStream extends InputStream {
+        private final InputStream delegate;
+        private final long maxBytes;
+        private final BooleanSupplier cancelled;
+        private long readBytes;
+
+        BoundedCancellableInputStream(InputStream delegate, long maxBytes, BooleanSupplier cancelled) {
+            this.delegate = delegate;
+            this.maxBytes = maxBytes;
+            this.cancelled = cancelled;
+        }
+
+        @Override public int read() throws IOException {
+            if (cancelled.getAsBoolean()) throw new CancellationException("Import cancelled.");
+            int value = delegate.read();
+            if (value >= 0 && ++readBytes > maxBytes) {
+                throw new ImportBudgetException("Import archive exceeds the size limit. Split it into smaller archives.");
+            }
+            return value;
+        }
+
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if (cancelled.getAsBoolean()) throw new CancellationException("Import cancelled.");
+            int count = delegate.read(b, off, len);
+            if (count > 0) {
+                readBytes += count;
+                if (readBytes > maxBytes) {
+                    throw new ImportBudgetException("Import archive exceeds the size limit. Split it into smaller archives.");
+                }
+            }
+            return count;
+        }
+
+        @Override public void close() throws IOException {
+            delegate.close();
         }
     }
 

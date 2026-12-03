@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public final class HermesAlignmentTest {
@@ -125,5 +127,64 @@ public final class HermesAlignmentTest {
     @Test
     public void maxFacesSupportsGroupPhotos() {
         assertTrue(HermesAlignment.MAX_FACES >= 8);
+    }
+
+    @Test
+    public void yawPitchFromTransformMatrixMatches3dRotations() {
+        float[] identity = new float[]{
+                1, 0, 0, 0,
+                0, 1, 0, 0,
+                0, 0, 1, 0,
+                0, 0, 0, 1
+        };
+        float[] zero = HermesAlignment.yawPitchFromTransformMatrix(identity);
+        assertNotNull(zero);
+        assertEquals(0f, zero[0], 1e-4f);
+        assertEquals(0f, zero[1], 1e-4f);
+
+        // Pure 30-degree yaw rotation around Y axis (column-major).
+        double yRad = Math.toRadians(30);
+        float cy = (float) Math.cos(yRad);
+        float sy = (float) Math.sin(yRad);
+        float[] yawMatrix = new float[]{
+                cy, 0, -sy, 0,
+                0, 1, 0, 0,
+                sy, 0, cy, 0,
+                0, 0, 0, 1
+        };
+        float[] yawOnly = HermesAlignment.yawPitchFromTransformMatrix(yawMatrix);
+        assertNotNull(yawOnly);
+        assertEquals(30f, Math.abs(yawOnly[0]), 0.1f);
+        assertEquals(0f, Math.abs(yawOnly[1]), 0.1f);
+
+        // Pure 25-degree pitch rotation around X axis (column-major).
+        double pRad = Math.toRadians(25);
+        float cp = (float) Math.cos(pRad);
+        float sp = (float) Math.sin(pRad);
+        float[] pitchMatrix = new float[]{
+                1, 0, 0, 0,
+                0, cp, sp, 0,
+                0, -sp, cp, 0,
+                0, 0, 0, 1
+        };
+        float[] pitchOnly = HermesAlignment.yawPitchFromTransformMatrix(pitchMatrix);
+        assertNotNull(pitchOnly);
+        assertEquals(0f, Math.abs(pitchOnly[0]), 0.1f);
+        assertEquals(25f, Math.abs(pitchOnly[1]), 0.1f);
+
+        assertNull(HermesAlignment.yawPitchFromTransformMatrix(null));
+        assertNull(HermesAlignment.yawPitchFromTransformMatrix(new float[]{1, 2, 3}));
+        float[] nanMatrix = identity.clone();
+        nanMatrix[8] = Float.NaN;
+        assertNull(HermesAlignment.yawPitchFromTransformMatrix(nanMatrix));
+    }
+
+    @Test
+    public void residualGuardsZeroEyeSpan() {
+        PhotoEngine.Pose valid = makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose degenerate = new PhotoEngine.Pose(0.5f, 0.5f, 0.5f, 0.5f,
+                0f, 0f, 0.9f, 10f, 0.75f, valid.anchors());
+        assertEquals(Double.POSITIVE_INFINITY, HermesAlignment.residual(degenerate, valid), 0.0);
+        assertEquals(Double.POSITIVE_INFINITY, HermesAlignment.residual(valid, degenerate), 0.0);
     }
 }

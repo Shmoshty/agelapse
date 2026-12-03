@@ -1,5 +1,7 @@
 package com.facelapse.app;
 
+import org.json.JSONException;
+import org.json.JSONObject;
 import org.junit.Test;
 
 import java.util.List;
@@ -8,6 +10,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public final class PhotoEngineScoringTest {
@@ -130,5 +133,34 @@ public final class PhotoEngineScoringTest {
         PhotoEngine.Pose legacySlightlyShifted = new PhotoEngine.Pose(0.603f, 0.401f, 0.752f, 0.401f, 0, 0, 1, 0, 0.75f, null);
         assertEquals(1, PhotoEngine.activeFaceIndex(legacySlightlyShifted, faces));
         assertEquals(-1, PhotoEngine.activeFaceIndex(null, faces));
+    }
+
+    @Test
+    public void relativeBlinkThresholdAdaptsToNarrowEyedBaseplate() {
+        PhotoEngine.Pose narrowRef = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.35f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose normalOpenForUser = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.26f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose trulyBlinked = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.10f, 10f, 0.75f, 0, 1.0, 0, 0, 0);
+
+        PhotoEngine.Choice accepted = PhotoEngine.score(null, normalOpenForUser, narrowRef, narrowRef);
+        assertNull("Shot matching user's baseline eye openness should not be flagged as closed", accepted.cue());
+
+        PhotoEngine.Choice flagged = PhotoEngine.score(null, trulyBlinked, narrowRef, narrowRef);
+        assertNotNull("Clear blink relative to user's baseline should still be flagged", flagged.cue());
+    }
+
+    @Test
+    public void poseFromJsonRejectsInvalidAspectAndZeroEyeSpan() throws Exception {
+        JSONObject badAspect = new JSONObject()
+                .put("lx", 0.35).put("ly", 0.42).put("rx", 0.65).put("ry", 0.42)
+                .put("aspect", 0.0);
+        assertThrows(JSONException.class, () -> PhotoEngine.Pose.fromJson(badAspect));
+
+        JSONObject zeroSpan = new JSONObject()
+                .put("lx", 0.5).put("ly", 0.5).put("rx", 0.5).put("ry", 0.5)
+                .put("aspect", 0.75);
+        assertThrows(JSONException.class, () -> PhotoEngine.Pose.fromJson(zeroSpan));
     }
 }

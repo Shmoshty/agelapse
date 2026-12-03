@@ -237,6 +237,7 @@ final class VideoExporter {
 
     private static final class EncoderSurface implements AutoCloseable {
         EGLDisplay display = EGL14.EGL_NO_DISPLAY;
+        boolean eglInitialized;
         EGLContext context = EGL14.EGL_NO_CONTEXT;
         EGLSurface surface = EGL14.EGL_NO_SURFACE;
         int program;
@@ -250,6 +251,7 @@ final class VideoExporter {
                 if (display == EGL14.EGL_NO_DISPLAY || !EGL14.eglInitialize(display, new int[2], 0, new int[2], 0)) {
                     throw new IOException("Couldn't initialize video rendering.");
                 }
+                eglInitialized = true;
                 int[] options = {EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
                         EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL14.EGL_SURFACE_TYPE,
                         EGL14.EGL_WINDOW_BIT, 0x3142, 1, EGL14.EGL_NONE};
@@ -329,13 +331,14 @@ final class VideoExporter {
         }
 
         @Override public void close() {
-            if (display == EGL14.EGL_NO_DISPLAY) return;
+            if (!eglInitialized || display == EGL14.EGL_NO_DISPLAY) return;
             if (program != 0) GLES20.glDeleteProgram(program);
             if (texture != 0) GLES20.glDeleteTextures(1, new int[]{texture}, 0);
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
             if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface);
             if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context);
             EGL14.eglTerminate(display);
+            eglInitialized = false;
         }
     }
 }

@@ -305,7 +305,7 @@ final class ProjectBackup {
     }
 
     @android.annotation.SuppressLint("UsableSpace")
-    private static long usableSpace(File directory) {
+    static long usableSpace(File directory) {
         return directory.getUsableSpace();
     }
 

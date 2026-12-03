@@ -1,6 +1,7 @@
 package com.facelapse.app;
 
 import android.app.AlertDialog;
+import android.content.Context;
 import android.net.Uri;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -57,6 +58,7 @@ final class ImportController {
         state.skipped = 0;
         state.alternatives = 0;
         state.keepSavedOnConflict = false;
+        state.acceptRemainingPicks = false;
         state.alternativesByGroup.clear();
         state.closeWinners.clear();
         state.qualityFlagged.clear();
@@ -89,33 +91,40 @@ final class ImportController {
 
     void scan(List<Uri> uris) {
         clear();
-        state.stage = new File(host.getCacheDir(), "import-" + UUID.randomUUID());
+        Context appContext = host.getApplicationContext();
+        ProjectSession session = host.session();
+        state.stage = new File(appContext.getCacheDir(), "import-" + UUID.randomUUID());
         File stage = state.stage;
-        host.session().registerStage(stage);
+        session.registerStage(stage);
         int dayStart = host.snapshot().dayStart();
         host.runCancellable("Preparing your photos", "Reading photos and capture dates…",
-                cancelled -> ProjectStore.scan(host, uris, stage, dayStart,
-                        count -> host.progress("Checked " + count + (count == 1 ? " photo…" : " photos…")),
+                cancelled -> ProjectStore.scan(appContext, uris, stage, dayStart,
+                        count -> session.updateProgress("Checked " + count + (count == 1 ? " photo…" : " photos…")),
                         cancelled),
-                scan -> {
-                    state.unreadable = scan.unreadable();
-                    PhotoEngine.Pose reference = host.snapshot().reference() == null
-                            ? null : host.snapshot().reference().pose();
-                    GroupingPlan plan = planGrouping(scan.ready(), reference, host.snapshot().alignment());
-                    state.queue = plan.queue();
-                    state.alternativesByGroup.clear();
-                    state.alternativesByGroup.putAll(plan.alternativesByGroup());
-                    state.closeWinners.clear();
-                    state.closeWinners.addAll(plan.closeWinners());
-                    state.qualityFlagged.clear();
-                    state.qualityFlagged.addAll(plan.qualityFlagged());
-                    state.alternatives = plan.alternativesCount();
-                    advanceImport();
-                }, error -> {
-                    clear();
-                    host.showTimeline();
-                    if (!(error instanceof CancellationException)) host.showError(error);
-                });
+                (live, scan) -> live.importController().onScanComplete(scan),
+                (live, error) -> live.importController().onScanFailed(error));
+    }
+
+    private void onScanComplete(ProjectStore.Scan scan) {
+        state.unreadable = scan.unreadable();
+        PhotoEngine.Pose reference = host.snapshot().reference() == null
+                ? null : host.snapshot().reference().pose();
+        GroupingPlan plan = planGrouping(scan.ready(), reference, host.snapshot().alignment());
+        state.queue = plan.queue();
+        state.alternativesByGroup.clear();
+        state.alternativesByGroup.putAll(plan.alternativesByGroup());
+        state.closeWinners.clear();
+        state.closeWinners.addAll(plan.closeWinners());
+        state.qualityFlagged.clear();
+        state.qualityFlagged.addAll(plan.qualityFlagged());
+        state.alternatives = plan.alternativesCount();
+        advanceImport();
+    }
+
+    private void onScanFailed(Exception error) {
+        clear();
+        host.showTimeline();
+        if (!(error instanceof CancellationException)) host.showError(error);
     }
 
     /** Pure grouping & confirmation-flagging logic, independently unit-tested. */
@@ -202,9 +211,9 @@ final class ImportController {
             }
             boolean needsReview = day == null
                     || occupied(day)
-                    || state.closeWinners.contains(day)
-                    || state.qualityFlagged.contains(day)
-                    || (photo.pose() == null && !ProjectDay.isOrdered(day));
+                    || (!state.acceptRemainingPicks && (state.closeWinners.contains(day)
+                            || state.qualityFlagged.contains(day)
+                            || (photo.pose() == null && !ProjectDay.isOrdered(day))));
             if (needsReview) {
                 state.reviewing = photo;
                 state.reviewDate = day;
@@ -312,10 +321,8 @@ final class ImportController {
         if (reviewing.pose() == null) {
             UiKit.addButton(host, root, "Choose face", false, () -> host.chooseFace(
                     reviewing.file(), host.snapshot().alignment(), false,
-                    this::showImportReview, selectedPose -> {
-                        state.reviewing = reviewing.withPose(selectedPose);
-                        showImportReview();
-                    }), 8);
+                    live -> live.importController().showImportReview(),
+                    (live, selectedPose) -> live.importController().onFaceChosenForReview(reviewing, selectedPose)), 8);
         }
 
         UiKit.addButton(host, root,
@@ -349,6 +356,14 @@ final class ImportController {
                 state.position++;
                 advanceImport();
             }, 8);
+            if (reviewDate != null && state.position + 1 < state.queue.size()) {
+                UiKit.addButton(host, root, "Accept remaining picks", false, () -> {
+                    state.acceptRemainingPicks = true;
+                    state.incoming.put(reviewDate, new ProjectSession.ImportState.StagedPick(reviewing, reviewing.day()));
+                    state.position++;
+                    advanceImport();
+                }, 8);
+            }
         }
         if (host.existingFrame(reviewDate) != null && state.position + 1 < state.queue.size()) {
             UiKit.addButton(host, root, "Keep all saved photos", false, () -> {
@@ -366,9 +381,16 @@ final class ImportController {
         }
     }
 
+    private void onFaceChosenForReview(ProjectStore.Candidate reviewing, PhotoEngine.Pose selectedPose) {
+        state.reviewing = reviewing.withPose(selectedPose);
+        showImportReview();
+    }
+
     /** Lazy-loaded RecyclerView dialog so large batches only decode/render visible thumbnails. */
     private void showAlternativesDialog(List<ProjectStore.Candidate> group,
                                         Consumer<ProjectStore.Candidate> onPick) {
+        PhotoEngine.Pose reference = host.snapshot().reference() == null ? null : host.snapshot().reference().pose();
+        PhotoEngine.Pose alignment = host.snapshot().alignment();
         RecyclerView list = new RecyclerView(host);
         list.setLayoutManager(new LinearLayoutManager(host));
         int pad = UiKit.dp(host, 12);
@@ -398,7 +420,9 @@ final class ImportController {
 
             @Override public void onBindViewHolder(@NonNull AlternativeHolder holder, int position) {
                 ProjectStore.Candidate photo = group.get(position);
-                String text = (position == 0 ? "Top pick · " : "") + photo.name();
+                PhotoEngine.Choice evaluated = PhotoEngine.score(photo.file(), photo.pose(), reference, alignment);
+                String cueSuffix = evaluated.cue() != null ? " · " + evaluated.cue() : "";
+                String text = (position == 0 ? "Top pick · " : "") + photo.name() + cueSuffix;
                 holder.label.setText(text);
                 holder.photo.setImageDrawable(null);
                 holder.photo.setContentDescription(text);
@@ -517,16 +541,22 @@ final class ImportController {
     private void commitImport() {
         List<ProjectStore.Selection> photos = new ArrayList<>();
         state.incoming.forEach((date, pick) -> photos.add(new ProjectStore.Selection(pick.photo(), date)));
+        ProjectSession session = host.session();
+        ProjectStore targetStore = host.store();
+        LocalDate lastDay = photos.get(photos.size() - 1).day();
+        int countTotal = photos.size();
         host.runCancellable("Adding photos", "Saving aligned previews…", cancelled -> {
-            host.store().save(photos, count -> host.progress("Saved " + count + " of " + photos.size() + " photos…"),
+            targetStore.save(photos, count -> session.updateProgress("Saved " + count + " of " + countTotal + " photos…"),
                     cancelled);
-            return host.store().snapshot();
-        }, updated -> {
-            host.onImportCommitted(updated, photos.get(photos.size() - 1).day(), photos.size());
-            clear();
-        }, error -> {
-            showImportSummary();
-            if (!(error instanceof CancellationException)) host.showError(error);
+            ProjectStore.Snapshot updated = targetStore.snapshot();
+            session.publishSnapshot(updated);
+            return updated;
+        }, (live, updated) -> {
+            live.onImportCommitted(updated, lastDay, countTotal);
+            live.importController().clear();
+        }, (live, error) -> {
+            live.importController().showImportSummary();
+            if (!(error instanceof CancellationException)) live.showError(error);
         });
     }
 }

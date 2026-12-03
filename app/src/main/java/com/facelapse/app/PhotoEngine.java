@@ -7,8 +7,8 @@ import android.graphics.Color;
 import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.PointF;
+import android.graphics.RectF;
 
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker;
 
@@ -47,18 +47,40 @@ final class PhotoEngine {
 
         static Pose fromJson(JSONObject json) throws JSONException {
             if (json == null) return null;
+            float lx = (float) json.getDouble("lx");
+            float ly = (float) json.getDouble("ly");
+            float rx = (float) json.getDouble("rx");
+            float ry = (float) json.getDouble("ry");
+            float yaw = (float) json.getDouble("yaw");
+            float pitch = (float) json.getDouble("pitch");
+            float open = (float) json.getDouble("open");
+            float sharp = (float) json.getDouble("sharp");
+            float aspect = (float) json.getDouble("aspect");
+            if (!Float.isFinite(lx) || !Float.isFinite(ly) || !Float.isFinite(rx) || !Float.isFinite(ry)
+                    || !Float.isFinite(aspect) || aspect <= 0f
+                    || Math.hypot((rx - lx) * aspect, ry - ly) <= 1e-6) {
+                throw new JSONException("Invalid pose coordinates in saved metadata.");
+            }
             List<Float> anchors = null;
             JSONArray serialized = json.optJSONArray("anchors");
             if (serialized != null && serialized.length() == HermesAlignment.COORDINATE_COUNT) {
                 List<Float> coordinates = new ArrayList<>();
-                for (int i = 0; i < serialized.length(); i++) coordinates.add((float) serialized.getDouble(i));
-                anchors = List.copyOf(coordinates);
+                boolean valid = true;
+                for (int i = 0; i < serialized.length(); i++) {
+                    float v = (float) serialized.getDouble(i);
+                    if (!Float.isFinite(v)) {
+                        valid = false;
+                        break;
+                    }
+                    coordinates.add(v);
+                }
+                if (valid) anchors = List.copyOf(coordinates);
             }
-            return new Pose((float) json.getDouble("lx"), (float) json.getDouble("ly"),
-                    (float) json.getDouble("rx"), (float) json.getDouble("ry"),
-                    (float) json.getDouble("yaw"), (float) json.getDouble("pitch"),
-                    (float) json.getDouble("open"), (float) json.getDouble("sharp"),
-                    (float) json.getDouble("aspect"), anchors);
+            return new Pose(lx, ly, rx, ry, Float.isFinite(yaw) ? yaw : 0f,
+                    Float.isFinite(pitch) ? pitch : 0f,
+                    Float.isFinite(open) ? open : 1f,
+                    Float.isFinite(sharp) ? sharp : 0f,
+                    aspect, anchors);
         }
     }
 
@@ -223,6 +245,7 @@ final class PhotoEngine {
 
         int targetW = Math.min(SHARPNESS_ROI_WIDTH, roiWidth);
         int targetH = Math.max(4, Math.round(roiHeight * (targetW / (float) roiWidth)));
+        // Bitmap.createBitmap may return the original immutable bitmap if ROI equals full bounds.
         Bitmap crop = Bitmap.createBitmap(bitmap, left, top, roiWidth, roiHeight);
         Bitmap normalized = crop;
         try {
@@ -235,8 +258,8 @@ final class PhotoEngine {
             for (int i = 0; i < pixels.length; i++) luma[i] = luma(pixels[i]);
             return computeSharpnessFromLuma(luma, targetW, targetH);
         } finally {
-            if (normalized != crop) normalized.recycle();
-            crop.recycle();
+            if (normalized != crop && normalized != bitmap) normalized.recycle();
+            if (crop != bitmap) crop.recycle();
         }
     }
 
@@ -259,7 +282,6 @@ final class PhotoEngine {
         if (count == 0) return 0f;
         double rms = Math.sqrt(squaredLaplacian / count);
         double meanLuma = sumLuma / count;
-        // Normalize gently against mid-tone reference luma (128) so dim lighting is not falsely penalized.
         double exposureScale = 128.0 / Math.max(40.0, Math.min(180.0, meanLuma));
         return (float) (rms * exposureScale);
     }
@@ -273,7 +295,6 @@ final class PhotoEngine {
     }
 
     static boolean needsWinnerConfirmation(Choice first, Choice second) {
-        // Weighted similarity uses interocular units. Standalone / legacy uses score points.
         double threshold = first.weighted() ? HERMES_CLOSE_WINNER_MARGIN : 3.0;
         return first.cue() == null && second.cue() == null && first.score() - second.score() <= threshold;
     }
@@ -285,8 +306,11 @@ final class PhotoEngine {
     static Choice score(File file, Pose pose, Pose reference, Pose target) {
         if (pose == null) return new Choice(file, null, "Get one face clearly in the frame.", -1000);
 
-        // Always evaluate crop coverage against the actual render alignment target (which may be null for default eyes).
         float coverage = cropCoverage(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+        // Adapt the blink gate to the user's own baseplate eye openness so naturally narrower eyes aren't over-flagged.
+        float minOpenness = reference != null && reference.openness() > 0f
+                ? Math.min(MIN_HERMES_OPENNESS, reference.openness() * 0.65f)
+                : MIN_HERMES_OPENNESS;
 
         if (reference != null && reference.anchors() != null) {
             if (pose.anchors() == null) {
@@ -295,9 +319,10 @@ final class PhotoEngine {
             double residual = HermesAlignment.residual(pose, reference);
             float turn = Math.abs(pose.yaw() - reference.yaw());
             float tilt = Math.abs(pose.pitch() - reference.pitch());
-            String cue = hermesQualityCue(residual, turn, tilt, coverage, pose.openness(), pose.sharpness());
+            String cue = hermesQualityCue(residual, turn, tilt, coverage, pose.openness(), minOpenness, pose.sharpness());
             double coveragePenalty = Math.max(0.0, 0.96 - coverage) * 0.6;
-            double opennessPenalty = Math.max(0.0, 0.65 - pose.openness()) * 0.12;
+            double openBaseline = Math.min(0.65, reference.openness() > 0f ? reference.openness() * 0.9 : 0.65);
+            double opennessPenalty = Math.max(0.0, openBaseline - pose.openness()) * 0.12;
             double sharpnessPenalty = Math.max(0.0, 5.0 - pose.sharpness()) * 0.015;
             double score = 1.0 - residual - coveragePenalty - opennessPenalty - sharpnessPenalty;
             return new Choice(file, pose, cue, cue == null ? score : score - 1.0, true, false, false);
@@ -311,7 +336,7 @@ final class PhotoEngine {
             double score = 100.0 - 1.5 * turn - 1.1 * tilt - 0.6 * roll
                     - 34.0 * (1.0 - pose.openness()) + Math.min(12.0, pose.sharpness()) * 1.5
                     - (1.0 - coverage) * 150.0;
-            String cue = standaloneQualityCue(turn, tilt, coverage, pose.openness(), pose.sharpness());
+            String cue = standaloneQualityCue(turn, tilt, coverage, pose.openness(), minOpenness, pose.sharpness());
             if (legacyBaseplate && cue == null) {
                 cue = "Reselect your baseplate in Settings to enable facial-anchor ranking.";
             }
@@ -339,23 +364,24 @@ final class PhotoEngine {
     }
 
     private static String hermesQualityCue(double residual, float turn, float tilt,
-                                           float coverage, float openness, float sharpness) {
-        if (residual > MAX_HERMES_RESIDUAL || turn > MAX_HEAD_TURN_DEG || tilt > MAX_HEAD_TILT_DEG) {
+                                           float coverage, float openness, float minOpenness, float sharpness) {
+        if (!Double.isFinite(residual) || residual > MAX_HERMES_RESIDUAL
+                || turn > MAX_HEAD_TURN_DEG || tilt > MAX_HEAD_TILT_DEG) {
             return "Look straight toward the reference.";
         }
         if (coverage < MIN_HERMES_COVERAGE) return "Leave a little more room around your face.";
-        if (openness < MIN_HERMES_OPENNESS) return "Try another shot with your eyes open.";
+        if (openness < minOpenness) return "Try another shot with your eyes open.";
         if (sharpness < MIN_HERMES_SHARPNESS) return "Hold the phone steady and try another shot.";
         return null;
     }
 
     private static String standaloneQualityCue(float turn, float tilt,
-                                               float coverage, float openness, float sharpness) {
+                                               float coverage, float openness, float minOpenness, float sharpness) {
         if (turn > MAX_HEAD_TURN_DEG || tilt > MAX_HEAD_TILT_DEG) {
             return "Look straight toward the camera.";
         }
         if (coverage < MIN_HERMES_COVERAGE) return "Leave a little more room around your face.";
-        if (openness < MIN_HERMES_OPENNESS) return "Try another shot with your eyes open.";
+        if (openness < minOpenness) return "Try another shot with your eyes open.";
         if (sharpness < MIN_HERMES_SHARPNESS) return "Hold the phone steady and try another shot.";
         return null;
     }
@@ -411,6 +437,11 @@ final class PhotoEngine {
                 presentation.framing().height, decodeLimit);
     }
 
+    /**
+     * Renders an export frame using the exact same 3:4 aligned preview area and backdrop rules
+     * as TimelinePreview so the exported MP4 matches the live preview pixel-for-pixel across
+     * all aspect ratios, zoom levels, and pan offsets.
+     */
     static Bitmap renderTimeline(File file, Pose pose, Pose target, TimelinePresentation presentation,
                                  int width, int height, int decodeLimit) throws IOException {
         Bitmap source = decode(file, decodeLimit);
@@ -430,19 +461,11 @@ final class PhotoEngine {
             }
             presentation.mapAlignedFrame(framing, PREVIEW_WIDTH, PREVIEW_HEIGHT, width, height,
                     timelineFocus(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT));
+            RectF alignedArea = new RectF(0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+            framing.mapRect(alignedArea);
             alignment.postConcat(framing);
-            // Clip to the mapped original photo footprint (not the intermediate 3:4 preview box)
-            // so wide/landscape photos retain their real edge pixels when zoomed out.
-            float[] corners = {0, 0, source.getWidth(), 0, source.getWidth(), source.getHeight(), 0, source.getHeight()};
-            alignment.mapPoints(corners);
-            Path footprint = new Path();
-            footprint.moveTo(corners[0], corners[1]);
-            footprint.lineTo(corners[2], corners[3]);
-            footprint.lineTo(corners[4], corners[5]);
-            footprint.lineTo(corners[6], corners[7]);
-            footprint.close();
             canvas.save();
-            canvas.clipPath(footprint);
+            canvas.clipRect(alignedArea);
             canvas.drawBitmap(source, alignment, paint);
             canvas.restore();
             return result;
@@ -484,7 +507,6 @@ final class PhotoEngine {
             zoom = Math.max(zoom, dx < 0 ? -dx / sourceX : dx / (sourceWidth - sourceX));
             zoom = Math.max(zoom, dy < 0 ? -dy / sourceY : dy / (sourceHeight - sourceY));
         }
-        // Keep the eye midpoint during experimental zoom, with a cap on apparent face size.
         zoom = Math.min(zoom, 1.25f);
         if (zoom > 1) {
             float[] pivot = {sourceX, sourceY};
@@ -504,7 +526,6 @@ final class PhotoEngine {
     static PointF timelineFocus(Pose pose, Pose target, int width, int height) {
         if (pose == null && target == null) return null;
         float[] eyes = targetEyes(target, width, height);
-        // Move half an interocular span down the face, perpendicular to the eye line.
         return new PointF((eyes[0] + eyes[2] - (eyes[3] - eyes[1])) / 2,
                 (eyes[1] + eyes[3] + (eyes[2] - eyes[0])) / 2);
     }

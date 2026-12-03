@@ -238,6 +238,74 @@ public final class ProjectStoreAndBackupTest {
         assertNull(ProjectStore.parseDate("2026-99-99.jpg"));
     }
 
+    @Test
+    public void failedRecoveryRestorePreservesPreExistingOriginals() throws Exception {
+        File storeDir = temp.newFolder("recovery-preserve");
+        ProjectStore initial = new ProjectStore(storeDir, STUB_WRITER);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("orig1.jpg", "precious-photo-1");
+        File img2 = writeFakeJpeg("orig2.jpg", "precious-photo-2");
+        LocalDate d1 = LocalDate.of(2026, 6, 1);
+        LocalDate d2 = LocalDate.of(2026, 6, 2);
+        initial.save(List.of(
+                new ProjectStore.Selection(ProjectStore.candidate(img1, "orig1.jpg", d1, pose), d1),
+                new ProjectStore.Selection(ProjectStore.candidate(img2, "orig2.jpg", d2, pose), d2)
+        ), c -> {});
+
+        ProjectStore.Snapshot beforeCorrupt = initial.snapshot();
+        File preciousOrig1 = beforeCorrupt.originalFile(beforeCorrupt.frames().get(0));
+        File preciousOrig2 = beforeCorrupt.originalFile(beforeCorrupt.frames().get(1));
+        assertTrue(preciousOrig1.isFile());
+        assertTrue(preciousOrig2.isFile());
+
+        // Export a valid backup first, then corrupt both timeline.json and timeline.json.bak.
+        ByteArrayOutputStream zipBytes = new ByteArrayOutputStream();
+        ProjectBackup.exportBackup(initial, TimelinePresentation.DEFAULT, zipBytes, c -> {}, () -> false);
+        Files.write(new File(storeDir, "timeline.json").toPath(), "{corrupt".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(storeDir, "timeline.json.bak").toPath(), "{corrupt".getBytes(StandardCharsets.UTF_8));
+
+        // Open recovery store with a writer that fails mid-restore (on frame 2).
+        int[] written = {0};
+        ProjectStore.PreviewWriter failingWriter = (original, p, target, output) -> {
+            written[0]++;
+            if (written[0] >= 2) throw new IOException("Simulated disk full during recovery");
+            STUB_WRITER.write(original, p, target, output);
+        };
+        ProjectStore recovery = ProjectStore.openForRecovery(storeDir, failingWriter);
+        assertThrows(IOException.class, () -> ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(zipBytes.toByteArray()),
+                recovery.newRestoreStageDir(), recovery, 0L, c -> {}, () -> false));
+
+        // Pre-existing originals MUST still exist untouched, and no partial new originals leaked.
+        assertTrue("First pre-existing original must survive failed recovery", preciousOrig1.isFile());
+        assertTrue("Second pre-existing original must survive failed recovery", preciousOrig2.isFile());
+        File[] remainingOriginals = new File(storeDir, "originals").listFiles();
+        assertNotNull(remainingOriginals);
+        assertEquals(2, remainingOriginals.length);
+    }
+
+    @Test
+    public void replacingUnframedReferenceDayUpdatesReference() throws Exception {
+        File storeDir = temp.newFolder("unframed-ref");
+        ProjectStore store = new ProjectStore(storeDir, STUB_WRITER);
+        PhotoEngine.Pose pose1 = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        PhotoEngine.Pose pose2 = HermesAlignmentTest.makePose(0.38f, 0.44f, 0.68f, 0.44f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("day1a.jpg", "first-attempt");
+        File img1b = writeFakeJpeg("day1b.jpg", "replacement-attempt");
+        LocalDate d1 = LocalDate.of(2026, 10, 1);
+
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "day1a.jpg", d1, pose1), d1)), c -> {});
+        ProjectStore.Snapshot first = store.snapshot();
+        assertFalse(first.framed());
+        assertEquals(first.frames().get(0).id(), first.reference().id());
+
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1b, "day1b.jpg", d1, pose2), d1)), c -> {});
+        ProjectStore.Snapshot after = store.snapshot();
+        assertEquals(1, after.frames().size());
+        assertEquals(after.frames().get(0).id(), after.reference().id());
+        assertEquals(pose2, after.reference().pose());
+    }
+
     private static byte[] buildZip(JSONObject manifest, String photoPath, byte[] photoBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {
