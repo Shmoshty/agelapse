@@ -72,4 +72,14 @@ public final class ImportGroupingTest {
         assertEquals(3, plan.queue().size());
         assertEquals(1, plan.alternativesCount());
     }
+
+    @Test
+    public void nextUndatedSequencePositionContinuesAfterExistingAndIncoming() {
+        List<ProjectStore.Frame> existing = List.of(
+                new ProjectStore.Frame(LocalDate.of(2026, 8, 1), "f1", "d1", null),
+                new ProjectStore.Frame(ProjectDay.ordered(3), "f2", "d2", null));
+        java.util.Set<LocalDate> incoming = java.util.Set.of(ProjectDay.ordered(5));
+        assertEquals(6, ImportController.nextUndatedSequencePosition(existing, incoming));
+        assertEquals(1, ImportController.nextUndatedSequencePosition(List.of(), java.util.Set.of()));
+    }
 }

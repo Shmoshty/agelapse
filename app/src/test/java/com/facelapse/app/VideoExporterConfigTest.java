@@ -38,4 +38,11 @@ public final class VideoExporterConfigTest {
         assertEquals(812, VideoExporter.alignDimension(810, 4));
         assertEquals(16, VideoExporter.alignDimension(4, 16));
     }
+
+    @Test
+    public void clampBitrateRespectsEncoderRange() {
+        assertEquals(6_000_000, VideoExporter.clampBitrate(6_000_000, 1_000_000, 12_000_000));
+        assertEquals(4_000_000, VideoExporter.clampBitrate(6_000_000, 500_000, 4_000_000));
+        assertEquals(8_000_000, VideoExporter.clampBitrate(6_000_000, 8_000_000, 12_000_000));
+    }
 }

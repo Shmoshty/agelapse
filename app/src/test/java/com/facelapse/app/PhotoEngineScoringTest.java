@@ -23,7 +23,7 @@ public final class PhotoEngineScoringTest {
         PhotoEngine.Choice clean = PhotoEngine.score(null, reference, reference, reference);
         assertNull(clean.cue());
         assertTrue(clean.weighted());
-        assertEquals(1.0, clean.score(), 1e-5);
+        assertEquals(1.002, clean.score(), 1e-4);
 
         PhotoEngine.Pose blurry = HermesAlignmentTest.makePose(
                 0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 1.2f, 0.75f, 0, 1.0, 0, 0, 0);
@@ -162,5 +162,27 @@ public final class PhotoEngineScoringTest {
                 .put("lx", 0.5).put("ly", 0.5).put("rx", 0.5).put("ry", 0.5)
                 .put("aspect", 0.75);
         assertThrows(JSONException.class, () -> PhotoEngine.Pose.fromJson(zeroSpan));
+    }
+
+    @Test
+    public void multipleFacesAndResidualCuesAreSpecificAndSharpnessTieBreaks() {
+        PhotoEngine.Pose reference = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 8f, 0.75f, 0, 1.0, 0, 0, 0);
+
+        PhotoEngine.Choice multi = PhotoEngine.score(null, null, reference, reference, "multiple_faces");
+        assertTrue(multi.cue().contains("Multiple faces"));
+
+        PhotoEngine.Pose bigExpression = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0f, 0f, 0.9f, 8f, 0.75f, 0, 1.0, 0, 0, 0.25);
+        PhotoEngine.Choice exprChoice = PhotoEngine.score(null, bigExpression, reference, reference);
+        assertNotNull(exprChoice.cue());
+        assertTrue(exprChoice.cue().contains("Expression"));
+
+        PhotoEngine.Pose softGood = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 6f, 0.75f, 0, 1.0, 0, 0, 0);
+        PhotoEngine.Pose crispGood = HermesAlignmentTest.makePose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 14f, 0.75f, 0, 1.0, 0, 0, 0);
+        assertTrue(PhotoEngine.score(null, crispGood, reference, reference).score()
+                > PhotoEngine.score(null, softGood, reference, reference).score());
     }
 }

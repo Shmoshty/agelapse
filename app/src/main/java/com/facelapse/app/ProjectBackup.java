@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -102,10 +103,13 @@ final class ProjectBackup {
 
         try (ZipOutputStream zip = new ZipOutputStream(output)) {
             if (cancelled.getAsBoolean()) throw new CancellationException("Backup cancelled.");
+            zip.setLevel(Deflater.DEFAULT_COMPRESSION);
             zip.putNextEntry(new ZipEntry(MANIFEST_ENTRY));
             zip.write(manifest.toString(2).getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
 
+            // Photos are already compressed (JPEG/HEIC/PNG/WebP); skip re-deflating to speed up large backups.
+            zip.setLevel(Deflater.NO_COMPRESSION);
             byte[] buffer = new byte[64 * 1024];
             int exported = 0;
             for (ProjectStore.Frame frame : uniqueFiles.values()) {
@@ -287,7 +291,8 @@ final class ProjectBackup {
             }
         }
 
-        boolean restoredFramed = manifest.optBoolean("framed", false) && restoredRef != null;
+        boolean restoredFramed = manifest.optBoolean("framed", false)
+                && restoredRef != null && restoredRef.pose() != null;
         int restoredDayStart = manifest.optInt("dayStart", ProjectDay.DEFAULT_START);
 
         TimelinePresentation restoredPresentation = null;
@@ -313,7 +318,7 @@ final class ProjectBackup {
                                            long minFreeBytes) throws IOException {
         if (minFreeBytes <= 0) return;
         long usable = availableBytes.getAsLong();
-        if (usable > 0 && usable < minFreeBytes) {
+        if (usable >= 0 && usable < minFreeBytes) {
             throw new IOException("Not enough free storage to restore this backup (need at least "
                     + (minFreeBytes / (1024 * 1024)) + " MB of free space).");
         }

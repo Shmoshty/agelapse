@@ -177,6 +177,33 @@ public final class HermesAlignmentTest {
         float[] nanMatrix = identity.clone();
         nanMatrix[8] = Float.NaN;
         assertNull(HermesAlignment.yawPitchFromTransformMatrix(nanMatrix));
+
+        // Combined Rz(45°) * Ry(30°) * Rx(25°): in-plane roll must NOT cross-talk into yaw or pitch.
+        double rRad = Math.toRadians(45);
+        float cr = (float) Math.cos(rRad);
+        float sr = (float) Math.sin(rRad);
+        // Column-major Rz * (Ry * Rx)
+        float[] combined = multiply4x4(
+                new float[]{cr, sr, 0, 0, -sr, cr, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                multiply4x4(yawMatrix, pitchMatrix));
+        float[] unrolled = HermesAlignment.yawPitchFromTransformMatrix(combined);
+        assertNotNull(unrolled);
+        assertEquals(30f, unrolled[0], 0.1f);
+        assertEquals(25f, unrolled[1], 0.1f);
+    }
+
+    private static float[] multiply4x4(float[] a, float[] b) {
+        float[] out = new float[16];
+        for (int col = 0; col < 4; col++) {
+            for (int row = 0; row < 4; row++) {
+                float sum = 0;
+                for (int k = 0; k < 4; k++) {
+                    sum += a[k * 4 + row] * b[col * 4 + k];
+                }
+                out[col * 4 + row] = sum;
+            }
+        }
+        return out;
     }
 
     @Test

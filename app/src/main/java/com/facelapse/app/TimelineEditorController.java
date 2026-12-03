@@ -113,6 +113,7 @@ final class TimelineEditorController {
                 .setNegativeButton("Keep editing", null)
                 .setNeutralButton("Save order", (d, w) -> saveOrder())
                 .setPositiveButton("Discard", (d, w) -> {
+                    host.session().editorState().draftOrder = new ArrayList<>(host.snapshot().frames());
                     dispose();
                     onLeave.run();
                 })

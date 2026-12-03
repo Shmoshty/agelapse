@@ -306,6 +306,107 @@ public final class ProjectStoreAndBackupTest {
         assertEquals(pose2, after.reference().pose());
     }
 
+    @Test
+    public void missingIndexWithExistingOriginalsRefusesToDeleteOriginals() throws Exception {
+        File storeDir = temp.newFolder("missing-index");
+        ProjectStore initial = new ProjectStore(storeDir, STUB_WRITER);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img = writeFakeJpeg("keep.jpg", "must-survive");
+        LocalDate d1 = LocalDate.of(2026, 5, 1);
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img, "keep.jpg", d1, pose), d1)), c -> {});
+
+        File original = initial.snapshot().originalFile(initial.snapshot().frames().get(0));
+        assertTrue(original.isFile());
+
+        // Remove all index files while originals remain on disk.
+        new File(storeDir, "timeline.json").delete();
+        new File(storeDir, "timeline.json.prev").delete();
+        new File(storeDir, "timeline.json.bak").delete();
+
+        assertThrows(IOException.class, () -> new ProjectStore(storeDir, STUB_WRITER));
+        assertTrue("Original photo must NOT be deleted when index is missing", original.isFile());
+    }
+
+    @Test
+    public void corruptPrimaryIndexRecoversFromValidatedPrevAndNeverPromotesCorruptBak() throws Exception {
+        File storeDir = temp.newFolder("prev-recovery");
+        ProjectStore initial = new ProjectStore(storeDir, STUB_WRITER);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("p1.jpg", "photo-one");
+        File img2 = writeFakeJpeg("p2.jpg", "photo-two");
+        LocalDate d1 = LocalDate.of(2026, 5, 1);
+        LocalDate d2 = LocalDate.of(2026, 5, 2);
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "p1.jpg", d1, pose), d1)), c -> {});
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "p2.jpg", d2, pose), d2)), c -> {});
+
+        File orig1 = initial.snapshot().originalFile(initial.snapshot().frames().get(0));
+        File orig2 = initial.snapshot().originalFile(initial.snapshot().frames().get(1));
+
+        // Corrupt legacy .bak beside valid primary index -> primary must load cleanly, corrupt .bak ignored.
+        Files.write(new File(storeDir, "timeline.json.bak").toPath(), "{bad-bak".getBytes(StandardCharsets.UTF_8));
+        ProjectStore loadedWithBadBak = new ProjectStore(storeDir, STUB_WRITER);
+        assertEquals(2, loadedWithBadBak.snapshot().frames().size());
+
+        // Now corrupt primary timeline.json -> must fall back automatically to validated timeline.json.prev
+        // without deleting orig2 on startup!
+        Files.write(new File(storeDir, "timeline.json").toPath(), "{truncated".getBytes(StandardCharsets.UTF_8));
+        ProjectStore recovered = new ProjectStore(storeDir, STUB_WRITER);
+        assertEquals(1, recovered.snapshot().frames().size());
+        assertEquals(d1, recovered.snapshot().frames().get(0).day());
+        assertTrue(orig1.isFile());
+        assertTrue("Startup recovery must not delete unexplained originals", orig2.isFile());
+    }
+
+    @Test
+    public void duplicateDateInIndexIsRejectedWithoutDeletingOriginals() throws Exception {
+        File storeDir = temp.newFolder("dup-date-index");
+        ProjectStore initial = new ProjectStore(storeDir, STUB_WRITER);
+        File img = writeFakeJpeg("dup.jpg", "dup-payload");
+        LocalDate d1 = LocalDate.of(2026, 5, 10);
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img, "dup.jpg", d1, null), d1)), c -> {});
+        File orig = initial.snapshot().originalFile(initial.snapshot().frames().get(0));
+
+        JSONObject corruptIndex = new JSONObject()
+                .put("framed", false)
+                .put("dayStart", 240)
+                .put("frames", new JSONArray()
+                        .put(new JSONObject().put("day", "2026-05-10").put("id", "idA").put("digest", "h1"))
+                        .put(new JSONObject().put("day", "2026-05-10").put("id", "idB").put("digest", "h2")));
+        Files.write(new File(storeDir, "timeline.json").toPath(),
+                corruptIndex.toString().getBytes(StandardCharsets.UTF_8));
+        new File(storeDir, "timeline.json.prev").delete();
+
+        assertThrows(IOException.class, () -> new ProjectStore(storeDir, STUB_WRITER));
+        assertTrue(orig.isFile());
+    }
+
+    @Test
+    public void setReferenceWithPoseUpdatesExistingFrameAtomically() throws Exception {
+        File storeDir = temp.newFolder("atomic-baseplate");
+        ProjectStore store = new ProjectStore(storeDir, STUB_WRITER);
+        File img = writeFakeJpeg("multi.jpg", "multi-face");
+        LocalDate d1 = LocalDate.of(2026, 11, 1);
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img, "multi.jpg", d1, null), d1)), c -> {});
+
+        ProjectStore.Frame unposed = store.snapshot().frames().get(0);
+        assertNull(unposed.pose());
+
+        PhotoEngine.Pose picked = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        store.setReferenceWithPose(unposed, picked, c -> {}, () -> false);
+
+        ProjectStore.Snapshot after = store.snapshot();
+        assertEquals(1, after.frames().size());
+        assertTrue(after.framed());
+        assertEquals(after.frames().get(0).id(), after.reference().id());
+        assertEquals(picked, after.frames().get(0).pose());
+        assertEquals(picked, after.reference().pose());
+        // Undo rolls back both frame pose and baseplate atomically.
+        assertTrue(store.canUndo());
+        store.undoLastChange();
+        assertNull(store.snapshot().frames().get(0).pose());
+        assertFalse(store.snapshot().framed());
+    }
+
     private static byte[] buildZip(JSONObject manifest, String photoPath, byte[] photoBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {

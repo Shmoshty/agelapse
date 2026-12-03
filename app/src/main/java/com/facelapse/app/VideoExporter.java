@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
@@ -51,7 +52,16 @@ final class VideoExporter {
         @Override public String toString() { return label; }
     }
 
-    record EncoderPlan(String codecName, int width, int height) {}
+    private static final int DEFAULT_BITRATE = 6_000_000;
+
+    record EncoderPlan(String codecName, int width, int height, int bitrate, boolean hardware) {}
+    private record ConfiguredEncoder(MediaCodec codec, Surface surface, EncoderPlan plan) {}
+
+    static int clampBitrate(int desired, int minBitrate, int maxBitrate) {
+        int lo = Math.max(1, minBitrate);
+        int hi = Math.max(lo, maxBitrate);
+        return Math.max(lo, Math.min(hi, desired));
+    }
 
     static int decodeLimitFor(TimelinePresentation presentation) {
         Framing framing = presentation.framing();
@@ -78,30 +88,19 @@ final class VideoExporter {
         if (frames.isEmpty()) throw new IOException("There are no photos in that range.");
         if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
 
-        EncoderPlan plan = selectEncoder(framing.width, framing.height);
-        int width = plan.width();
-        int height = plan.height();
+        List<EncoderPlan> candidates = selectEncoders(framing.width, framing.height);
         int decodeLimit = decodeLimitFor(presentation);
 
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-
-        MediaCodec codec = plan.codecName() != null
-                ? MediaCodec.createByCodecName(plan.codecName())
-                : MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-        Surface surface = null;
+        ConfiguredEncoder opened = openConfiguredEncoder(candidates);
+        MediaCodec codec = opened.codec();
+        Surface surface = opened.surface();
+        int width = opened.plan().width();
+        int height = opened.plan().height();
         MediaMuxer muxer = null;
-        boolean started = false;
+        boolean started = true;
         boolean success = false;
         try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            surface = codec.createInputSurface();
             muxer = new MediaMuxer(output.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            codec.start();
-            started = true;
 
             Muxing drain = new Muxing(codec, muxer);
             try (EncoderSurface renderer = new EncoderSurface(surface)) {
@@ -138,7 +137,7 @@ final class VideoExporter {
                 // Ensure release still runs if stopping a failed or cancelled codec throws.
             } finally {
                 codec.release();
-                if (surface != null) surface.release();
+                surface.release();
                 if (muxer != null) {
                     try {
                         muxer.release();
@@ -151,10 +150,53 @@ final class VideoExporter {
         }
     }
 
-    private static EncoderPlan selectEncoder(int desiredWidth, int desiredHeight) {
+    private static ConfiguredEncoder openConfiguredEncoder(List<EncoderPlan> plans) throws IOException {
+        Exception lastError = null;
+        for (EncoderPlan plan : plans) {
+            MediaCodec codec = null;
+            Surface surface = null;
+            try {
+                MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
+                        plan.width(), plan.height());
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                format.setInteger(MediaFormat.KEY_BIT_RATE, plan.bitrate());
+                format.setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS);
+                format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+
+                codec = plan.codecName() != null
+                        ? MediaCodec.createByCodecName(plan.codecName())
+                        : MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                surface = codec.createInputSurface();
+                codec.start();
+                return new ConfiguredEncoder(codec, surface, plan);
+            } catch (IOException | RuntimeException error) {
+                android.util.Log.w("Facelapse", "Encoder " + plan.codecName()
+                        + " (" + plan.width() + "x" + plan.height() + ") failed to start; trying fallback", error);
+                lastError = error;
+                if (surface != null) {
+                    try {
+                        surface.release();
+                    } catch (RuntimeException ignored) {}
+                }
+                if (codec != null) {
+                    try {
+                        codec.release();
+                    } catch (RuntimeException ignored) {}
+                }
+            }
+        }
+        if (lastError instanceof IOException io) throw io;
+        throw new IOException("No compatible H.264 video encoder could start on this device.", lastError);
+    }
+
+    private static List<EncoderPlan> selectEncoders(int desiredWidth, int desiredHeight) {
         MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
-        EncoderPlan softwareFallback = null;
-        EncoderPlan alignedFallback = null;
+        List<EncoderPlan> hardwareRate = new ArrayList<>();
+        List<EncoderPlan> hardwareSize = new ArrayList<>();
+        List<EncoderPlan> softwareRate = new ArrayList<>();
+        List<EncoderPlan> softwareSize = new ArrayList<>();
         for (MediaCodecInfo info : codecs) {
             if (!info.isEncoder()) continue;
             MediaCodecInfo.CodecCapabilities capabilities = avcCapabilities(info);
@@ -162,21 +204,36 @@ final class VideoExporter {
             MediaCodecInfo.VideoCapabilities video = capabilities.getVideoCapabilities();
             if (video == null) continue;
             boolean hardware = info.isHardwareAccelerated();
-            if (video.isSizeSupported(desiredWidth, desiredHeight)) {
-                EncoderPlan match = new EncoderPlan(info.getName(), desiredWidth, desiredHeight);
-                if (hardware) return match;
-                if (softwareFallback == null) softwareFallback = match;
-            } else if (alignedFallback == null) {
-                int w = alignDimension(desiredWidth, video.getWidthAlignment());
-                int h = alignDimension(desiredHeight, video.getHeightAlignment());
-                if (video.isSizeSupported(w, h)) {
-                    alignedFallback = new EncoderPlan(info.getName(), w, h);
-                }
+            android.util.Range<Integer> bitrateRange = video.getBitrateRange();
+            int bitrate = bitrateRange != null
+                    ? clampBitrate(DEFAULT_BITRATE, bitrateRange.getLower(), bitrateRange.getUpper())
+                    : DEFAULT_BITRATE;
+
+            int width = desiredWidth;
+            int height = desiredHeight;
+            boolean exactSize = video.isSizeSupported(width, height);
+            if (!exactSize) {
+                width = alignDimension(desiredWidth, video.getWidthAlignment());
+                height = alignDimension(desiredHeight, video.getHeightAlignment());
+                if (!video.isSizeSupported(width, height)) continue;
+            }
+            EncoderPlan plan = new EncoderPlan(info.getName(), width, height, bitrate, hardware);
+            boolean rateSupported = video.areSizeAndRateSupported(width, height, OUTPUT_FPS);
+            if (hardware) {
+                if (rateSupported) hardwareRate.add(plan);
+                else hardwareSize.add(plan);
+            } else {
+                if (rateSupported) softwareRate.add(plan);
+                else softwareSize.add(plan);
             }
         }
-        if (softwareFallback != null) return softwareFallback;
-        if (alignedFallback != null) return alignedFallback;
-        return new EncoderPlan(null, desiredWidth, desiredHeight);
+        List<EncoderPlan> ordered = new ArrayList<>();
+        ordered.addAll(hardwareRate);
+        ordered.addAll(hardwareSize);
+        ordered.addAll(softwareRate);
+        ordered.addAll(softwareSize);
+        ordered.add(new EncoderPlan(null, desiredWidth, desiredHeight, DEFAULT_BITRATE, false));
+        return ordered;
     }
 
     private static MediaCodecInfo.CodecCapabilities avcCapabilities(MediaCodecInfo info) {

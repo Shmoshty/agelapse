@@ -46,6 +46,7 @@ final class SettingsController {
         File staging = state.stage;
         state.stage = null;
         state.previewFrame = null;
+        state.overridePose = null;
         state.previewCandidate = null;
         if (staging != null) host.session().releaseStage(staging);
     }
@@ -56,7 +57,7 @@ final class SettingsController {
 
     void resumeBaseplatePreview() {
         if (hasActiveBaseplatePreview()) {
-            previewBaseplate(state.previewFrame, state.previewCandidate, state.returnScreen);
+            previewBaseplate(state.previewFrame, state.overridePose, state.previewCandidate, state.returnScreen);
         } else {
             host.showSettings();
         }
@@ -265,10 +266,18 @@ final class SettingsController {
     }
 
     void previewBaseplate(ProjectStore.Frame frame, ProjectStore.Candidate candidate, String returnScreen) {
+        previewBaseplate(frame, null, candidate, returnScreen);
+    }
+
+    void previewBaseplate(ProjectStore.Frame frame, PhotoEngine.Pose overridePose,
+                          ProjectStore.Candidate candidate, String returnScreen) {
         state.previewFrame = frame;
+        state.overridePose = overridePose;
         state.previewCandidate = candidate;
         state.returnScreen = returnScreen != null ? returnScreen : "settings";
-        PhotoEngine.Pose pose = frame == null ? candidate.pose() : frame.pose();
+        PhotoEngine.Pose pose = frame == null
+                ? candidate.pose()
+                : (overridePose != null ? overridePose : frame.pose());
         ProjectStore.Snapshot snapshot = host.snapshot();
         File source = frame == null ? candidate.file() : snapshot.originalFile(frame);
         LinearLayout root = host.openPage("baseplate");
@@ -299,6 +308,7 @@ final class SettingsController {
                     Consumer<Integer> progress = count ->
                             session.updateProgress("Aligned " + count + " of " + totalFrames + " photos…");
                     if (frame == null) targetStore.setReference(candidate, progress, cancelled);
+                    else if (overridePose != null) targetStore.setReferenceWithPose(frame, overridePose, progress, cancelled);
                     else targetStore.setReference(frame, progress, cancelled);
                     ProjectStore.Snapshot updated = targetStore.snapshot();
                     session.publishSnapshot(updated);
@@ -307,7 +317,7 @@ final class SettingsController {
                     live.settingsController().clearBaseplate();
                     live.onBaseplateApplied(updated);
                 }, (live, error) -> {
-                    live.settingsController().previewBaseplate(frame, candidate, activeReturn);
+                    live.settingsController().previewBaseplate(frame, overridePose, candidate, activeReturn);
                     if (!(error instanceof CancellationException)) live.showError(error);
                 }), 12);
         if (candidate != null) offerBaseplateFace(root, candidate);

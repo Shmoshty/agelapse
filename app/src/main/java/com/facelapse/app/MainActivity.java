@@ -101,7 +101,7 @@ public final class MainActivity extends ComponentActivity {
     private SeekBar scrub;
     private Button playButton;
     private String notice;
-    private boolean checkedRecoveredDrafts;
+    private boolean draftsDismissed;
 
     private List<Uri> pendingImport = List.of();
     private Uri pendingVideoDestination;
@@ -191,7 +191,7 @@ public final class MainActivity extends ComponentActivity {
             customizeOpen = state.getBoolean("customizeOpen");
             showFramingGrid = state.getBoolean("showFramingGrid");
             selected = state.getInt("selected", -1);
-            checkedRecoveredDrafts = state.getBoolean("checkedRecoveredDrafts");
+            draftsDismissed = state.getBoolean("draftsDismissed");
             if (state.containsKey("exportFrom") && exportController.pendingSpec() == null) {
                 exportController.restorePendingSpec(new ExportController.Spec(
                         LocalDate.parse(state.getString("exportFrom")),
@@ -251,6 +251,12 @@ public final class MainActivity extends ComponentActivity {
             return snap;
         }, MainActivity::onStoreLoaded, (live, error) -> {
             live.snapshot = null;
+            if (live.pendingBackupRestore != null) {
+                Uri uri = live.pendingBackupRestore;
+                live.pendingBackupRestore = null;
+                live.settingsController.restoreBackupFrom(uri);
+                return;
+            }
             live.showTimeline();
             live.showError(error);
         });
@@ -348,7 +354,7 @@ public final class MainActivity extends ComponentActivity {
         state.putBoolean("customizeOpen", customizeOpen);
         state.putBoolean("showFramingGrid", showFramingGrid);
         state.putInt("selected", selected);
-        state.putBoolean("checkedRecoveredDrafts", checkedRecoveredDrafts);
+        state.putBoolean("draftsDismissed", draftsDismissed);
         ExportController.Spec pendingExport = exportController.pendingSpec();
         if (pendingExport != null) {
             state.putString("exportFrom", pendingExport.from().toString());
@@ -453,33 +459,45 @@ public final class MainActivity extends ComponentActivity {
         customization = null;
         UiKit.bar(this, root, "Facelapse", null, frames.isEmpty() ? null : "Export", this::showExport, this::showMainMenu);
 
-        // Offer resume or discard if previous process death left unsaved camera drafts.
-        if (!checkedRecoveredDrafts && session.batchState().files.isEmpty()) {
-            checkedRecoveredDrafts = true;
-            List<File> recovered = store.recoveredDrafts();
-            if (!recovered.isEmpty()) {
-                LinearLayout recoverBar = UiKit.line(this);
-                recoverBar.setGravity(Gravity.CENTER_VERTICAL);
-                recoverBar.setPadding(0, 0, 0, UiKit.dp(this, 8));
-                TextView prompt = UiKit.text(this,
-                        recovered.size() + (recovered.size() == 1 ? " unsaved selfie found" : " unsaved selfies found"),
-                        14, UiKit.ACCENT);
-                recoverBar.addView(prompt, new LinearLayout.LayoutParams(0, -2, 1));
-                recoverBar.addView(UiKit.button(this, "Resume", false, () -> {
-                    ProjectSession.BatchState bs = session.batchState();
-                    bs.files.clear();
-                    bs.files.addAll(recovered);
-                    bs.day = today();
-                    cameraController.showCamera(null);
-                }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40)));
-                LinearLayout.LayoutParams discardParams = new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40));
-                discardParams.leftMargin = UiKit.dp(this, 6);
-                recoverBar.addView(UiKit.button(this, "Discard", false, () -> {
-                    session.decodePool().execute(() -> ProjectStore.discardDrafts(recovered));
-                    showTimeline();
-                }), discardParams);
-                root.addView(recoverBar);
-            }
+        // Asynchronously check for unsaved camera drafts left behind by process death; keep visible until resolved.
+        LinearLayout recoverHost = UiKit.column(this);
+        recoverHost.setVisibility(View.GONE);
+        root.addView(recoverHost);
+        if (!draftsDismissed && session.batchState().files.isEmpty()) {
+            int generation = pageGeneration;
+            ProjectStore activeStore = store;
+            session.decodePool().execute(() -> {
+                List<File> recovered = activeStore.recoveredDrafts();
+                if (recovered.isEmpty()) return;
+                main.post(() -> {
+                    if (isDestroyed() || pageGeneration != generation || draftsDismissed) return;
+                    recoverHost.removeAllViews();
+                    LinearLayout recoverBar = UiKit.line(this);
+                    recoverBar.setGravity(Gravity.CENTER_VERTICAL);
+                    recoverBar.setPadding(0, 0, 0, UiKit.dp(this, 8));
+                    TextView prompt = UiKit.text(this,
+                            recovered.size() + (recovered.size() == 1 ? " unsaved selfie found" : " unsaved selfies found"),
+                            14, UiKit.ACCENT);
+                    recoverBar.addView(prompt, new LinearLayout.LayoutParams(0, -2, 1));
+                    recoverBar.addView(UiKit.button(this, "Resume", false, () -> {
+                        draftsDismissed = true;
+                        ProjectSession.BatchState bs = session.batchState();
+                        bs.files.clear();
+                        bs.files.addAll(recovered);
+                        bs.day = today();
+                        cameraController.showCamera(null);
+                    }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40)));
+                    LinearLayout.LayoutParams discardParams = new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40));
+                    discardParams.leftMargin = UiKit.dp(this, 6);
+                    recoverBar.addView(UiKit.button(this, "Discard", false, () -> {
+                        draftsDismissed = true;
+                        session.decodePool().execute(() -> ProjectStore.discardDrafts(recovered));
+                        showTimeline();
+                    }), discardParams);
+                    recoverHost.addView(recoverBar);
+                    recoverHost.setVisibility(View.VISIBLE);
+                });
+            });
         }
 
         if (notice != null || store.canUndo()) {
@@ -527,7 +545,6 @@ public final class MainActivity extends ComponentActivity {
             timelinePhoto.setPresentation(presentation);
             timelinePhoto.setContentDescription("Aligned timeline photo");
             imageCard.addView(timelinePhoto, new FrameLayout.LayoutParams(-1, -1));
-            root.addView(imageCard, new LinearLayout.LayoutParams(-1, 0, 1));
 
             LinearLayout labels = UiKit.line(this);
             labels.setPadding(UiKit.dp(this, 2), UiKit.dp(this, 12), UiKit.dp(this, 2), 0);
@@ -541,7 +558,6 @@ public final class MainActivity extends ComponentActivity {
             timelineCounter = UiKit.text(this, "", 13, UiKit.MUTED);
             timelineCounter.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
             labels.addView(timelineCounter);
-            root.addView(labels);
 
             LinearLayout controls = UiKit.line(this);
             controls.setGravity(Gravity.CENTER_VERTICAL);
@@ -564,11 +580,38 @@ public final class MainActivity extends ComponentActivity {
             controls.addView(scrub, new LinearLayout.LayoutParams(0, UiKit.dp(this, 46), 1));
             ImageButton options = UiKit.iconButton(this, R.drawable.ic_more, "Photo options", false, 16, this::frameOptions);
             controls.addView(options, new LinearLayout.LayoutParams(UiKit.dp(this, 44), UiKit.dp(this, 46)));
-            root.addView(controls);
 
             ScrollView controlsScroll = new ScrollView(this);
             controlsScroll.addView(timelineCustomization());
             customization = controlsScroll;
+
+            if (UiKit.isCompactLandscape(this)) {
+                LinearLayout split = UiKit.line(this);
+                split.setBaselineAligned(false);
+                split.addView(imageCard, new LinearLayout.LayoutParams(0, -1, 1.3f));
+                LinearLayout sidebar = UiKit.column(this);
+                sidebar.setPadding(UiKit.dp(this, 12), 0, 0, 0);
+                sidebar.addView(labels);
+                sidebar.addView(controls);
+                sidebar.addView(customization, new LinearLayout.LayoutParams(-1, 0, 1));
+                UiKit.addButton(this, sidebar, "Shoot batch", true, cameraController::startBatch, 10);
+                LinearLayout actions = UiKit.line(this);
+                UiKit.addAction(this, actions, "Import", this::pickDocuments);
+                UiKit.addAction(this, actions, "Edit", this::openEditor);
+                if (frames.size() > 1) UiKit.addAction(this, actions, "Compare", this::showCompare);
+                LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(-1, -2);
+                actionParams.topMargin = UiKit.dp(this, 8);
+                sidebar.addView(actions, actionParams);
+                split.addView(sidebar, new LinearLayout.LayoutParams(0, -1, 1f));
+                root.addView(split, new LinearLayout.LayoutParams(-1, 0, 1));
+                setCustomizationVisible(customizeOpen);
+                selectFrame(Math.max(0, Math.min(selected, frames.size() - 1)));
+                return;
+            }
+
+            root.addView(imageCard, new LinearLayout.LayoutParams(-1, 0, 1));
+            root.addView(labels);
+            root.addView(controls);
             int drawerHeight = Math.min(UiKit.dp(this, 234),
                     Math.max(UiKit.dp(this, 120), getResources().getDisplayMetrics().heightPixels / 3));
             root.addView(customization, new LinearLayout.LayoutParams(-1, drawerHeight));
@@ -767,13 +810,19 @@ public final class MainActivity extends ComponentActivity {
         int generation = pageGeneration;
         ProjectSession.PreviewBundle cached = session.cachedPreview(previewFile);
         if (cached != null) {
+            timelinePhoto.setAlpha(1f);
             timelinePhoto.setPhoto(cached.preview(), cached.backdrop(), frame.pose(), alignment);
         } else {
-            session.loadPreviewAsync(previewFile,
+            // Visually signal that the new frame is decoding so a previous frame never masquerades as the new date.
+            timelinePhoto.setAlpha(0.45f);
+            session.loadPreviewAsync(snapshot, frame,
                     () -> !isDestroyed() && pageGeneration == generation && token == frameLoadToken,
                     bundle -> {
+                        timelinePhoto.setAlpha(1f);
                         if (bundle != null) {
                             timelinePhoto.setPhoto(bundle.preview(), bundle.backdrop(), frame.pose(), alignment);
+                        } else {
+                            timelinePhoto.setPhoto(null, null, frame.pose(), alignment);
                         }
                     });
         }
@@ -1025,14 +1074,13 @@ public final class MainActivity extends ComponentActivity {
 
     void openFrameBaseplate(ProjectStore.Frame frame, String returnScreen) {
         if (frame.pose() != null && (frame.pose().anchors() != null || !PhotoEngine.usesHermes(this))) {
-            settingsController.previewBaseplate(frame, null, returnScreen);
+            settingsController.previewBaseplate(frame, null, null, returnScreen);
         } else {
             File source = snapshot.originalFile(frame);
             chooseFace(source, null, true,
                     live -> live.returnToScreen(returnScreen),
-                    (live, selectedPose) -> live.settingsController().previewBaseplate(null,
-                            new ProjectStore.Candidate(source, "", frame.day(), frame.digest(),
-                                    selectedPose, false, false), returnScreen));
+                    (live, selectedPose) -> live.settingsController().previewBaseplate(frame, selectedPose,
+                            null, returnScreen));
         }
     }
 
@@ -1190,6 +1238,10 @@ public final class MainActivity extends ComponentActivity {
         int viewToken = renderTokenCounter.incrementAndGet();
         image.setTag(viewToken);
         session.decodePool().execute(() -> {
+            if (pageGeneration != generation || isDestroyed()
+                    || !Integer.valueOf(viewToken).equals(image.getTag())) {
+                return;
+            }
             try {
                 Bitmap bitmap = PhotoEngine.render(file, pose, target, 270, 360, 1100);
                 main.post(() -> {
@@ -1302,6 +1354,7 @@ public final class MainActivity extends ComponentActivity {
 
     private <T> void deliverJobIfAttached(ProjectSession.ActiveJob<T> job) {
         if (isDestroyed() || isFinishing()) return;
+        if (!job.claimDelivery()) return;
         store = session.storeOrNull();
         if (snapshot == null) snapshot = session.cachedSnapshot();
         session.clearActiveJob(job);

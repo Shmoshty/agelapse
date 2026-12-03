@@ -37,6 +37,7 @@ final class AlignmentReviewController {
     private final Runnable confirm;
     private final Function<Candidate, Integer> alternativeCount;
     private final Consumer<Candidate> pickAlternative;
+    private final Consumer<Candidate> chooseFace;
     private final IntConsumer onPositionChanged;
     private final int generation;
     private final PhotoEngine.Pose target;
@@ -44,6 +45,7 @@ final class AlignmentReviewController {
     private TextView frameLabel;
     private Button confirmButton;
     private Button switchShotButton;
+    private Button chooseFaceButton;
     private int position;
     private boolean loading;
 
@@ -51,6 +53,16 @@ final class AlignmentReviewController {
                               String backLabel, String confirmLabel, Runnable confirm,
                               Function<Candidate, Integer> alternativeCount,
                               Consumer<Candidate> pickAlternative,
+                              IntConsumer onPositionChanged) {
+        this(host, candidates, back, backLabel, confirmLabel, confirm,
+                alternativeCount, pickAlternative, null, onPositionChanged);
+    }
+
+    AlignmentReviewController(MainActivity host, List<Candidate> candidates, Runnable back,
+                              String backLabel, String confirmLabel, Runnable confirm,
+                              Function<Candidate, Integer> alternativeCount,
+                              Consumer<Candidate> pickAlternative,
+                              Consumer<Candidate> chooseFace,
                               IntConsumer onPositionChanged) {
         this.host = host;
         this.candidates = candidates;
@@ -60,6 +72,7 @@ final class AlignmentReviewController {
         this.confirm = confirm;
         this.alternativeCount = alternativeCount;
         this.pickAlternative = pickAlternative;
+        this.chooseFace = chooseFace;
         this.onPositionChanged = onPositionChanged;
         this.generation = host.pageGeneration();
         this.target = host.snapshot().alignment();
@@ -83,30 +96,49 @@ final class AlignmentReviewController {
         }
         candidateImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
         stage.addView(candidateImage, new FrameLayout.LayoutParams(-1, -1));
-        root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout controlsHost = UiKit.isCompactLandscape(host) ? UiKit.column(host) : root;
+        if (!UiKit.isCompactLandscape(host)) {
+            root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        }
         if (reference != null) {
-            addOpacityControls(root, candidateImage);
+            addOpacityControls(controlsHost, candidateImage);
         } else {
-            UiKit.paddedText(host, root, "No baseplate yet. This is the crop that will be saved.");
+            UiKit.paddedText(host, controlsHost, "No baseplate yet. This is the crop that will be saved.");
         }
 
         frameLabel = UiKit.text(host, "", 14, UiKit.INK);
         frameLabel.setPadding(0, UiKit.dp(host, 8), 0, UiKit.dp(host, 4));
-        root.addView(frameLabel);
+        controlsHost.addView(frameLabel);
         int clampedInitial = Math.max(0, Math.min(initialPosition, candidates.size() - 1));
         if (candidates.size() > 1) {
             SeekBar photos = UiKit.slider(host, candidates.size() - 1, "Choose a photo to preview",
                     false, this::select);
             photos.setProgress(clampedInitial);
-            root.addView(photos, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 44)));
+            controlsHost.addView(photos, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 44)));
         }
         if (alternativeCount != null && pickAlternative != null) {
-            switchShotButton = UiKit.addButton(host, root, "Compare batch photos", false,
+            switchShotButton = UiKit.addButton(host, controlsHost, "Compare batch photos", false,
                     () -> pickAlternative.accept(candidates.get(position)), 6);
             switchShotButton.setVisibility(View.GONE);
         }
-        confirmButton = UiKit.addButton(host, root, confirmLabel, true, confirm, 8);
-        UiKit.addButton(host, root, backLabel, false, back, 8);
+        if (chooseFace != null) {
+            chooseFaceButton = UiKit.addButton(host, controlsHost, "Choose face", false,
+                    () -> chooseFace.accept(candidates.get(position)), 6);
+        }
+        confirmButton = UiKit.addButton(host, controlsHost, confirmLabel, true, confirm, 8);
+        UiKit.addButton(host, controlsHost, backLabel, false, back, 8);
+
+        if (UiKit.isCompactLandscape(host)) {
+            LinearLayout split = UiKit.line(host);
+            split.setBaselineAligned(false);
+            split.addView(stage, new LinearLayout.LayoutParams(0, -1, 1.3f));
+            controlsHost.setPadding(UiKit.dp(host, 12), 0, 0, 0);
+            android.widget.ScrollView scroll = new android.widget.ScrollView(host);
+            scroll.addView(controlsHost);
+            split.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1f));
+            root.addView(split, new LinearLayout.LayoutParams(-1, 0, 1));
+        }
         select(clampedInitial);
     }
 
@@ -148,6 +180,9 @@ final class AlignmentReviewController {
             } else {
                 switchShotButton.setVisibility(View.GONE);
             }
+        }
+        if (chooseFaceButton != null) {
+            chooseFaceButton.setText(current.pose() == null ? "Choose face" : "Change face");
         }
         confirmButton.setEnabled(false);
         if (!loading) load();

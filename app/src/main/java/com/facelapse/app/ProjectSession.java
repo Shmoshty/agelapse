@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -39,6 +40,7 @@ final class ProjectSession {
         final String title;
         final boolean cancellable;
         final AtomicBoolean cancelFlag;
+        final AtomicBoolean delivered = new AtomicBoolean(false);
         volatile String status;
         volatile boolean finished;
         volatile T result;
@@ -64,6 +66,11 @@ final class ProjectSession {
         boolean requestCancel() {
             return cancelFlag != null && cancelFlag.compareAndSet(false, true);
         }
+
+        /** Claims delivery exactly once so rotation reattach and main-thread post can never double-fire. */
+        boolean claimDelivery() {
+            return delivered.compareAndSet(false, true);
+        }
     }
 
     /** Camera batch state retained across configuration changes. */
@@ -75,6 +82,7 @@ final class ProjectSession {
         PhotoEngine.Choice reviewingChoice;
         LocalDate conflictDay;
         String lastCue;
+        boolean useBackCamera;
         boolean savedGalleryRequested;
         boolean savedGallerySaved;
     }
@@ -110,12 +118,15 @@ final class ProjectSession {
     static final class BaseplateState {
         File stage;
         ProjectStore.Frame previewFrame;
+        PhotoEngine.Pose overridePose;
         ProjectStore.Candidate previewCandidate;
         String returnScreen = "settings";
     }
 
     /** Export flow state retained across configuration changes. */
     static final class ExportState {
+        LocalDate selectedFrom;
+        LocalDate selectedThrough;
         ExportController.Spec pendingSpec;
         File renderedRetryFile;
     }
@@ -152,7 +163,10 @@ final class ProjectSession {
     private final LruCache<String, PreviewBundle> previewCache;
     private final LruCache<String, Bitmap> editorThumbCache;
     private final LruCache<String, List<PhotoEngine.DetectedFace>> detectionCache = new LruCache<>(64);
-    private final ConcurrentHashMap<String, CompletableFuture<PreviewBundle>> inflightDecodes = new ConcurrentHashMap<>();
+    // Keep foreground active decodes separate from low-priority prefetch so active scrubbing never stalls.
+    private final ConcurrentHashMap<String, CompletableFuture<PreviewBundle>> inflightActive = new ConcurrentHashMap<>();
+    private final Set<String> inflightPrefetch = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final AtomicInteger prefetchGeneration = new AtomicInteger();
     private final Set<String> activeStages = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final AtomicBoolean cacheCleaned = new AtomicBoolean(false);
 
@@ -339,11 +353,33 @@ final class ProjectSession {
         });
     }
 
-    private PreviewBundle decodeAndCache(File previewFile) {
+    private PreviewBundle decodeAndCache(File previewFile, File fallbackOriginal,
+                                         PhotoEngine.Pose pose, PhotoEngine.Pose target) {
         String key = previewFile.getName();
         PreviewBundle cached = previewCache.get(key);
         if (cached != null) return cached;
-        Bitmap decoded = BitmapFactory.decodeFile(previewFile.getAbsolutePath());
+        Bitmap decoded = previewFile.isFile() ? BitmapFactory.decodeFile(previewFile.getAbsolutePath()) : null;
+        if (decoded == null && fallbackOriginal != null && fallbackOriginal.isFile()) {
+            // Lazy recovery if a cached preview JPEG is missing while the original photo is still intact.
+            try {
+                decoded = PhotoEngine.render(fallbackOriginal, pose, target,
+                        PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT, 2000);
+                File parent = previewFile.getParentFile();
+                if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
+                    File tmp = new File(parent, previewFile.getName() + ".regen");
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                        if (decoded.compress(Bitmap.CompressFormat.JPEG, 91, out)) {
+                            out.flush();
+                            tmp.renameTo(previewFile);
+                        }
+                    } catch (Exception ignored) {
+                        tmp.delete();
+                    }
+                }
+            } catch (Exception ignored) {
+                decoded = null;
+            }
+        }
         if (decoded == null) return null;
         Bitmap backdrop = PhotoBackdrop.create(decoded, null, decoded.getWidth(), decoded.getHeight());
         PreviewBundle bundle = new PreviewBundle(decoded, backdrop);
@@ -351,30 +387,33 @@ final class ProjectSession {
         return bundle;
     }
 
-    void loadPreviewAsync(File previewFile, Consumer<PreviewBundle> callback) {
-        loadPreviewAsync(previewFile, () -> true, callback);
+    void loadPreviewAsync(File previewFile, BooleanSupplier stillRelevant, Consumer<PreviewBundle> callback) {
+        loadPreviewAsync(previewFile, null, null, null, stillRelevant, callback);
     }
 
-    void loadPreviewAsync(File previewFile, BooleanSupplier stillRelevant, Consumer<PreviewBundle> callback) {
+    void loadPreviewAsync(ProjectStore.Snapshot snapshot, ProjectStore.Frame frame,
+                          BooleanSupplier stillRelevant, Consumer<PreviewBundle> callback) {
+        loadPreviewAsync(snapshot.previewFile(frame), snapshot.originalFile(frame),
+                frame.pose(), snapshot.alignment(), stillRelevant, callback);
+    }
+
+    void loadPreviewAsync(File previewFile, File fallbackOriginal, PhotoEngine.Pose pose, PhotoEngine.Pose target,
+                          BooleanSupplier stillRelevant, Consumer<PreviewBundle> callback) {
         String key = previewFile.getName();
         PreviewBundle cached = previewCache.get(key);
         if (cached != null) {
             callback.accept(cached);
             return;
         }
-        CompletableFuture<PreviewBundle> future = inflightDecodes.computeIfAbsent(key, k -> {
+        CompletableFuture<PreviewBundle> future = inflightActive.computeIfAbsent(key, k -> {
             CompletableFuture<PreviewBundle> created = new CompletableFuture<>();
             activeDecodePool.execute(() -> {
                 try {
-                    if (!stillRelevant.getAsBoolean() && created.getNumberOfDependents() <= 1) {
-                        created.complete(null);
-                        return;
-                    }
-                    created.complete(decodeAndCache(previewFile));
+                    created.complete(decodeAndCache(previewFile, fallbackOriginal, pose, target));
                 } catch (Throwable error) {
                     created.complete(null);
                 } finally {
-                    inflightDecodes.remove(k, created);
+                    inflightActive.remove(k, created);
                 }
             });
             return created;
@@ -386,25 +425,29 @@ final class ProjectSession {
 
     void prefetch(ProjectStore.Snapshot snapshot, List<ProjectStore.Frame> frames, int startIndex, int count) {
         if (frames.isEmpty() || count <= 0) return;
+        int gen = prefetchGeneration.incrementAndGet();
         int total = frames.size();
         int limit = Math.min(count, total);
         for (int offset = 1; offset <= limit; offset++) {
             int index = (startIndex + offset) % total;
-            File file = snapshot.previewFile(frames.get(index));
+            ProjectStore.Frame frame = frames.get(index);
+            File file = snapshot.previewFile(frame);
             String key = file.getName();
-            if (previewCache.get(key) != null || inflightDecodes.containsKey(key)) continue;
-            inflightDecodes.computeIfAbsent(key, k -> {
-                CompletableFuture<PreviewBundle> created = new CompletableFuture<>();
-                prefetchPool.execute(() -> {
-                    try {
-                        created.complete(decodeAndCache(file));
-                    } catch (Throwable error) {
-                        created.complete(null);
-                    } finally {
-                        inflightDecodes.remove(k, created);
-                    }
-                });
-                return created;
+            if (previewCache.get(key) != null || inflightActive.containsKey(key) || !inflightPrefetch.add(key)) {
+                continue;
+            }
+            File original = snapshot.originalFile(frame);
+            PhotoEngine.Pose pose = frame.pose();
+            PhotoEngine.Pose alignment = snapshot.alignment();
+            prefetchPool.execute(() -> {
+                try {
+                    if (prefetchGeneration.get() != gen || previewCache.get(key) != null) return;
+                    decodeAndCache(file, original, pose, alignment);
+                } catch (Throwable ignored) {
+                    // Best-effort speculative prefetch.
+                } finally {
+                    inflightPrefetch.remove(key);
+                }
             });
         }
     }

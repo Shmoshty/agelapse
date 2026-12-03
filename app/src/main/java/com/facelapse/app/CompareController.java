@@ -46,13 +46,9 @@ final class CompareController {
         LinearLayout.LayoutParams overlayParams = new LinearLayout.LayoutParams(0, UiKit.dp(host, 46), 1);
         overlayParams.leftMargin = UiKit.dp(host, 8);
         modes.addView(overlay, overlayParams);
-        root.addView(modes);
 
         stage.setBackground(UiKit.background(host, UiKit.PANEL, 20, UiKit.BORDER));
         stage.setClipToOutline(true);
-        LinearLayout.LayoutParams stageParams = new LinearLayout.LayoutParams(-1, 0, 1);
-        stageParams.topMargin = UiKit.dp(host, 8);
-        root.addView(stage, stageParams);
 
         overlayControls = UiKit.line(host);
         overlayControls.setGravity(Gravity.CENTER_VERTICAL);
@@ -65,9 +61,30 @@ final class CompareController {
         });
         alpha.setProgress(opacity);
         overlayControls.addView(alpha, new LinearLayout.LayoutParams(0, UiKit.dp(host, 46), 1));
-        root.addView(overlayControls);
-        root.addView(first.controls());
-        root.addView(second.controls());
+
+        if (UiKit.isCompactLandscape(host)) {
+            LinearLayout split = UiKit.line(host);
+            split.setBaselineAligned(false);
+            split.addView(stage, new LinearLayout.LayoutParams(0, -1, 1.3f));
+            LinearLayout sidebar = UiKit.column(host);
+            sidebar.setPadding(UiKit.dp(host, 12), 0, 0, 0);
+            sidebar.addView(modes);
+            sidebar.addView(overlayControls);
+            sidebar.addView(first.controls());
+            sidebar.addView(second.controls());
+            android.widget.ScrollView scroll = new android.widget.ScrollView(host);
+            scroll.addView(sidebar);
+            split.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1f));
+            root.addView(split, new LinearLayout.LayoutParams(-1, 0, 1));
+        } else {
+            root.addView(modes);
+            LinearLayout.LayoutParams stageParams = new LinearLayout.LayoutParams(-1, 0, 1);
+            stageParams.topMargin = UiKit.dp(host, 8);
+            root.addView(stage, stageParams);
+            root.addView(overlayControls);
+            root.addView(first.controls());
+            root.addView(second.controls());
+        }
 
         first.select(initialSelected == 0 ? frames.size() - 1 : 0);
         second.select(initialSelected);
@@ -156,7 +173,7 @@ final class CompareController {
             next.setEnabled(position + 1 < frames.size());
             slider.setProgress(position);
             int token = ++request;
-            host.session().loadPreviewAsync(host.snapshot().previewFile(frame),
+            host.session().loadPreviewAsync(host.snapshot(), frame,
                     () -> !host.isDestroyed() && host.pageGeneration() == generation && token == request,
                     bundle -> {
                         Bitmap bitmap = bundle == null ? null : bundle.preview();

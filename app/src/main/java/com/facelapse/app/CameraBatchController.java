@@ -61,6 +61,7 @@ final class CameraBatchController {
     private ImageCapture camera;
     private ImageButton shutter;
     private Button finish;
+    private Button switchLensButton;
     private TextView photoCount;
     private ImageView batchThumb;
     private View shutterFlash;
@@ -153,15 +154,26 @@ final class CameraBatchController {
             overlayParams.setMargins(0, UiKit.dp(host, 12), UiKit.dp(host, 12), 0);
             viewfinder.addView(overlay, overlayParams);
         }
+        switchLensButton = UiKit.button(host, state.useBackCamera ? "Front" : "Back", false, () -> {
+            if (shooting) return;
+            state.useBackCamera = !state.useBackCamera;
+            switchLensButton.setText(state.useBackCamera ? "Front" : "Back");
+            bindCamera(preview, guide);
+        });
+        switchLensButton.setContentDescription("Switch camera");
+        switchLensButton.setVisibility(View.GONE);
+        FrameLayout.LayoutParams lensParams = new FrameLayout.LayoutParams(-2, UiKit.dp(host, 40),
+                Gravity.TOP | Gravity.START);
+        lensParams.setMargins(UiKit.dp(host, 12), UiKit.dp(host, 12), 0, 0);
+        viewfinder.addView(switchLensButton, lensParams);
+
         stage.addView(viewfinder, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
 
         TextView hint = UiKit.text(host,
                 cue == null ? "Match your eyes to the guide and look straight ahead." : cue,
                 15, cue == null ? UiKit.MUTED : UiKit.ACCENT);
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0, UiKit.dp(host, 10), 0, 0);
-        root.addView(hint);
 
         LinearLayout controls = UiKit.line(host);
         controls.setGravity(Gravity.CENTER_VERTICAL);
@@ -188,8 +200,25 @@ final class CameraBatchController {
         controls.addView(new View(host), new LinearLayout.LayoutParams(UiKit.dp(host, 52), 1));
         LinearLayout.LayoutParams captureParams = new LinearLayout.LayoutParams(-1, -2);
         captureParams.topMargin = UiKit.dp(host, 10);
-        root.addView(controls, captureParams);
-        finish = UiKit.addButton(host, root, "Finish batch", true, () -> chooseBatchWinner(false), 10);
+
+        if (UiKit.isCompactLandscape(host)) {
+            LinearLayout split = UiKit.line(host);
+            split.setBaselineAligned(false);
+            split.addView(stage, new LinearLayout.LayoutParams(0, -1, 1.3f));
+            LinearLayout sidebar = UiKit.column(host);
+            sidebar.setGravity(Gravity.CENTER_VERTICAL);
+            sidebar.setPadding(UiKit.dp(host, 12), 0, 0, 0);
+            sidebar.addView(hint);
+            sidebar.addView(controls, captureParams);
+            finish = UiKit.addButton(host, sidebar, "Finish batch", true, () -> chooseBatchWinner(false), 12);
+            split.addView(sidebar, new LinearLayout.LayoutParams(0, -1, 1f));
+            root.addView(split, new LinearLayout.LayoutParams(-1, 0, 1));
+        } else {
+            root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+            root.addView(hint);
+            root.addView(controls, captureParams);
+            finish = UiKit.addButton(host, root, "Finish batch", true, () -> chooseBatchWinner(false), 10);
+        }
         finish.setEnabled(!state.files.isEmpty());
         preview.post(() -> bindCamera(preview, guide));
     }
@@ -213,7 +242,16 @@ final class CameraBatchController {
                         .setResolutionSelector(ratioSelector)
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                         .build();
-                boolean useFront = cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA);
+                boolean hasFront = cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA);
+                boolean hasBack = cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA);
+                if (switchLensButton != null) {
+                    switchLensButton.setVisibility(hasFront && hasBack ? View.VISIBLE : View.GONE);
+                }
+                boolean useFront = hasFront && (!state.useBackCamera || !hasBack);
+                state.useBackCamera = !useFront;
+                if (switchLensButton != null) {
+                    switchLensButton.setText(useFront ? "Back" : "Front");
+                }
                 CameraSelector selector = useFront
                         ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
                 guide.setMirrored(useFront);
@@ -325,13 +363,13 @@ final class CameraBatchController {
             try (PhotoEngine.Detector detector = PhotoEngine.detector(appContext)) {
                 for (File file : submitted) {
                     if (cancelled.getAsBoolean()) throw new CancellationException("Cancelled");
-                    PhotoEngine.Pose pose;
+                    PhotoEngine.Detection detection;
                     try {
-                        pose = PhotoEngine.analyze(file, detector);
-                    } catch (IOException unreadableShot) {
+                        detection = PhotoEngine.detect(file, detector);
+                    } catch (IOException | RuntimeException unreadableShot) {
                         continue;
                     }
-                    ranked.add(PhotoEngine.score(file, pose, reference, target));
+                    ranked.add(PhotoEngine.score(file, detection.baselinePose(), reference, target, detection.fallback()));
                 }
             }
             ranked.sort(PhotoEngine.bestFirst(PhotoEngine.Choice::score));

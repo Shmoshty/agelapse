@@ -196,5 +196,11 @@ final class UiKit {
         root.addView(header, new LinearLayout.LayoutParams(-1, -2));
     }
 
+    static boolean isCompactLandscape(Context context) {
+        android.content.res.Configuration cfg = context.getResources().getConfiguration();
+        return cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                && cfg.screenHeightDp < 540;
+    }
+
     private UiKit() {}
 }

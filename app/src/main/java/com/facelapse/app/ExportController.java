@@ -58,10 +58,15 @@ final class ExportController {
         if (available.isEmpty()) return;
         UiKit.bar(host, root, "Export video", host::showTimeline, null, null, null);
         LinearLayout settings = UiKit.card(host);
-        LocalDate[] dates = {
-                available.stream().map(ProjectStore.Frame::day).min(LocalDate::compareTo).orElseThrow(),
-                available.stream().map(ProjectStore.Frame::day).max(LocalDate::compareTo).orElseThrow()
-        };
+        LocalDate minDay = available.stream().map(ProjectStore.Frame::day).min(LocalDate::compareTo).orElseThrow();
+        LocalDate maxDay = available.stream().map(ProjectStore.Frame::day).max(LocalDate::compareTo).orElseThrow();
+        LocalDate initialFrom = state.selectedFrom != null && !state.selectedFrom.isBefore(minDay)
+                && !state.selectedFrom.isAfter(maxDay) ? state.selectedFrom : minDay;
+        LocalDate initialThrough = state.selectedThrough != null && !state.selectedThrough.isBefore(minDay)
+                && !state.selectedThrough.isAfter(maxDay) ? state.selectedThrough : maxDay;
+        LocalDate[] dates = {initialFrom, initialThrough};
+        state.selectedFrom = dates[0];
+        state.selectedThrough = dates[1];
         boolean hasDated = available.stream().anyMatch(f -> !ProjectDay.isOrdered(f.day()));
         boolean hasUndated = available.stream().anyMatch(f -> ProjectDay.isOrdered(f.day()));
         UiKit.paddedText(host, settings, !hasDated ? "Frame range"
@@ -85,11 +90,13 @@ final class ExportController {
         Button to = UiKit.button(host, host.getString(R.string.export_through, UiKit.dayLabel(dates[1])), false, () -> {});
         from.setOnClickListener(view -> host.pickTimelineDay(dates[0], day -> {
             dates[0] = day;
+            state.selectedFrom = day;
             from.setText(host.getString(R.string.export_from, UiKit.dayLabel(day)));
             updateSummary.run();
         }));
         to.setOnClickListener(view -> host.pickTimelineDay(dates[1], day -> {
             dates[1] = day;
+            state.selectedThrough = day;
             to.setText(host.getString(R.string.export_through, UiKit.dayLabel(day)));
             updateSummary.run();
         }));

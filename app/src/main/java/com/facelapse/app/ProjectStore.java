@@ -63,9 +63,14 @@ final class ProjectStore {
 
     record Frame(LocalDate day, String id, String digest, PhotoEngine.Pose pose) {}
     record Candidate(File file, String name, LocalDate day, String digest, PhotoEngine.Pose pose,
-                     boolean dateOnly, boolean shifted) {
+                     boolean dateOnly, boolean shifted, String fallback) {
+        Candidate(File file, String name, LocalDate day, String digest, PhotoEngine.Pose pose,
+                  boolean dateOnly, boolean shifted) {
+            this(file, name, day, digest, pose, dateOnly, shifted, null);
+        }
+
         Candidate withPose(PhotoEngine.Pose selected) {
-            return new Candidate(file, name, day, digest, selected, dateOnly, shifted);
+            return new Candidate(file, name, day, digest, selected, dateOnly, shifted, null);
         }
     }
     record Selection(Candidate photo, LocalDate day) {}
@@ -95,6 +100,8 @@ final class ProjectStore {
     private record UndoState(List<Frame> frames, Frame reference, boolean framed,
                              List<String> customOrder, String label) {}
     private record CaptureDate(LocalDate day, boolean dateOnly, boolean shifted) {}
+    private record LoadedIndex(TreeMap<LocalDate, Frame> frames, Frame reference, boolean framed,
+                               TimelineFraming legacyFraming, int dayStart, List<String> customOrder) {}
 
     private static final Pattern ORDERED = Pattern.compile("^undated-([0-9]{1,6})(?:[._-].*)$");
     private static final Pattern ARCHIVE_TIME = Pattern.compile("^capture-([0-9]{8}T[0-9]{6})(?:[._-].*)$");
@@ -106,6 +113,7 @@ final class ProjectStore {
     private final File originals;
     private final File previews;
     private final File indexFile;
+    private final File indexPrevFile;
     private final File indexBackupFile;
     private final PreviewWriter previewWriter;
     private final TreeMap<LocalDate, Frame> frames = new TreeMap<>();
@@ -140,33 +148,95 @@ final class ProjectStore {
         previews = directory(files, "previews");
         drafts = directory(files, "drafts");
         indexFile = new File(files, "timeline.json");
+        indexPrevFile = new File(files, "timeline.json.prev");
         indexBackupFile = new File(files, "timeline.json.bak");
 
         if (loadExisting) {
-            if (indexBackupFile.exists()) {
-                Files.move(indexBackupFile.toPath(), indexFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            }
-            if (indexFile.exists()) {
-                JSONObject json = new JSONObject(new String(Files.readAllBytes(indexFile.toPath()), StandardCharsets.UTF_8));
-                JSONArray days = json.getJSONArray("frames");
-                for (int i = 0; i < days.length(); i++) {
-                    Frame frame = readFrame(days.getJSONObject(i));
-                    frames.put(frame.day(), frame);
-                }
-                JSONObject savedReference = json.optJSONObject("reference");
-                if (savedReference != null) reference = readFrame(savedReference);
-                framed = json.optBoolean("framed", false);
-                legacyTimelineFraming = TimelineFraming.fromJson(json.optJSONObject("timelineFraming"));
-                dayStart = Math.max(0, Math.min(1439, json.optInt("dayStart", ProjectDay.DEFAULT_START)));
-                JSONArray order = json.optJSONArray("customOrder");
-                if (order != null) {
-                    List<String> ids = new ArrayList<>();
-                    for (int i = 0; i < order.length(); i++) ids.add(validateFrameId(order.getString(i)));
-                    customOrder = List.copyOf(ids);
-                }
-            }
-            removeUnusedFiles();
+            loadValidatedIndex();
         }
+    }
+
+    /**
+     * Validates candidate index files before touching any live files on disk. Never treats a missing
+     * index as empty when originals exist, and never deletes unexplained originals during startup.
+     */
+    private void loadValidatedIndex() throws Exception {
+        File[] candidates = {indexFile, indexPrevFile, indexBackupFile};
+        boolean sawAnyIndex = false;
+        Exception primaryError = null;
+        LoadedIndex loaded = null;
+        File loadedFrom = null;
+        for (File candidate : candidates) {
+            if (!candidate.isFile()) continue;
+            sawAnyIndex = true;
+            try {
+                loaded = parseIndexFile(candidate);
+                loadedFrom = candidate;
+                break;
+            } catch (Exception error) {
+                if (primaryError == null) primaryError = error;
+            }
+        }
+        if (loaded != null) {
+            frames.putAll(loaded.frames());
+            reference = loaded.reference();
+            framed = loaded.framed();
+            legacyTimelineFraming = loaded.legacyFraming();
+            dayStart = loaded.dayStart();
+            customOrder = loaded.customOrder();
+            if (loadedFrom != indexFile) {
+                // Repair primary index from validated backup copy without deleting any existing originals.
+                byte[] bytes = Files.readAllBytes(loadedFrom.toPath());
+                writeAtomically(indexFile, stream -> stream.write(bytes));
+            }
+            if (indexBackupFile.isFile() && loadedFrom != indexBackupFile) {
+                indexBackupFile.delete();
+            }
+            return;
+        }
+        if (sawAnyIndex) {
+            throw primaryError != null ? primaryError : new IOException("Timeline index could not be read.");
+        }
+        // No index files exist at all: only treat as empty if no original photos exist on disk.
+        File[] existingOriginals = originals.listFiles(File::isFile);
+        if (existingOriginals != null && existingOriginals.length > 0) {
+            throw new IOException("Timeline index is missing while " + existingOriginals.length
+                    + (existingOriginals.length == 1 ? " original photo is" : " original photos are")
+                    + " still present. Restore a backup to recover your timeline.");
+        }
+    }
+
+    private static LoadedIndex parseIndexFile(File file) throws Exception {
+        JSONObject json = new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+        JSONArray days = json.getJSONArray("frames");
+        TreeMap<LocalDate, Frame> parsedFrames = new TreeMap<>();
+        LinkedHashSet<String> seenIds = new LinkedHashSet<>();
+        for (int i = 0; i < days.length(); i++) {
+            Frame frame = readFrame(days.getJSONObject(i));
+            if (parsedFrames.containsKey(frame.day())) {
+                throw new IOException("Duplicate photo date in timeline index: " + frame.day());
+            }
+            if (!seenIds.add(frame.id())) {
+                throw new IOException("Duplicate photo ID in timeline index: " + frame.id());
+            }
+            parsedFrames.put(frame.day(), frame);
+        }
+        Frame parsedReference = null;
+        JSONObject savedReference = json.optJSONObject("reference");
+        if (savedReference != null) parsedReference = readFrame(savedReference);
+        boolean parsedFramed = json.optBoolean("framed", false)
+                && parsedReference != null && parsedReference.pose() != null;
+        TimelineFraming parsedLegacyFraming = TimelineFraming.fromJson(json.optJSONObject("timelineFraming"));
+        int parsedDayStart = Math.max(0, Math.min(1439, json.optInt("dayStart", ProjectDay.DEFAULT_START)));
+        List<String> parsedOrder = List.of();
+        JSONArray order = json.optJSONArray("customOrder");
+        if (order != null) {
+            List<String> ids = new ArrayList<>();
+            for (int i = 0; i < order.length(); i++) ids.add(validateFrameId(order.getString(i)));
+            parsedOrder = List.copyOf(ids);
+        }
+        return new LoadedIndex(parsedFrames, parsedReference, parsedFramed,
+                parsedLegacyFraming, parsedDayStart, parsedOrder);
     }
 
     static String validateFrameId(String id) throws IOException {
@@ -444,6 +514,50 @@ final class ProjectStore {
         }
     }
 
+    /**
+     * Atomically updates an existing timeline frame's selected face pose AND promotes it to the
+     * active framed baseplate in a single transaction, avoiding detached duplicate copies.
+     */
+    synchronized void setReferenceWithPose(Frame frame, PhotoEngine.Pose newPose,
+                                           Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
+        if (newPose == null) throw new IOException("Choose a photo with one clearly visible face.");
+        Frame current = frames.get(frame.day());
+        if (!frame.equals(current)) throw new IOException("This photo has changed.");
+        TreeMap<LocalDate, Frame> updated = new TreeMap<>(frames);
+        List<String> order = new ArrayList<>(customOrder);
+        Frame replacement = new Frame(frame.day(), UUID.randomUUID().toString(), frame.digest(), newPose);
+        List<File> created = new ArrayList<>();
+        boolean committed = false;
+        try {
+            File targetOriginal = original(replacement);
+            Files.copy(original(frame).toPath(), targetOriginal.toPath());
+            created.add(targetOriginal);
+            updated.put(replacement.day(), replacement);
+            if (!order.isEmpty()) {
+                int slot = order.indexOf(frame.id());
+                if (slot >= 0) order.set(slot, replacement.id());
+            }
+            int count = 0;
+            for (Frame existing : updated.values()) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Baseplate update cancelled.");
+                savePreview(existing, replacement, created);
+                progress.accept(++count);
+            }
+            UndoState previous = captureUndo("Baseplate updated");
+            writeIndex(updated, replacement, true, dayStart, order);
+            frames.clear();
+            frames.putAll(updated);
+            customOrder = List.copyOf(order);
+            reference = replacement;
+            framed = true;
+            undo = previous;
+            committed = true;
+        } finally {
+            if (committed) removeUnusedFiles();
+            else deleteCreated(created);
+        }
+    }
+
     private void savePreview(Frame frame, Frame baseplate) throws IOException {
         savePreview(frame, baseplate, null);
     }
@@ -669,6 +783,15 @@ final class ProjectStore {
                 .put("dayStart", newStart).put("customOrder", new JSONArray(order));
         if (newReference != null) json.put("reference", writeFrame(newReference));
         byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
+        // Preserve the previous validated index copy so local corruption can recover automatically.
+        if (indexFile.isFile()) {
+            try {
+                byte[] previous = Files.readAllBytes(indexFile.toPath());
+                writeAtomically(indexPrevFile, stream -> stream.write(previous));
+            } catch (IOException ignored) {
+                // Best-effort previous-index snapshot.
+            }
+        }
         writeAtomically(indexFile, stream -> stream.write(bytes));
         if (indexBackupFile.exists()) indexBackupFile.delete();
     }
@@ -877,9 +1000,10 @@ final class ProjectStore {
                 }
             }
             CaptureDate date = captureDate(output, name, fallback, dayStart);
-            Candidate photo = candidate(output, name, date.day(), PhotoEngine.analyze(output, detector));
+            PhotoEngine.Detection detection = PhotoEngine.detect(output, detector);
+            Candidate photo = candidate(output, name, date.day(), detection.baselinePose());
             return new Candidate(photo.file(), photo.name(), photo.day(), photo.digest(), photo.pose(),
-                    date.dateOnly(), date.shifted());
+                    date.dateOnly(), date.shifted(), detection.fallback());
         } catch (Exception error) {
             output.delete();
             throw error;

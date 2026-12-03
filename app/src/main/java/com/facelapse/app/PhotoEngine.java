@@ -33,7 +33,7 @@ final class PhotoEngine {
     static final float MIN_HERMES_COVERAGE = 0.90f;
     static final float MIN_HERMES_OPENNESS = 0.30f;
     static final float MIN_HERMES_SHARPNESS = 2.2f;
-    private static final int SHARPNESS_ROI_WIDTH = 96;
+    private static final int SHARPNESS_ROI_WIDTH = 160;
 
     record Pose(float leftX, float leftY, float rightX, float rightY, float yaw, float pitch,
                 float openness, float sharpness, float widthOverHeight, List<Float> anchors) {
@@ -300,11 +300,20 @@ final class PhotoEngine {
     }
 
     static Choice score(File file, Pose pose, Pose reference) {
-        return score(file, pose, reference, null);
+        return score(file, pose, reference, null, null);
     }
 
     static Choice score(File file, Pose pose, Pose reference, Pose target) {
-        if (pose == null) return new Choice(file, null, "Get one face clearly in the frame.", -1000);
+        return score(file, pose, reference, target, null);
+    }
+
+    static Choice score(File file, Pose pose, Pose reference, Pose target, String detectionFallback) {
+        if (pose == null) {
+            String cue = "multiple_faces".equals(detectionFallback)
+                    ? "Multiple faces found — tap Choose face."
+                    : "Get one face clearly in the frame.";
+            return new Choice(file, null, cue, -1000);
+        }
 
         float coverage = cropCoverage(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT);
         // Adapt the blink gate to the user's own baseplate eye openness so naturally narrower eyes aren't over-flagged.
@@ -324,7 +333,8 @@ final class PhotoEngine {
             double openBaseline = Math.min(0.65, reference.openness() > 0f ? reference.openness() * 0.9 : 0.65);
             double opennessPenalty = Math.max(0.0, openBaseline - pose.openness()) * 0.12;
             double sharpnessPenalty = Math.max(0.0, 5.0 - pose.sharpness()) * 0.015;
-            double score = 1.0 - residual - coveragePenalty - opennessPenalty - sharpnessPenalty;
+            double sharpnessTieBreaker = Math.max(0.0, Math.min(1.0, (pose.sharpness() - 5.0) / 10.0)) * 0.004;
+            double score = 1.0 - residual - coveragePenalty - opennessPenalty - sharpnessPenalty + sharpnessTieBreaker;
             return new Choice(file, pose, cue, cue == null ? score : score - 1.0, true, false, false);
         }
 
@@ -365,9 +375,11 @@ final class PhotoEngine {
 
     private static String hermesQualityCue(double residual, float turn, float tilt,
                                            float coverage, float openness, float minOpenness, float sharpness) {
-        if (!Double.isFinite(residual) || residual > MAX_HERMES_RESIDUAL
-                || turn > MAX_HEAD_TURN_DEG || tilt > MAX_HEAD_TILT_DEG) {
+        if (turn > MAX_HEAD_TURN_DEG || tilt > MAX_HEAD_TILT_DEG) {
             return "Look straight toward the reference.";
+        }
+        if (!Double.isFinite(residual) || residual > MAX_HERMES_RESIDUAL) {
+            return "Expression or framing differs from reference.";
         }
         if (coverage < MIN_HERMES_COVERAGE) return "Leave a little more room around your face.";
         if (openness < minOpenness) return "Try another shot with your eyes open.";

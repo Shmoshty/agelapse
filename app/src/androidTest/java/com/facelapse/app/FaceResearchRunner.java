@@ -97,6 +97,32 @@ public final class FaceResearchRunner extends Instrumentation {
             store.undoLastChange();
             if (store.snapshot().frames().size() != 2) throw new IOException("Undo after delete failed");
 
+            // Verify atomic setReferenceWithPose updates frame & baseplate together
+            PhotoEngine.Pose upgraded = new PhotoEngine.Pose(0.36f, 0.41f, 0.64f, 0.41f, 0, 0, 0.9f, 10f, 0.75f, null);
+            store.setReferenceWithPose(store.snapshot().frames().get(0), upgraded, c -> {}, () -> false);
+            if (!store.snapshot().framed() || !upgraded.equals(store.snapshot().frames().get(0).pose())) {
+                throw new IOException("Atomic baseplate pose upgrade failed");
+            }
+            store.undoLastChange();
+
+            // Verify missing index with existing originals refuses to delete originals on Android
+            File missingIdxDir = new File(work, "missing-idx");
+            ProjectStore missingIdxStore = new ProjectStore(missingIdxDir);
+            missingIdxStore.save(List.of(new ProjectStore.Selection(
+                    ProjectStore.candidate(sample1, "m1.jpg", d1, pose), d1)), c -> {});
+            File precious = missingIdxStore.snapshot().originalFile(missingIdxStore.snapshot().frames().get(0));
+            new File(missingIdxDir, "timeline.json").delete();
+            new File(missingIdxDir, "timeline.json.prev").delete();
+            boolean rejected = false;
+            try {
+                new ProjectStore(missingIdxDir);
+            } catch (IOException expected) {
+                rejected = true;
+            }
+            if (!rejected || !precious.isFile()) {
+                throw new IOException("Missing index check failed to preserve originals");
+            }
+
             // Verify backup ZIP export + restore round-trip on Android
             File backupZip = new File(work, "backup.zip");
             try (var out = Files.newOutputStream(backupZip.toPath())) {

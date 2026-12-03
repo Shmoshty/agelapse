@@ -149,7 +149,7 @@ final class ImportController {
             List<ProjectStore.Candidate> group = entry.getValue();
             Map<ProjectStore.Candidate, PhotoEngine.Choice> scores = new HashMap<>();
             for (ProjectStore.Candidate photo : group) {
-                scores.put(photo, PhotoEngine.score(photo.file(), photo.pose(), reference, alignmentTarget));
+                scores.put(photo, PhotoEngine.score(photo.file(), photo.pose(), reference, alignmentTarget, photo.fallback()));
             }
             group.sort(PhotoEngine.bestFirst(photo -> scores.get(photo).score()));
             alternativesByGroup.put(day, group);
@@ -211,9 +211,9 @@ final class ImportController {
             }
             boolean needsReview = day == null
                     || occupied(day)
+                    || (photo.pose() == null && !ProjectDay.isOrdered(day))
                     || (!state.acceptRemainingPicks && (state.closeWinners.contains(day)
-                            || state.qualityFlagged.contains(day)
-                            || (photo.pose() == null && !ProjectDay.isOrdered(day))));
+                            || state.qualityFlagged.contains(day)));
             if (needsReview) {
                 state.reviewing = photo;
                 state.reviewDate = day;
@@ -253,7 +253,7 @@ final class ImportController {
         boolean qualityWarning = state.qualityFlagged.contains(reviewing.day());
         PhotoEngine.Pose reference = host.snapshot().reference() == null ? null : host.snapshot().reference().pose();
         PhotoEngine.Choice evaluated = PhotoEngine.score(reviewing.file(), reviewing.pose(),
-                reference, host.snapshot().alignment());
+                reference, host.snapshot().alignment(), reviewing.fallback());
 
         String heading = reviewDate == null ? "Choose a date"
                 : conflict ? "Review duplicate date"
@@ -267,7 +267,9 @@ final class ImportController {
                 : closeWinner ? (evaluated.cue() != null ? evaluated.cue()
                         : "The top shots scored closely. Review the crops and choose a photo.")
                 : qualityWarning && evaluated.cue() != null ? evaluated.cue()
-                : reviewing.pose() == null ? "Choose a face or keep this photo centered."
+                : reviewing.pose() == null ? ("multiple_faces".equals(reviewing.fallback())
+                        ? "Multiple faces found. Tap Choose face or keep this photo centered."
+                        : "Choose a face or keep this photo centered.")
                 : "Review the updated crop before using this photo.";
         root.addView(UiKit.text(host, message, 15, UiKit.MUTED));
 
@@ -351,6 +353,10 @@ final class ImportController {
                 advanceImport();
             }, 8);
             accept.setEnabled(reviewDate != null);
+            if (reviewDate == null) {
+                UiKit.addButton(host, root, "Keep in order without dates", false,
+                        this::keepRemainingUndatedInOrder, 8);
+            }
             UiKit.addButton(host, root, "Skip photo", false, () -> {
                 state.skipped++;
                 state.position++;
@@ -379,6 +385,35 @@ final class ImportController {
             remaining.setGravity(Gravity.CENTER);
             root.addView(remaining);
         }
+    }
+
+    private void keepRemainingUndatedInOrder() {
+        int nextPos = nextUndatedSequencePosition(host.snapshot().frames(), state.incoming.keySet());
+        // Assign the currently reviewed photo first (preserving any manual face selection made on it).
+        if (state.reviewing != null && state.reviewDate == null) {
+            state.incoming.put(ProjectDay.ordered(nextPos++),
+                    new ProjectSession.ImportState.StagedPick(state.reviewing, null));
+            state.position++;
+        }
+        while (state.position < state.queue.size()) {
+            ProjectStore.Candidate candidate = state.queue.get(state.position);
+            if (candidate.day() != null) break;
+            state.incoming.put(ProjectDay.ordered(nextPos++),
+                    new ProjectSession.ImportState.StagedPick(candidate, null));
+            state.position++;
+        }
+        advanceImport();
+    }
+
+    static int nextUndatedSequencePosition(List<ProjectStore.Frame> existingFrames, Set<LocalDate> incomingDays) {
+        int max = 0;
+        for (ProjectStore.Frame frame : existingFrames) {
+            if (ProjectDay.isOrdered(frame.day())) max = Math.max(max, ProjectDay.position(frame.day()));
+        }
+        for (LocalDate day : incomingDays) {
+            if (ProjectDay.isOrdered(day)) max = Math.max(max, ProjectDay.position(day));
+        }
+        return max + 1;
     }
 
     private void onFaceChosenForReview(ProjectStore.Candidate reviewing, PhotoEngine.Pose selectedPose) {
@@ -420,7 +455,7 @@ final class ImportController {
 
             @Override public void onBindViewHolder(@NonNull AlternativeHolder holder, int position) {
                 ProjectStore.Candidate photo = group.get(position);
-                PhotoEngine.Choice evaluated = PhotoEngine.score(photo.file(), photo.pose(), reference, alignment);
+                PhotoEngine.Choice evaluated = PhotoEngine.score(photo.file(), photo.pose(), reference, alignment, photo.fallback());
                 String cueSuffix = evaluated.cue() != null ? " · " + evaluated.cue() : "";
                 String text = (position == 0 ? "Top pick · " : "") + photo.name() + cueSuffix;
                 holder.label.setText(text);
@@ -531,7 +566,32 @@ final class ImportController {
                         reviewImportAlignment(index);
                     });
                 },
+                candidate -> {
+                    int idx = indexOfIncoming(candidate.day());
+                    host.chooseFace(candidate.source(), host.snapshot().alignment(), false,
+                            live -> live.importController().reviewImportAlignment(idx),
+                            (live, selectedPose) -> live.importController().onFaceChosenInAlignmentReview(
+                                    candidate.day(), selectedPose, idx));
+                },
                 pos -> state.alignmentReviewPosition = pos).show(root, startIndex);
+    }
+
+    private int indexOfIncoming(LocalDate day) {
+        int index = 0;
+        for (LocalDate key : state.incoming.keySet()) {
+            if (key.equals(day)) return index;
+            index++;
+        }
+        return 0;
+    }
+
+    private void onFaceChosenInAlignmentReview(LocalDate day, PhotoEngine.Pose selectedPose, int index) {
+        ProjectSession.ImportState.StagedPick existing = state.incoming.get(day);
+        if (existing != null) {
+            state.incoming.put(day, new ProjectSession.ImportState.StagedPick(
+                    existing.photo().withPose(selectedPose), existing.sourceGroupDay()));
+        }
+        reviewImportAlignment(index);
     }
 
     void resumeAlignmentReview() {

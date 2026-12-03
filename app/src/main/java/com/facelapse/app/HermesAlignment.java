@@ -116,8 +116,9 @@ final class HermesAlignment {
     }
 
     /**
-     * Extracts 3D head yaw and pitch (in degrees) from MediaPipe's 4x4 column-major facial
-     * transformation matrix. Returns null if the matrix is missing or non-finite.
+     * Extracts roll-invariant 3D head yaw and pitch (in degrees) from MediaPipe's 4x4 column-major
+     * facial transformation matrix (R = Rz(roll) * Ry(yaw) * Rx(pitch)). Row 2 is invariant to
+     * in-plane roll Rz, eliminating roll-to-yaw/pitch cross-talk. Returns null if invalid.
      */
     static float[] yawPitchFromTransformMatrix(float[] m) {
         if (m == null || m.length < 16) return null;
@@ -125,17 +126,17 @@ final class HermesAlignment {
             if (!Float.isFinite(m[i])) return null;
         }
         // Column-major 4x4 rotation block: R(row, col) = m[col * 4 + row].
-        // Orthonormalize Z axis (column 2: [m[8], m[9], m[10]]) to handle any uniform scale.
-        double r02 = m[8];
-        double r12 = m[9];
+        // Row 2 = [m[2], m[6], m[10]] = [-sin(yaw), cos(yaw)*sin(pitch), cos(yaw)*cos(pitch)].
+        double r20 = m[2];
+        double r21 = m[6];
         double r22 = m[10];
-        double norm = Math.sqrt(r02 * r02 + r12 * r12 + r22 * r22);
+        double norm = Math.sqrt(r20 * r20 + r21 * r21 + r22 * r22);
         if (norm <= 1e-6) return null;
-        r02 /= norm;
-        r12 /= norm;
+        r20 /= norm;
+        r21 /= norm;
         r22 /= norm;
-        double yaw = Math.toDegrees(Math.atan2(r02, r22));
-        double pitch = Math.toDegrees(Math.atan2(-r12, Math.hypot(r02, r22)));
+        double yaw = Math.toDegrees(Math.atan2(-r20, Math.hypot(r21, r22)));
+        double pitch = Math.toDegrees(Math.atan2(r21, r22));
         return new float[]{(float) yaw, (float) pitch};
     }
 
