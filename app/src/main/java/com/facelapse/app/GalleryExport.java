@@ -24,6 +24,14 @@ final class GalleryExport {
         String mime = options.outMimeType;
         String extension = "image/jpeg".equals(mime) ? "jpg"
                 : mime == null ? null : MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+        if (extension == null) {
+            String sniffed = ProjectBackup.sniffExtension(original);
+            if (sniffed != null && sniffed.startsWith(".")) {
+                extension = sniffed.substring(1);
+                mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+                if (mime == null) mime = "image/jpeg";
+            }
+        }
         if (extension == null) throw new IOException("The original photo format couldn’t be read.");
 
         String date = ProjectDay.isOrdered(frame.day()) ? "archive" : frame.day().toString();

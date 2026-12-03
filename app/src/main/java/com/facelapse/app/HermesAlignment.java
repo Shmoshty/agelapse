@@ -43,14 +43,26 @@ final class HermesAlignment {
     }
 
     static PhotoEngine.Detection detect(Bitmap bitmap, FaceLandmarker detector) {
-        var image = new BitmapImageBuilder(bitmap).build();
+        // MediaPipe requires ARGB_8888 and MPImage.close() recycles its wrapped Bitmap.
+        // Convert non-ARGB_8888 (e.g. 10-bit HDR RGBA_F16) into a temporary copy we own,
+        // and never call image.close() on a caller-owned Bitmap.
+        Bitmap input = bitmap;
+        boolean ownsCopy = false;
+        if (bitmap.getConfig() != Bitmap.Config.ARGB_8888) {
+            input = bitmap.copy(Bitmap.Config.ARGB_8888, false);
+            if (input == null) {
+                return new PhotoEngine.Detection(List.of(), "invalid_landmarks");
+            }
+            ownsCopy = true;
+        }
+        var image = new BitmapImageBuilder(input).build();
         try {
             FaceLandmarkerResult result = detector.detect(image);
             var faces = result.faceLandmarks();
             Optional<List<float[]>> matrices = result.facialTransformationMatrixes();
             List<PhotoEngine.DetectedFace> detected = new ArrayList<>();
-            int width = bitmap.getWidth();
-            int height = bitmap.getHeight();
+            int width = input.getWidth();
+            int height = input.getHeight();
             float aspect = width / (float) height;
             boolean anyEyeSpanTooSmall = false;
             int validFaces = 0;
@@ -87,7 +99,7 @@ final class HermesAlignment {
                     float leftEar = eyeAspectRatio(mesh, 33, 133, 160, 144, 159, 145, 158, 153, aspect);
                     float rightEar = eyeAspectRatio(mesh, 362, 263, 385, 380, 386, 374, 387, 373, aspect);
                     float openness = opennessFromEar(Math.min(leftEar, rightEar));
-                    float sharpness = PhotoEngine.sharpness(bitmap, (lx + rx) * width / 2f,
+                    float sharpness = PhotoEngine.sharpness(input, (lx + rx) * width / 2f,
                             (ly + ry) * height / 2f, eyeSpanPx);
                     float[] yawPitch = null;
                     if (matrices.isPresent() && faceIdx < matrices.get().size()) {
@@ -111,7 +123,7 @@ final class HermesAlignment {
             String fallback = classifyDetection(!faces.isEmpty(), validFaces, anyEyeSpanTooSmall);
             return new PhotoEngine.Detection(List.copyOf(detected), fallback);
         } finally {
-            image.close();
+            if (ownsCopy) image.close();
         }
     }
 

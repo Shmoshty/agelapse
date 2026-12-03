@@ -137,6 +137,25 @@ final class SettingsController {
         restoreParams.topMargin = UiKit.dp(host, 8);
         settings.addView(UiKit.button(host, "Restore from backup", false, this::confirmRestore), restoreParams);
 
+        List<File> quarantined = host.store().quarantinedOriginals();
+        if (!quarantined.isEmpty()) {
+            UiKit.paddedText(host, settings, "Recovered originals");
+            UiKit.paddedText(host, settings, quarantined.size()
+                    + (quarantined.size() == 1 ? " photo was preserved during index recovery."
+                    : " photos were preserved during index recovery."));
+            LinearLayout qActions = UiKit.line(host);
+            UiKit.addAction(host, qActions, "Re-import", () -> host.importController().scanLocalFiles(quarantined));
+            UiKit.addAction(host, qActions, "Discard", () -> new AlertDialog.Builder(host)
+                    .setTitle("Discard recovered photos?")
+                    .setMessage("Permanently remove the " + quarantined.size() + " preserved original(s) from recovery storage?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Discard", (d, w) -> {
+                        host.store().discardQuarantinedOriginals();
+                        host.showSettings();
+                    }).show());
+            settings.addView(qActions);
+        }
+
         ScrollView scroll = new ScrollView(host);
         scroll.addView(settings);
         root.addView(scroll);
@@ -283,6 +302,15 @@ final class SettingsController {
         File source = frame == null ? candidate.file() : snapshot.originalFile(frame);
         LinearLayout root = host.openPage("baseplate");
         UiKit.bar(host, root, "Preview baseplate", this::returnFromBaseplate, null, null, null);
+        if (pose != null) {
+            String qualityCue = PhotoEngine.score(null, pose, null, pose).cue();
+            if (qualityCue != null) {
+                TextView warn = UiKit.text(host, "Note: " + qualityCue + " Choosing a sharp, eyes-open frontal shot works best as a baseplate.",
+                        13, UiKit.ACCENT);
+                warn.setPadding(0, 0, 0, UiKit.dp(host, 8));
+                root.addView(warn);
+            }
+        }
         LinearLayout samples = UiKit.line(host);
         addAlignmentSample(samples, "Baseplate", source, pose, pose);
         if (pose == null && candidate != null) {

@@ -385,35 +385,74 @@ final class ProjectSession {
         });
     }
 
+    private static Bitmap decodeRgb565(File file) {
+        if (file == null || !file.isFile()) return null;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+    }
+
+    private static void saveJpegQuietly(Bitmap bitmap, File target, int quality) {
+        File parent = target.getParentFile();
+        if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) return;
+        File tmp = new File(parent, target.getName() + "." + java.util.UUID.randomUUID() + ".tmp");
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+            if (bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                out.flush();
+                if (!tmp.renameTo(target)) tmp.delete();
+            } else {
+                tmp.delete();
+            }
+        } catch (Exception ignored) {
+            tmp.delete();
+        }
+    }
+
     private PreviewBundle decodeAndCache(File previewFile, File fallbackOriginal,
                                          PhotoEngine.Pose pose, PhotoEngine.Pose target) {
         String key = previewFile.getName();
         PreviewBundle cached = previewCache.get(key);
         if (cached != null) return cached;
-        Bitmap decoded = previewFile.isFile() ? BitmapFactory.decodeFile(previewFile.getAbsolutePath()) : null;
-        if (decoded == null && fallbackOriginal != null && fallbackOriginal.isFile()) {
-            // Lazy recovery if a cached preview JPEG is missing while the original photo is still intact.
+        File backdropFile = ProjectStore.backdropFileFor(previewFile);
+        Bitmap decoded = decodeRgb565(previewFile);
+        Bitmap backdrop = decoded != null ? decodeRgb565(backdropFile) : null;
+
+        if ((decoded == null || backdrop == null) && fallbackOriginal != null && fallbackOriginal.isFile()) {
+            // Regenerate missing preview and/or uncropped backdrop directly from the original photo
+            // so playback matches MP4 export identically (zero black-corner contamination).
             try {
-                decoded = PhotoEngine.render(fallbackOriginal, pose, target,
-                        PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT, 2000);
-                File parent = previewFile.getParentFile();
-                if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
-                    File tmp = new File(parent, previewFile.getName() + ".regen");
-                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
-                        if (decoded.compress(Bitmap.CompressFormat.JPEG, 91, out)) {
-                            out.flush();
-                            tmp.renameTo(previewFile);
-                        }
-                    } catch (Exception ignored) {
-                        tmp.delete();
+                Bitmap source = PhotoEngine.decode(fallbackOriginal, 2000);
+                try {
+                    android.graphics.Matrix alignment = PhotoEngine.transform(pose, target,
+                            source.getWidth(), source.getHeight(),
+                            PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+                    if (decoded == null) {
+                        Bitmap rendered = PhotoEngine.render(source, alignment,
+                                PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+                        saveJpegQuietly(rendered, previewFile, 91);
+                        decoded = decodeRgb565(previewFile);
+                        if (decoded != null) rendered.recycle();
+                        else decoded = rendered;
                     }
+                    if (backdrop == null) {
+                        Bitmap renderedBg = PhotoBackdrop.create(source, alignment,
+                                PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+                        saveJpegQuietly(renderedBg, backdropFile, 85);
+                        backdrop = decodeRgb565(backdropFile);
+                        if (backdrop != null) renderedBg.recycle();
+                        else backdrop = renderedBg;
+                    }
+                } finally {
+                    source.recycle();
                 }
             } catch (Exception ignored) {
-                decoded = null;
+                // Fall back to existing decoded preview below if available.
             }
         }
         if (decoded == null) return null;
-        Bitmap backdrop = PhotoBackdrop.create(decoded, null, decoded.getWidth(), decoded.getHeight());
+        if (backdrop == null) {
+            backdrop = PhotoBackdrop.create(decoded, null, decoded.getWidth(), decoded.getHeight());
+        }
         PreviewBundle bundle = new PreviewBundle(decoded, backdrop);
         previewCache.put(key, bundle);
         return bundle;
@@ -519,6 +558,6 @@ final class ProjectSession {
     }
 
     private static String detectionKey(ProjectStore.Frame frame, boolean hermes) {
-        return frame.id() + ":" + (hermes ? "h" : "l");
+        return frame.digest() + ":" + (hermes ? "h" : "l");
     }
 }

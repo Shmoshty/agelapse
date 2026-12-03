@@ -42,6 +42,8 @@ final class ImportController {
                         Set<LocalDate> qualityFlagged,
                         int alternativesCount) {}
 
+    private record ScanWithPlan(int unreadable, GroupingPlan plan) {}
+
     private final MainActivity host;
     private final ProjectSession.ImportState state;
 
@@ -96,20 +98,64 @@ final class ImportController {
         state.stage = new File(appContext.getCacheDir(), "import-" + UUID.randomUUID());
         File stage = state.stage;
         session.registerStage(stage);
-        int dayStart = host.snapshot().dayStart();
+        ProjectStore.Snapshot snap = host.snapshot();
+        int dayStart = snap.dayStart();
+        PhotoEngine.Pose reference = snap.reference() == null ? null : snap.reference().pose();
+        PhotoEngine.Pose alignment = snap.alignment();
+        Set<String> existingDayDigests = buildExistingDayDigests(snap);
         host.runCancellable("Preparing your photos", "Reading photos and capture dates…",
-                cancelled -> ProjectStore.scan(appContext, uris, stage, dayStart,
-                        count -> session.updateProgress("Checked " + count + (count == 1 ? " photo…" : " photos…")),
-                        cancelled),
-                (live, scan) -> live.importController().onScanComplete(scan),
+                cancelled -> {
+                    ProjectStore.Scan scan = ProjectStore.scan(appContext, uris, stage, dayStart,
+                            existingDayDigests,
+                            count -> session.updateProgress("Checked " + count + (count == 1 ? " photo…" : " photos…")),
+                            cancelled);
+                    session.updateProgress("Ranking candidates…");
+                    GroupingPlan plan = planGrouping(scan.ready(), reference, alignment);
+                    return new ScanWithPlan(scan.unreadable(), plan);
+                },
+                (live, result) -> live.importController().onScanComplete(result),
                 (live, error) -> live.importController().onScanFailed(error));
     }
 
-    private void onScanComplete(ProjectStore.Scan scan) {
-        state.unreadable = scan.unreadable();
-        PhotoEngine.Pose reference = host.snapshot().reference() == null
-                ? null : host.snapshot().reference().pose();
-        GroupingPlan plan = planGrouping(scan.ready(), reference, host.snapshot().alignment());
+    /** Re-imports quarantined local originals from recovery storage using the standard review workflow. */
+    void scanLocalFiles(List<File> files) {
+        if (files == null || files.isEmpty()) return;
+        clear();
+        Context appContext = host.getApplicationContext();
+        ProjectSession session = host.session();
+        state.stage = new File(appContext.getCacheDir(), "import-" + UUID.randomUUID());
+        File stage = state.stage;
+        session.registerStage(stage);
+        ProjectStore.Snapshot snap = host.snapshot();
+        int dayStart = snap.dayStart();
+        PhotoEngine.Pose reference = snap.reference() == null ? null : snap.reference().pose();
+        PhotoEngine.Pose alignment = snap.alignment();
+        Set<String> existingDayDigests = buildExistingDayDigests(snap);
+        List<File> copy = List.copyOf(files);
+        host.runCancellable("Checking recovered photos", "Reading preserved originals…",
+                cancelled -> {
+                    ProjectStore.Scan scan = ProjectStore.scanLocalFiles(appContext, copy, stage, dayStart,
+                            existingDayDigests,
+                            count -> session.updateProgress("Checked " + count + (count == 1 ? " photo…" : " photos…")),
+                            cancelled);
+                    GroupingPlan plan = planGrouping(scan.ready(), reference, alignment);
+                    return new ScanWithPlan(scan.unreadable(), plan);
+                },
+                (live, result) -> live.importController().onScanComplete(result),
+                (live, error) -> live.importController().onScanFailed(error));
+    }
+
+    private static Set<String> buildExistingDayDigests(ProjectStore.Snapshot snap) {
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        for (ProjectStore.Frame frame : snap.frames()) {
+            set.add(ProjectStore.dayDigestKey(frame.day(), frame.digest()));
+        }
+        return set;
+    }
+
+    private void onScanComplete(ScanWithPlan result) {
+        state.unreadable = result.unreadable();
+        GroupingPlan plan = result.plan();
         state.queue = plan.queue();
         state.alternativesByGroup.clear();
         state.alternativesByGroup.putAll(plan.alternativesByGroup());
@@ -322,12 +368,11 @@ final class ImportController {
                         showImportReview();
                     }), 8);
         }
-        if (reviewing.pose() == null) {
-            UiKit.addButton(host, controlsColumn, "Choose face", false, () -> host.chooseFace(
-                    reviewing.file(), host.snapshot().alignment(), false,
-                    live -> live.importController().showImportReview(),
-                    (live, selectedPose) -> live.importController().onFaceChosenForReview(reviewing, selectedPose)), 8);
-        }
+        UiKit.addButton(host, controlsColumn, reviewing.pose() == null ? "Choose face" : "Change face", false,
+                () -> host.chooseFace(
+                        reviewing.file(), host.snapshot().alignment(), false,
+                        live -> live.importController().showImportReview(),
+                        (live, selectedPose) -> live.importController().onFaceChosenForReview(reviewing, selectedPose)), 8);
 
         UiKit.addButton(host, controlsColumn,
                 reviewDate == null ? "Set photo date" : UiKit.dayLabel(reviewDate) + " · Change date",
@@ -364,7 +409,7 @@ final class ImportController {
                 state.position++;
                 advanceImport();
             }, 8);
-            if (reviewDate != null && state.position + 1 < state.queue.size()) {
+            if (reviewDate != null && hasRemainingAutoPicksToReview()) {
                 UiKit.addButton(host, controlsColumn, "Accept remaining picks", false, () -> {
                     state.acceptRemainingPicks = true;
                     state.incoming.put(reviewDate, new ProjectSession.ImportState.StagedPick(reviewing, reviewing.day()));
@@ -405,6 +450,16 @@ final class ImportController {
             scrollParams.topMargin = UiKit.dp(host, 8);
             root.addView(controlsScroll, scrollParams);
         }
+    }
+
+    private boolean hasRemainingAutoPicksToReview() {
+        for (int i = state.position + 1; i < state.queue.size(); i++) {
+            LocalDate day = state.queue.get(i).day();
+            if (day != null && (state.closeWinners.contains(day) || state.qualityFlagged.contains(day))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void keepRemainingUndatedInOrder() {

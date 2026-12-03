@@ -57,6 +57,23 @@ final class ExportController {
         List<ProjectStore.Frame> available = host.snapshot().frames();
         if (available.isEmpty()) return;
         UiKit.bar(host, root, "Export video", host::showTimeline, null, null, null);
+        if (state.renderedRetryFile != null && state.renderedRetryFile.isFile()) {
+            LinearLayout retryCard = UiKit.card(host);
+            retryCard.addView(UiKit.text(host, "Rendered video ready to save", 16, UiKit.ACCENT));
+            UiKit.paddedText(host, retryCard,
+                    "Your last rendered MP4 is still available. Choose a destination to save it without re-encoding.");
+            LinearLayout retryActions = UiKit.line(host);
+            UiKit.addAction(host, retryActions, "Choose location", () ->
+                    host.launchVideoDestination("Facelapse-" + LocalDate.now() + ".mp4"));
+            UiKit.addAction(host, retryActions, "Discard", () -> {
+                clearRetryFile();
+                host.showExport();
+            });
+            retryCard.addView(retryActions);
+            LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(-1, -2);
+            retryParams.bottomMargin = UiKit.dp(host, 10);
+            root.addView(retryCard, retryParams);
+        }
         LinearLayout settings = UiKit.card(host);
         LocalDate minDay = available.stream().map(ProjectStore.Frame::day).min(LocalDate::compareTo).orElseThrow();
         LocalDate maxDay = available.stream().map(ProjectStore.Frame::day).max(LocalDate::compareTo).orElseThrow();

@@ -136,12 +136,53 @@ public final class FaceResearchRunner extends Instrumentation {
                 if (res.snapshot().frames().size() != 2) throw new IOException("Backup restore count mismatch");
             }
 
-            // Verify Hermes native landmarker initialization and detection call
+            // Verify Hermes native landmarker: detect, detectWithBitmap (<= and > displayMaxSide), and HDR RGBA_F16
             if (PhotoEngine.usesHermes(getTargetContext())) {
                 try (PhotoEngine.Detector detector = PhotoEngine.detector(getTargetContext())) {
                     PhotoEngine.Detection det = PhotoEngine.detect(sample1, detector);
                     if (det == null) throw new IOException("Hermes detector returned null");
+
+                    // Caller-owned bitmap must NOT be recycled by detectWithBitmap (900x1200 <= 1200 and > 540).
+                    PhotoEngine.DetectionWithBitmap fullRes = PhotoEngine.detectWithBitmap(sample1, detector, 1200);
+                    try {
+                        if (fullRes.bitmap() == null || fullRes.bitmap().isRecycled()) {
+                            throw new IOException("detectWithBitmap recycled <= displayMaxSide bitmap");
+                        }
+                        Bitmap cropCheck = Bitmap.createBitmap(fullRes.bitmap(), 0, 0, 100, 100);
+                        cropCheck.recycle();
+                    } finally {
+                        if (fullRes.bitmap() != null && !fullRes.bitmap().isRecycled()) fullRes.bitmap().recycle();
+                    }
+                    PhotoEngine.DetectionWithBitmap scaledRes = PhotoEngine.detectWithBitmap(sample1, detector, 540);
+                    try {
+                        if (scaledRes.bitmap() == null || scaledRes.bitmap().isRecycled()) {
+                            throw new IOException("detectWithBitmap recycled > displayMaxSide bitmap");
+                        }
+                    } finally {
+                        if (scaledRes.bitmap() != null && !scaledRes.bitmap().isRecycled()) scaledRes.bitmap().recycle();
+                    }
+
+                    // 10-bit HDR RGBA_F16 bitmap must convert safely without UnsupportedOperationException.
+                    Bitmap hdr = Bitmap.createBitmap(320, 420, Bitmap.Config.RGBA_F16);
+                    try {
+                        hdr.eraseColor(0xFF335577);
+                        try (var landmarker = HermesAlignment.detector(getTargetContext())) {
+                            PhotoEngine.Detection hdrDet = HermesAlignment.detect(hdr, landmarker);
+                            if (hdrDet == null || hdr.isRecycled()) {
+                                throw new IOException("HDR RGBA_F16 detection failed or recycled caller bitmap");
+                            }
+                        }
+                    } finally {
+                        if (!hdr.isRecycled()) hdr.recycle();
+                    }
                 }
+            }
+
+            // Verify persisted uncropped backdrop sidecar (-bg.jpg) exists alongside preview JPEG
+            ProjectStore.Snapshot snapForBg = restoredStore.snapshot();
+            File bgSidecar = snapForBg.backdropFile(snapForBg.frames().get(0));
+            if (!bgSidecar.isFile() || bgSidecar.length() < 200) {
+                throw new IOException("Expected persisted backdrop sidecar " + bgSidecar.getName());
             }
 
             // Verify rotated-photo WYSIWYG clipping parity (blurred backdrop fills corners, no black triangles)

@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -49,7 +50,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 final class ProjectStore {
-    private static final Pattern DATE = Pattern.compile("(?<![0-9])(19[0-9]{2}|20[0-9]{2})[-_:]?([0-9]{2})[-_:]?([0-9]{2})(?![0-9])");
+    private static final Pattern DATE = Pattern.compile("(?<![0-9])(19[0-9]{2}|20[0-9]{2})[-_:]?([0-9]{2})[-_:]?([0-9]{2})(?![0-9]{1,5}(?![0-9]))");
+    private static final Pattern DRAFT_DATE = Pattern.compile("^draft-([0-9]{4}-[0-9]{2}-[0-9]{2})-.*");
     private static final Pattern SAFE_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     static final long MAX_IMAGE_BYTES = 64L * 1024 * 1024;
     static final int MAX_IMPORT_ENTRIES = 5_000;
@@ -92,9 +94,19 @@ final class ProjectStore {
             return new File(previewsDir, frame.id() + suffix + ".jpg");
         }
 
+        File backdropFile(Frame frame) {
+            return backdropFileFor(previewFile(frame));
+        }
+
         PhotoEngine.Pose alignment() {
             return framed && reference != null ? reference.pose() : null;
         }
+    }
+
+    static File backdropFileFor(File previewFile) {
+        String name = previewFile.getName();
+        String base = name.endsWith(".jpg") ? name.substring(0, name.length() - 4) : name;
+        return new File(previewFile.getParentFile(), base + "-bg.jpg");
     }
 
     private record UndoState(List<Frame> frames, Frame reference, boolean framed,
@@ -126,6 +138,8 @@ final class ProjectStore {
     private UndoState undo;
     private boolean recoveredFromBackup;
     private int quarantinedOriginalsCount;
+    // Any unindexed originals that failed to move to recovered-originals/ stay protected from cleanup.
+    private final LinkedHashSet<String> protectedOriginals = new LinkedHashSet<>();
 
     ProjectStore(File files) throws Exception {
         this(files, ProjectStore::renderAndWritePreview, true);
@@ -173,11 +187,28 @@ final class ProjectStore {
         quarantinedOriginalsCount = 0;
     }
 
+    synchronized List<File> quarantinedOriginals() {
+        File[] files = recoveredOriginals.listFiles(File::isFile);
+        if (files == null || files.length == 0) return List.of();
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        return List.of(files);
+    }
+
+    synchronized void discardQuarantinedOriginals() {
+        File[] files = recoveredOriginals.listFiles(File::isFile);
+        if (files != null) {
+            for (File file : files) file.delete();
+        }
+        quarantinedOriginalsCount = 0;
+        recoveredFromBackup = false;
+    }
+
     /**
-     * Validates candidate index files before touching any live files on disk. Backup indexes
-     * (.prev / .bak) are only accepted if every referenced original exists on disk. Never treats
-     * a missing index as empty when originals exist, and quarantines unexplained originals on
-     * rollback so future writes never delete them.
+     * Validates candidate index files before touching any live files on disk. Every candidate
+     * (including primary timeline.json) must reference existing originals on disk; if primary has
+     * missing originals while .prev is intact, startup falls back to .prev. Never treats a missing
+     * index as empty when originals exist, and quarantines (or protects in-place) unexplained
+     * originals on rollback so future writes never delete them.
      */
     private void loadValidatedIndex() throws Exception {
         File[] candidates = {indexFile, indexPrevFile, indexBackupFile};
@@ -190,9 +221,7 @@ final class ProjectStore {
             sawAnyIndex = true;
             try {
                 LoadedIndex parsed = parseIndexFile(candidate);
-                if (candidate != indexFile) {
-                    verifyReferencedOriginalsExist(parsed);
-                }
+                verifyReferencedOriginalsExist(parsed);
                 loaded = parsed;
                 loadedFrom = candidate;
                 break;
@@ -233,11 +262,11 @@ final class ProjectStore {
     private void verifyReferencedOriginalsExist(LoadedIndex parsed) throws IOException {
         for (Frame frame : parsed.frames().values()) {
             if (!original(frame).isFile()) {
-                throw new IOException("Backup timeline index references missing photo " + frame.id());
+                throw new IOException("Timeline index references missing photo " + frame.id());
             }
         }
         if (parsed.reference() != null && !original(parsed.reference()).isFile()) {
-            throw new IOException("Backup timeline index references missing baseplate " + parsed.reference().id());
+            throw new IOException("Timeline index references missing baseplate " + parsed.reference().id());
         }
     }
 
@@ -247,19 +276,23 @@ final class ProjectStore {
         if (loaded.reference() != null) referenced.add(loaded.reference().id());
         File[] existing = originals.listFiles(File::isFile);
         if (existing == null || existing.length == 0) return 0;
-        int moved = 0;
+        int preserved = 0;
         for (File file : existing) {
             if (referenced.contains(file.getName())) continue;
             try {
-                if (!recoveredOriginals.isDirectory()) recoveredOriginals.mkdirs();
+                if (!recoveredOriginals.isDirectory() && !recoveredOriginals.mkdirs()) {
+                    throw new IOException("Couldn't create quarantine directory");
+                }
                 File target = new File(recoveredOriginals, file.getName());
                 Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                moved++;
-            } catch (IOException ignored) {
-                // Leave file untouched in place if move fails.
+                preserved++;
+            } catch (IOException moveFailed) {
+                // Quarantine failed: protect the file in-place so future cleanup never deletes it.
+                protectedOriginals.add(file.getName());
+                preserved++;
             }
         }
-        return moved;
+        return preserved;
     }
 
     private static LoadedIndex parseIndexFile(File file) throws Exception {
@@ -357,6 +390,10 @@ final class ProjectStore {
             File file = new File(originals, id);
             if (file.isFile()) total += file.length();
         }
+        File[] quarantined = recoveredOriginals.listFiles(File::isFile);
+        if (quarantined != null) {
+            for (File file : quarantined) total += file.length();
+        }
         return total;
     }
 
@@ -382,7 +419,32 @@ final class ProjectStore {
     }
 
     File newDraft() {
-        return new File(drafts, UUID.randomUUID() + ".jpg");
+        return newDraft(null);
+    }
+
+    File newDraft(LocalDate projectDay) {
+        String prefix = projectDay != null && !ProjectDay.isOrdered(projectDay)
+                ? "draft-" + projectDay + "-" : "draft-";
+        return new File(drafts, prefix + UUID.randomUUID() + ".jpg");
+    }
+
+    /** Infers the original project day for a recovered camera draft (filename -> EXIF -> lastModified). */
+    static LocalDate draftDay(File draft, int dayStart) {
+        if (draft == null) return ProjectDay.of(LocalDateTime.now(), dayStart);
+        Matcher match = DRAFT_DATE.matcher(draft.getName());
+        if (match.matches()) {
+            try {
+                return LocalDate.parse(match.group(1));
+            } catch (RuntimeException ignored) {}
+        }
+        CaptureDate fromExif = captureDate(draft, draft.getName(), draft.getName(), null, dayStart);
+        if (fromExif.day() != null) return fromExif.day();
+        long mod = draft.lastModified();
+        if (mod > 0) {
+            LocalDateTime ts = Instant.ofEpochMilli(mod).atZone(ZoneId.systemDefault()).toLocalDateTime();
+            return ProjectDay.of(ts, dayStart);
+        }
+        return ProjectDay.of(LocalDateTime.now(), dayStart);
     }
 
     synchronized void setDayStart(int minutes) throws Exception {
@@ -622,7 +684,11 @@ final class ProjectStore {
         File output = preview(frame, baseplate);
         if (output.isFile()) return;
         previewWriter.write(original(frame), frame.pose(), baseplate == null ? null : baseplate.pose(), output);
-        if (created != null) created.add(output);
+        if (created != null) {
+            created.add(output);
+            File bg = backdropFileFor(output);
+            if (bg.isFile()) created.add(bg);
+        }
     }
 
     private static void deleteCreated(List<File> created) {
@@ -633,16 +699,34 @@ final class ProjectStore {
 
     private static void renderAndWritePreview(File original, PhotoEngine.Pose pose, PhotoEngine.Pose target,
                                               File output) throws IOException {
-        Bitmap bitmap = PhotoEngine.render(original, pose, target,
-                PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT, 2000);
+        Bitmap source = PhotoEngine.decode(original, 2000);
         try {
-            writeAtomically(output, stream -> {
-                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 91, stream)) {
-                    throw new IOException("Couldn't save the aligned photo.");
-                }
-            });
+            android.graphics.Matrix alignment = PhotoEngine.transform(pose, target,
+                    source.getWidth(), source.getHeight(), PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+            Bitmap bitmap = PhotoEngine.render(source, alignment, PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+            try {
+                writeAtomically(output, stream -> {
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 91, stream)) {
+                        throw new IOException("Couldn't save the aligned photo.");
+                    }
+                });
+            } finally {
+                bitmap.recycle();
+            }
+            // Persist the uncropped blurred backdrop alongside the preview for exact WYSIWYG parity with MP4 export.
+            Bitmap backdrop = PhotoBackdrop.create(source, alignment,
+                    PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+            try {
+                writeAtomically(backdropFileFor(output), stream -> {
+                    if (!backdrop.compress(Bitmap.CompressFormat.JPEG, 85, stream)) {
+                        throw new IOException("Couldn't save the aligned backdrop.");
+                    }
+                });
+            } finally {
+                backdrop.recycle();
+            }
         } finally {
-            bitmap.recycle();
+            source.recycle();
         }
     }
 
@@ -908,21 +992,21 @@ final class ProjectStore {
         LinkedHashSet<String> retainedPreviews = new LinkedHashSet<>();
         for (Frame frame : frames.values()) {
             keep.put(frame.id(), frame);
-            retainedPreviews.add(preview(frame, framed ? reference : null).getName());
+            retainPreviewAndBackdrop(retainedPreviews, preview(frame, framed ? reference : null));
         }
         if (reference != null) {
             keep.put(reference.id(), reference);
-            retainedPreviews.add(preview(reference, framed ? reference : null).getName());
+            retainPreviewAndBackdrop(retainedPreviews, preview(reference, framed ? reference : null));
         }
         if (undo != null) {
             Frame undoBaseplate = undo.framed() ? undo.reference() : null;
             for (Frame frame : undo.frames()) {
                 keep.put(frame.id(), frame);
-                retainedPreviews.add(preview(frame, undoBaseplate).getName());
+                retainPreviewAndBackdrop(retainedPreviews, preview(frame, undoBaseplate));
             }
             if (undo.reference() != null) {
                 keep.put(undo.reference().id(), undo.reference());
-                retainedPreviews.add(preview(undo.reference(), undoBaseplate).getName());
+                retainPreviewAndBackdrop(retainedPreviews, preview(undo.reference(), undoBaseplate));
             }
         }
         // Keep files referenced by the validated .prev index so rollback never references missing originals.
@@ -932,11 +1016,11 @@ final class ProjectStore {
                 Frame prevBase = prev.framed() ? prev.reference() : null;
                 for (Frame frame : prev.frames().values()) {
                     keep.put(frame.id(), frame);
-                    retainedPreviews.add(preview(frame, prevBase).getName());
+                    retainPreviewAndBackdrop(retainedPreviews, preview(frame, prevBase));
                 }
                 if (prev.reference() != null) {
                     keep.put(prev.reference().id(), prev.reference());
-                    retainedPreviews.add(preview(prev.reference(), prevBase).getName());
+                    retainPreviewAndBackdrop(retainedPreviews, preview(prev.reference(), prevBase));
                 }
             } catch (Exception ignored) {
                 // Corrupt .prev is ignored; startup won't load it anyway.
@@ -944,7 +1028,11 @@ final class ProjectStore {
         }
         File[] rawFiles = originals.listFiles();
         if (rawFiles != null) {
-            for (File file : rawFiles) if (!keep.containsKey(file.getName())) file.delete();
+            for (File file : rawFiles) {
+                if (!keep.containsKey(file.getName()) && !protectedOriginals.contains(file.getName())) {
+                    file.delete();
+                }
+            }
         }
         File[] thumbnails = previews.listFiles();
         if (thumbnails != null) {
@@ -952,12 +1040,23 @@ final class ProjectStore {
         }
     }
 
+    private static void retainPreviewAndBackdrop(Set<String> retained, File previewFile) {
+        retained.add(previewFile.getName());
+        retained.add(backdropFileFor(previewFile).getName());
+    }
+
     static Scan scan(Context context, List<Uri> uris, File stage, int dayStart, Consumer<Integer> progress)
             throws IOException {
-        return scan(context, uris, stage, dayStart, progress, () -> false);
+        return scan(context, uris, stage, dayStart, Set.of(), progress, () -> false);
     }
 
     static Scan scan(Context context, List<Uri> uris, File stage, int dayStart, Consumer<Integer> progress,
+                     BooleanSupplier cancelled) throws IOException {
+        return scan(context, uris, stage, dayStart, Set.of(), progress, cancelled);
+    }
+
+    static Scan scan(Context context, List<Uri> uris, File stage, int dayStart,
+                     Set<String> existingDayDigests, Consumer<Integer> progress,
                      BooleanSupplier cancelled) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         directory(stage.getParentFile(), stage.getName());
@@ -990,7 +1089,7 @@ final class ProjectStore {
                                         && !entryName.startsWith(".") && IMAGE.matcher(entryName).matches()) {
                                     try {
                                         result.add(stagePhoto(zip, stage, entryName, entry.getName(), null, dayStart,
-                                                detector, totalBytes, cancelled));
+                                                existingDayDigests, detector, totalBytes, cancelled));
                                     } catch (CancellationException | ImportBudgetException fatal) {
                                         throw fatal;
                                     } catch (Exception invalid) {
@@ -1006,7 +1105,7 @@ final class ProjectStore {
                             throw new ImportBudgetException("Too many photos selected in one import.");
                         }
                         result.add(stagePhoto(input, stage, name, name, providerDate(resolver, uri), dayStart,
-                                detector, totalBytes, cancelled));
+                                existingDayDigests, detector, totalBytes, cancelled));
                         progress.accept(++count);
                     }
                 } catch (CancellationException | ImportBudgetException fatal) {
@@ -1017,6 +1116,39 @@ final class ProjectStore {
             }
         }
         return new Scan(Collections.unmodifiableList(result), skipped);
+    }
+
+    /** Scans local files (e.g., quarantined recovered originals) through the same import staging pipeline. */
+    static Scan scanLocalFiles(Context context, List<File> files, File stage, int dayStart,
+                               Set<String> existingDayDigests, Consumer<Integer> progress,
+                               BooleanSupplier cancelled) throws IOException {
+        directory(stage.getParentFile(), stage.getName());
+        List<Candidate> result = new ArrayList<>();
+        int skipped = 0;
+        int count = 0;
+        long[] totalBytes = {0L};
+        try (PhotoEngine.Detector detector = PhotoEngine.detector(context)) {
+            for (File source : files) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Import cancelled.");
+                try (InputStream input = Files.newInputStream(source.toPath())) {
+                    LocalDateTime modified = source.lastModified() > 0
+                            ? Instant.ofEpochMilli(source.lastModified()).atZone(ZoneId.systemDefault()).toLocalDateTime()
+                            : null;
+                    result.add(stagePhoto(input, stage, source.getName(), source.getName(), modified, dayStart,
+                            existingDayDigests, detector, totalBytes, cancelled));
+                    progress.accept(++count);
+                } catch (CancellationException | ImportBudgetException fatal) {
+                    throw fatal;
+                } catch (Exception unreadable) {
+                    skipped++;
+                }
+            }
+        }
+        return new Scan(Collections.unmodifiableList(result), skipped);
+    }
+
+    static String dayDigestKey(LocalDate day, String digest) {
+        return day + ":" + digest;
     }
 
     static final class ImportBudgetException extends IOException {
@@ -1065,10 +1197,12 @@ final class ProjectStore {
     }
 
     private static Candidate stagePhoto(InputStream input, File stage, String name, String pathHint,
-                                        LocalDateTime fallback, int dayStart, PhotoEngine.Detector detector,
-                                        long[] totalBytes, BooleanSupplier cancelled) throws Exception {
+                                        LocalDateTime fallback, int dayStart, Set<String> existingDayDigests,
+                                        PhotoEngine.Detector detector, long[] totalBytes,
+                                        BooleanSupplier cancelled) throws Exception {
         File output = File.createTempFile("photo-", ".image", stage);
         try {
+            MessageDigest hasher = MessageDigest.getInstance("SHA-256");
             try (FileOutputStream file = new FileOutputStream(output)) {
                 byte[] buffer = new byte[64 * 1024];
                 long length = 0;
@@ -1081,18 +1215,30 @@ final class ProjectStore {
                     if (totalBytes[0] > MAX_IMPORT_TOTAL_BYTES) {
                         throw new ImportBudgetException("Import exceeds the 1 GB staging limit. Import photos in smaller batches.");
                     }
+                    hasher.update(buffer, 0, read);
                     file.write(buffer, 0, read);
                 }
             }
+            String digest = toHex(hasher.digest());
             CaptureDate date = captureDate(output, name, pathHint, fallback, dayStart);
+            // Skip expensive MediaPipe inference for exact (day, digest) duplicates already in the timeline.
+            if (date.day() != null && existingDayDigests != null
+                    && existingDayDigests.contains(dayDigestKey(date.day(), digest))) {
+                return new Candidate(output, name, date.day(), digest, null, date.dateOnly(), date.shifted(), null);
+            }
             PhotoEngine.Detection detection = PhotoEngine.detect(output, detector);
-            Candidate photo = candidate(output, name, date.day(), detection.baselinePose());
-            return new Candidate(photo.file(), photo.name(), photo.day(), photo.digest(), photo.pose(),
+            return new Candidate(output, name, date.day(), digest, detection.baselinePose(),
                     date.dateOnly(), date.shifted(), detection.fallback());
         } catch (Exception error) {
             output.delete();
             throw error;
         }
+    }
+
+    private static String toHex(byte[] raw) {
+        StringBuilder hex = new StringBuilder(raw.length * 2);
+        for (byte value : raw) hex.append(String.format(Locale.ROOT, "%02x", value & 0xff));
+        return hex.toString();
     }
 
     static Candidate candidate(File file, String name, LocalDate date, PhotoEngine.Pose pose)
@@ -1157,8 +1303,17 @@ final class ProjectStore {
 
     static LocalDateTime parseExifTimestamp(String raw) {
         if (raw == null) return null;
-        String normalized = raw.trim();
-        // Strip trailing fractional seconds or timezone offset if present.
+        String trimmed = raw.trim();
+        // Parse explicit ISO-8601 UTC/offset timestamps into the device's local timezone.
+        if (trimmed.contains("T") && (trimmed.endsWith("Z") || trimmed.matches(".*[+-][0-9]{2}:?[0-9]{2}$"))) {
+            try {
+                return java.time.OffsetDateTime.parse(trimmed)
+                        .atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime();
+            } catch (java.time.DateTimeException ignored) {
+                // Fall through to local EXIF parsing below.
+            }
+        }
+        String normalized = trimmed;
         int dot = normalized.indexOf('.');
         if (dot > 0) normalized = normalized.substring(0, dot);
         if (normalized.length() > 19) normalized = normalized.substring(0, 19);

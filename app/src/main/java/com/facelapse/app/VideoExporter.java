@@ -55,7 +55,6 @@ final class VideoExporter {
     private static final int DEFAULT_BITRATE = 6_000_000;
 
     record EncoderPlan(String codecName, int width, int height, int bitrate, boolean hardware) {}
-    private record ConfiguredEncoder(MediaCodec codec, Surface surface, EncoderPlan plan) {}
 
     static int clampBitrate(int desired, int minBitrate, int maxBitrate) {
         int lo = Math.max(1, minBitrate);
@@ -90,17 +89,51 @@ final class VideoExporter {
 
         List<EncoderPlan> candidates = selectEncoders(framing.width, framing.height);
         int decodeLimit = decodeLimitFor(presentation);
+        Exception lastError = null;
+        for (EncoderPlan plan : candidates) {
+            if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
+            try {
+                exportWithPlan(store, frames, presentation, output, progress, cancelled, plan, decodeLimit);
+                return;
+            } catch (CancellationException userCancelled) {
+                throw userCancelled;
+            } catch (IOException | RuntimeException encoderError) {
+                android.util.Log.w("Facelapse", "Export failed with encoder " + plan.codecName()
+                        + " (" + plan.width() + "x" + plan.height() + "); trying fallback", encoderError);
+                lastError = encoderError;
+                output.delete();
+            }
+        }
+        if (lastError instanceof IOException io) throw io;
+        throw new IOException("No compatible H.264 video encoder succeeded on this device.", lastError);
+    }
 
-        ConfiguredEncoder opened = openConfiguredEncoder(candidates);
-        MediaCodec codec = opened.codec();
-        Surface surface = opened.surface();
-        int width = opened.plan().width();
-        int height = opened.plan().height();
+    private static void exportWithPlan(ProjectStore store, List<ProjectStore.Frame> frames,
+                                       TimelinePresentation presentation, File output,
+                                       Consumer<Integer> progress, BooleanSupplier cancelled,
+                                       EncoderPlan plan, int decodeLimit) throws IOException {
+        MediaCodec codec = null;
+        Surface surface = null;
         MediaMuxer muxer = null;
-        boolean started = true;
+        boolean started = false;
         boolean success = false;
+        int width = plan.width();
+        int height = plan.height();
         try {
+            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, plan.bitrate());
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+
+            codec = plan.codecName() != null
+                    ? MediaCodec.createByCodecName(plan.codecName())
+                    : MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            surface = codec.createInputSurface();
             muxer = new MediaMuxer(output.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            codec.start();
+            started = true;
 
             Muxing drain = new Muxing(codec, muxer);
             try (EncoderSurface renderer = new EncoderSurface(surface)) {
@@ -118,26 +151,34 @@ final class VideoExporter {
                     int next = (int) Math.round((i + 1) * (double) OUTPUT_FPS / presentation.speed());
                     while (videoFrame < next) {
                         if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
-                        drain.read(false);
+                        drain.read(false, cancelled);
                         renderer.frame(videoFrame * 1_000_000_000L / OUTPUT_FPS, width, height);
                         videoFrame++;
                     }
                     progress.accept(i + 1);
                 }
                 codec.signalEndOfInputStream();
-                drain.read(true);
+                drain.read(true, cancelled);
             }
             if (drain.track < 0) throw new IOException("The video encoder produced no output.");
             muxer.stop();
             success = true;
         } finally {
             try {
-                if (started) codec.stop();
+                if (started && codec != null) codec.stop();
             } catch (RuntimeException ignored) {
                 // Ensure release still runs if stopping a failed or cancelled codec throws.
             } finally {
-                codec.release();
-                surface.release();
+                if (codec != null) {
+                    try {
+                        codec.release();
+                    } catch (RuntimeException ignored) {}
+                }
+                if (surface != null) {
+                    try {
+                        surface.release();
+                    } catch (RuntimeException ignored) {}
+                }
                 if (muxer != null) {
                     try {
                         muxer.release();
@@ -148,47 +189,6 @@ final class VideoExporter {
                 if (!success) output.delete();
             }
         }
-    }
-
-    private static ConfiguredEncoder openConfiguredEncoder(List<EncoderPlan> plans) throws IOException {
-        Exception lastError = null;
-        for (EncoderPlan plan : plans) {
-            MediaCodec codec = null;
-            Surface surface = null;
-            try {
-                MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
-                        plan.width(), plan.height());
-                format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-                format.setInteger(MediaFormat.KEY_BIT_RATE, plan.bitrate());
-                format.setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS);
-                format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-
-                codec = plan.codecName() != null
-                        ? MediaCodec.createByCodecName(plan.codecName())
-                        : MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                surface = codec.createInputSurface();
-                codec.start();
-                return new ConfiguredEncoder(codec, surface, plan);
-            } catch (IOException | RuntimeException error) {
-                android.util.Log.w("Facelapse", "Encoder " + plan.codecName()
-                        + " (" + plan.width() + "x" + plan.height() + ") failed to start; trying fallback", error);
-                lastError = error;
-                if (surface != null) {
-                    try {
-                        surface.release();
-                    } catch (RuntimeException ignored) {}
-                }
-                if (codec != null) {
-                    try {
-                        codec.release();
-                    } catch (RuntimeException ignored) {}
-                }
-            }
-        }
-        if (lastError instanceof IOException io) throw io;
-        throw new IOException("No compatible H.264 video encoder could start on this device.", lastError);
     }
 
     private static List<EncoderPlan> selectEncoders(int desiredWidth, int desiredHeight) {
@@ -263,9 +263,10 @@ final class VideoExporter {
             this.muxer = muxer;
         }
 
-        void read(boolean endOfStream) throws IOException {
+        void read(boolean endOfStream, BooleanSupplier cancelled) throws IOException {
             long deadline = android.os.SystemClock.elapsedRealtime() + 15000;
             while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
                 int index = codec.dequeueOutputBuffer(info, endOfStream ? 10000 : 0);
                 if (index == MediaCodec.INFO_TRY_AGAIN_LATER && !endOfStream) return;
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {

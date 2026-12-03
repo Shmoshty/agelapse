@@ -409,9 +409,72 @@ public final class ProjectStoreAndBackupTest {
                 ProjectStore.parseExifTimestamp("2026:08:04 12:34:56"));
         assertEquals(java.time.LocalDateTime.of(2026, 8, 4, 12, 34, 56),
                 ProjectStore.parseExifTimestamp("2026:08:04 12:34:56.789"));
-        assertEquals(java.time.LocalDateTime.of(2026, 8, 4, 12, 34, 56),
-                ProjectStore.parseExifTimestamp("2026-08-04T12:34:56Z"));
+        java.time.LocalDateTime expectedUtc = java.time.OffsetDateTime.parse("2026-08-04T12:34:56Z")
+                .atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime();
+        assertEquals(expectedUtc, ProjectStore.parseExifTimestamp("2026-08-04T12:34:56Z"));
         assertNull(ProjectStore.parseExifTimestamp("not-a-timestamp"));
+    }
+
+    @Test
+    public void primaryIndexWithMissingOriginalFallsBackToValidPrev() throws Exception {
+        File storeDir = temp.newFolder("missing-orig-primary");
+        ProjectStore initial = new ProjectStore(storeDir, STUB_WRITER);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("m1.jpg", "valid-one");
+        File img2 = writeFakeJpeg("m2.jpg", "valid-two");
+        LocalDate d1 = LocalDate.of(2026, 6, 1);
+        LocalDate d2 = LocalDate.of(2026, 6, 2);
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "m1.jpg", d1, pose), d1)), c -> {});
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "m2.jpg", d2, pose), d2)), c -> {});
+
+        // Delete orig2 while primary index is still readable -> startup must fall back to valid .prev!
+        File orig2 = initial.snapshot().originalFile(initial.snapshot().frames().get(1));
+        assertTrue(orig2.delete());
+
+        ProjectStore recovered = new ProjectStore(storeDir, STUB_WRITER);
+        assertTrue(recovered.recoveredFromBackup());
+        assertEquals(1, recovered.snapshot().frames().size());
+        assertEquals(d1, recovered.snapshot().frames().get(0).day());
+    }
+
+    @Test
+    public void failedQuarantineMoveProtectsOriginalFromSubsequentCleanup() throws Exception {
+        File storeDir = temp.newFolder("quarantine-fail");
+        ProjectStore initial = new ProjectStore(storeDir, STUB_WRITER);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("q1.jpg", "quarantine-one");
+        File img2 = writeFakeJpeg("q2.jpg", "quarantine-two");
+        File img3 = writeFakeJpeg("q3.jpg", "quarantine-three");
+        LocalDate d1 = LocalDate.of(2026, 6, 1);
+        LocalDate d2 = LocalDate.of(2026, 6, 2);
+        LocalDate d3 = LocalDate.of(2026, 6, 3);
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "q1.jpg", d1, pose), d1)), c -> {});
+        initial.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "q2.jpg", d2, pose), d2)), c -> {});
+        File orig2 = initial.snapshot().originalFile(initial.snapshot().frames().get(1));
+
+        // Block quarantine directory creation by placing a regular file at recovered-originals.
+        Files.write(new File(storeDir, "recovered-originals").toPath(), "blocker".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(storeDir, "timeline.json").toPath(), "{corrupt".getBytes(StandardCharsets.UTF_8));
+
+        ProjectStore recovered = new ProjectStore(storeDir, STUB_WRITER);
+        assertTrue(recovered.recoveredFromBackup());
+        assertTrue(orig2.isFile());
+
+        // Subsequent save runs removeUnusedFiles() and MUST NOT delete orig2!
+        recovered.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img3, "q3.jpg", d3, pose), d3)), c -> {});
+        assertTrue("Original that failed to quarantine must stay protected from cleanup", orig2.isFile());
+    }
+
+    @Test
+    public void draftDayAndCompact14DigitFilenamesAndQuarantineDiscardWork() throws Exception {
+        File storeDir = temp.newFolder("draft-day");
+        ProjectStore store = new ProjectStore(storeDir, STUB_WRITER);
+        LocalDate batchDay = LocalDate.of(2026, 8, 3);
+        File draft = store.newDraft(batchDay);
+        Files.write(draft.toPath(), "test".getBytes(StandardCharsets.UTF_8));
+        assertEquals(batchDay, ProjectStore.draftDay(draft, 240));
+        assertEquals(LocalDate.of(2026, 8, 4), ProjectStore.parseDate("20260804183045.jpg"));
+        assertEquals("abc-bg.jpg", ProjectStore.backdropFileFor(new File("previews/abc.jpg")).getName());
     }
 
     @Test

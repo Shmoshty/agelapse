@@ -273,7 +273,7 @@ final class CameraBatchController {
             shutterFlash.setAlpha(0.55f);
             shutterFlash.animate().alpha(0f).setDuration(140).start();
         }
-        File file = host.store().newDraft();
+        File file = host.store().newDraft(state.day);
         int generation = host.pageGeneration();
         ImageCapture.Metadata metadata = new ImageCapture.Metadata();
         ImageCapture.OutputFileOptions output = new ImageCapture.OutputFileOptions.Builder(file)
@@ -620,6 +620,7 @@ final class CameraBatchController {
         state.reviewingChoice = null;
         state.conflictDay = null;
         state.lastCue = null;
+        state.useBackCamera = false;
         if (!discarded.isEmpty()) {
             host.session().decodePool().execute(() -> ProjectStore.discardDrafts(discarded));
         }

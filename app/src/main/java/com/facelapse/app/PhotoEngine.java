@@ -99,6 +99,8 @@ final class PhotoEngine {
     static Bitmap decode(File file, int maxSide) throws IOException {
         return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file), (decoder, info, source) -> {
             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+            // Prevent 10-bit HDR HEIC/AVIF/PNG from decoding as RGBA_F16, which MediaPipe rejects.
+            decoder.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
             int largest = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
             if (largest > maxSide) {
                 double scale = (double) maxSide / largest;
@@ -237,7 +239,7 @@ final class PhotoEngine {
 
     /**
      * Computes scale-invariant and exposure-normalized focus sharpness by resampling the eye ROI
-     * to a fixed width (96 px) before computing contrast-normalized RMS Laplacian.
+     * to a fixed width (160 px) before computing contrast-normalized RMS Laplacian.
      */
     static float sharpness(Bitmap bitmap, float midX, float midY, float eyeSpan) {
         int left = Math.max(0, (int) (midX - eyeSpan * 0.85f));

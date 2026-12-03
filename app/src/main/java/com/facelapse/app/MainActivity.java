@@ -80,7 +80,7 @@ public final class MainActivity extends ComponentActivity {
 
     private LinearLayout root;
     private String screen = "";
-    private int pageGeneration;
+    private volatile int pageGeneration;
     private boolean busy;
     private TextView progressText;
     private Button cancelJobButton;
@@ -471,25 +471,28 @@ public final class MainActivity extends ComponentActivity {
         if (!draftsDismissed && session.batchState().files.isEmpty()) {
             int generation = pageGeneration;
             ProjectStore activeStore = store;
+            int dayStart = snapshot.dayStart();
             session.decodePool().execute(() -> {
                 List<File> recovered = activeStore.recoveredDrafts();
                 if (recovered.isEmpty()) return;
+                LocalDate draftDay = ProjectStore.draftDay(recovered.get(0), dayStart);
                 main.post(() -> {
                     if (isDestroyed() || pageGeneration != generation || draftsDismissed) return;
                     recoverHost.removeAllViews();
                     LinearLayout recoverBar = UiKit.line(this);
                     recoverBar.setGravity(Gravity.CENTER_VERTICAL);
                     recoverBar.setPadding(0, 0, 0, UiKit.dp(this, 8));
-                    TextView prompt = UiKit.text(this,
-                            recovered.size() + (recovered.size() == 1 ? " unsaved selfie found" : " unsaved selfies found"),
-                            14, UiKit.ACCENT);
+                    String countLabel = recovered.size()
+                            + (recovered.size() == 1 ? " unsaved selfie" : " unsaved selfies")
+                            + " (" + UiKit.dayLabel(draftDay) + ")";
+                    TextView prompt = UiKit.text(this, countLabel, 14, UiKit.ACCENT);
                     recoverBar.addView(prompt, new LinearLayout.LayoutParams(0, -2, 1));
                     recoverBar.addView(UiKit.button(this, "Resume", false, () -> {
                         draftsDismissed = true;
                         ProjectSession.BatchState bs = session.batchState();
                         bs.files.clear();
                         bs.files.addAll(recovered);
-                        bs.day = today();
+                        bs.day = draftDay;
                         cameraController.showCamera(null);
                     }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40)));
                     LinearLayout.LayoutParams discardParams = new LinearLayout.LayoutParams(-2, UiKit.dp(this, 40));
@@ -509,16 +512,25 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout backupNotice = UiKit.line(this);
             backupNotice.setGravity(Gravity.CENTER_VERTICAL);
             backupNotice.setPadding(0, 0, 0, UiKit.dp(this, 8));
-            int extra = store.quarantinedOriginalsCount();
+            List<File> quarantined = store.quarantinedOriginals();
+            int extra = Math.max(store.quarantinedOriginalsCount(), quarantined.size());
             String msg = extra > 0
                     ? "Recovered timeline from backup index (" + extra
                             + (extra == 1 ? " extra original preserved)." : " extra originals preserved).")
                     : "Recovered timeline from backup index.";
             backupNotice.addView(UiKit.text(this, msg, 13, UiKit.ACCENT), new LinearLayout.LayoutParams(0, -2, 1));
+            if (!quarantined.isEmpty()) {
+                backupNotice.addView(UiKit.button(this, "Re-import", false, () -> {
+                    store.clearRecoveryNotice();
+                    importController.scanLocalFiles(quarantined);
+                }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 38)));
+            }
+            LinearLayout.LayoutParams dismissParams = new LinearLayout.LayoutParams(-2, UiKit.dp(this, 38));
+            dismissParams.leftMargin = UiKit.dp(this, 6);
             backupNotice.addView(UiKit.button(this, "Dismiss", false, () -> {
                 store.clearRecoveryNotice();
                 showTimeline();
-            }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 38)));
+            }), dismissParams);
             root.addView(backupNotice);
         }
 
@@ -1261,17 +1273,17 @@ public final class MainActivity extends ComponentActivity {
     void showRendered(ImageView image, File file, PhotoEngine.Pose pose, PhotoEngine.Pose target) {
         int generation = pageGeneration;
         int viewToken = renderTokenCounter.incrementAndGet();
-        image.setTag(viewToken);
+        AtomicInteger holder = image.getTag() instanceof AtomicInteger existing ? existing : new AtomicInteger();
+        holder.set(viewToken);
+        image.setTag(holder);
         session.decodePool().execute(() -> {
-            if (pageGeneration != generation || isDestroyed()
-                    || !Integer.valueOf(viewToken).equals(image.getTag())) {
+            if (pageGeneration != generation || isDestroyed() || holder.get() != viewToken) {
                 return;
             }
             try {
                 Bitmap bitmap = PhotoEngine.render(file, pose, target, 270, 360, 1100);
                 main.post(() -> {
-                    if (pageGeneration == generation && !isDestroyed()
-                            && Integer.valueOf(viewToken).equals(image.getTag())) {
+                    if (pageGeneration == generation && !isDestroyed() && holder.get() == viewToken) {
                         image.setImageBitmap(bitmap);
                     } else {
                         bitmap.recycle();
@@ -1427,7 +1439,7 @@ public final class MainActivity extends ComponentActivity {
         if (screen.equals("camera")) {
             cameraController.unbindCamera();
         }
-        if (editorController != null && !name.equals("editor")) {
+        if (editorController != null) {
             editorController.dispose();
             editorController = null;
         }
