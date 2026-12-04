@@ -169,6 +169,9 @@ final class VideoExporter {
             format.setInteger(MediaFormat.KEY_BIT_RATE, plan.bitrate());
             format.setInteger(MediaFormat.KEY_FRAME_RATE, outputFps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+            format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
 
             codec = plan.codecName() != null
                     ? MediaCodec.createByCodecName(plan.codecName())

@@ -313,9 +313,20 @@ final class ProjectSession {
     }
     MainActivity attachedActivity() { return attachedActivity; }
 
+    private volatile long lastNotificationUpdateMs;
+
     void updateProgress(String status) {
         ActiveJob<?> job = activeJob;
-        if (job != null) job.status = status;
+        if (job != null) {
+            job.status = status;
+            if (job.cancellable) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now - lastNotificationUpdateMs >= 250) {
+                    lastNotificationUpdateMs = now;
+                    FacelapseJobService.update(appContext, job.title, status, true);
+                }
+            }
+        }
         main.post(() -> {
             MainActivity live = attachedActivity;
             if (live != null) live.updateProgressText(status);

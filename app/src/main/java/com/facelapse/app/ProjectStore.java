@@ -331,18 +331,22 @@ final class ProjectStore {
     }
 
     private boolean tryMoveToQuarantine(File file) {
+        return tryPlaceInQuarantine(file) != null;
+    }
+
+    private File tryPlaceInQuarantine(File file) {
         try {
             if (!recoveredOriginals.isDirectory() && !recoveredOriginals.mkdirs()) {
-                return false;
+                return null;
             }
             File target = new File(recoveredOriginals, file.getName());
             if (target.exists()) {
                 target = new File(recoveredOriginals, file.getName() + "-" + UUID.randomUUID().toString().substring(0, 8));
             }
             Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            return true;
+            return target;
         } catch (IOException moveFailed) {
-            return false;
+            return null;
         }
     }
 
@@ -1104,6 +1108,43 @@ final class ProjectStore {
                     if (!inBackup) newlyProtected.add(name);
                 }
             }
+            // Stage any recovered originals packaged inside the backup BEFORE committing timeline.json,
+            // deduplicated by SHA-256 against already-present quarantined/restored originals so placement
+            // failures abort restore cleanly before committing.
+            int restoredRecoveredCount = 0;
+            if (backupRecoveredFiles != null && !backupRecoveredFiles.isEmpty()) {
+                LinkedHashSet<String> existingQuarantineDigests = new LinkedHashSet<>(restoredDigests);
+                for (File existingQ : quarantinedOriginals()) {
+                    try {
+                        existingQuarantineDigests.add(sha256(existingQ));
+                    } catch (Exception ignored) {}
+                }
+                for (File recoveredFile : backupRecoveredFiles) {
+                    if (recoveredFile == null || !recoveredFile.isFile()) continue;
+                    String recDigest;
+                    try {
+                        recDigest = sha256(recoveredFile);
+                    } catch (Exception unreadable) {
+                        throw new IOException("Couldn't verify recovered original from backup.", unreadable);
+                    }
+                    if (!existingQuarantineDigests.add(recDigest)) continue;
+                    File placed = tryPlaceInQuarantine(recoveredFile);
+                    if (placed != null) {
+                        created.add(placed);
+                        restoredRecoveredCount++;
+                    } else {
+                        String fallbackName = "recovered-" + UUID.randomUUID();
+                        File fallbackTarget = new File(originals, fallbackName);
+                        try {
+                            moveOrCopyVerified(recoveredFile, fallbackTarget);
+                        } catch (IOException moveError) {
+                            throw new IOException("Couldn't preserve recovered original from backup.", moveError);
+                        }
+                        created.add(fallbackTarget);
+                        newlyProtected.add(fallbackName);
+                    }
+                }
+            }
             if (!newlyProtected.isEmpty()) {
                 protectedOriginals.addAll(newlyProtected);
                 try {
@@ -1127,33 +1168,13 @@ final class ProjectStore {
             recoveredFromBackup = false;
 
             // Best-effort move of durably protected extra originals into recovered-originals/.
-            int preserved = newlyProtected.size();
+            int preserved = newlyProtected.size() + restoredRecoveredCount;
             boolean movedAny = false;
             for (String name : newlyProtected) {
                 File inPlace = new File(originals, name);
                 if (inPlace.isFile() && tryMoveToQuarantine(inPlace)) {
                     protectedOriginals.remove(name);
                     movedAny = true;
-                }
-            }
-            // Restore any quarantined originals packaged inside the backup ZIP as well.
-            if (backupRecoveredFiles != null && !backupRecoveredFiles.isEmpty()) {
-                for (File recoveredFile : backupRecoveredFiles) {
-                    if (recoveredFile == null || !recoveredFile.isFile()) continue;
-                    if (tryMoveToQuarantine(recoveredFile)) {
-                        preserved++;
-                    } else {
-                        String fallbackName = "recovered-" + UUID.randomUUID();
-                        File fallbackTarget = new File(originals, fallbackName);
-                        try {
-                            moveOrCopyVerified(recoveredFile, fallbackTarget);
-                            protectedOriginals.add(fallbackName);
-                            movedAny = true;
-                            preserved++;
-                        } catch (IOException ignored) {
-                            originalCleanupBlocked = true;
-                        }
-                    }
                 }
             }
             if (movedAny) {
@@ -1413,10 +1434,9 @@ final class ProjectStore {
             for (File source : files) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Import cancelled.");
                 try (InputStream input = Files.newInputStream(source.toPath())) {
-                    LocalDateTime modified = source.lastModified() > 0
-                            ? Instant.ofEpochMilli(source.lastModified()).atZone(ZoneId.systemDefault()).toLocalDateTime()
-                            : null;
-                    result.add(stagePhoto(input, stage, source.getName(), source.getName(), modified, dayStart,
+                    // Pass null fallback timestamp so EXIF-less recovered originals prompt for their real date
+                    // rather than silently receiving the recovery/restore file modification timestamp.
+                    result.add(stagePhoto(input, stage, source.getName(), source.getName(), null, dayStart,
                             existingDayPoses, detector, totalBytes, cancelled));
                     progress.accept(++count);
                 } catch (CancellationException | ImportBudgetException fatal) {

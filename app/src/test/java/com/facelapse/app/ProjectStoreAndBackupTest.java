@@ -746,6 +746,24 @@ public final class ProjectStoreAndBackupTest {
         assertEquals(1, restored.snapshot().frames().size());
         assertEquals(1, restored.snapshot().quarantinedOriginals().size());
         assertEquals(day2Digest, ProjectStore.sha256(restored.snapshot().quarantinedOriginals().get(0)));
+
+        // Restoring the same backup a second time deduplicates quarantined originals by SHA-256.
+        ProjectBackup.RestoreResult restoredAgain = ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(zipBytes.toByteArray()), dst.newRestoreStageDir(),
+                dst, 0L, c -> {}, () -> false);
+        assertEquals(1, restoredAgain.snapshot().quarantinedOriginals().size());
+
+        // If neither quarantine dir nor protected inventory can be persisted, restore MUST fail before committing!
+        File blockedDstDir = temp.newFolder("backup-blocked-recovered");
+        ProjectStore blockedDst = new ProjectStore(blockedDstDir, STUB_WRITER);
+        Files.write(new File(blockedDstDir, "recovered-originals").toPath(), "file-blocker".getBytes(StandardCharsets.UTF_8));
+        File invBlocker = new File(blockedDstDir, "recovered-originals.json");
+        assertTrue(invBlocker.mkdirs());
+        Files.write(new File(invBlocker, "keep").toPath(), "x".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IOException.class, () -> ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(zipBytes.toByteArray()), blockedDst.newRestoreStageDir(),
+                blockedDst, 0L, c -> {}, () -> false));
+        assertTrue(blockedDst.snapshot().frames().isEmpty());
     }
 
     @Test

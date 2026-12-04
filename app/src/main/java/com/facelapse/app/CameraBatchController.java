@@ -117,7 +117,9 @@ final class CameraBatchController {
         state.lastCue = cue;
         if (state.day == null) state.day = host.today();
         LinearLayout root = host.openPage("camera");
-        UiKit.bar(host, root, "Today’s batch", this::leaveCamera, null, null, null);
+        String cameraTitle = state.day.equals(host.today())
+                ? "Today’s batch" : "Batch · " + UiKit.dayLabel(state.day);
+        UiKit.bar(host, root, cameraTitle, this::leaveCamera, null, null, null);
 
         FrameLayout stage = new FrameLayout(host);
         // Keep the viewfinder 3:4 in both portrait and landscape so eye targets and captured ViewPort crop agree 1:1.
@@ -462,11 +464,16 @@ final class CameraBatchController {
         previewRow.addView(candidateView, new LinearLayout.LayoutParams(0, -1, 1));
         root.addView(previewRow, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        // Safe default: keep the existing saved photo.
-        UiKit.addButton(host, root, "Keep existing photo", true, () -> {
-            clearBatch();
-            host.showTimeline();
-        }, 12);
+        // Safe default: keep the existing saved photo (confirm before discarding captured drafts).
+        UiKit.addButton(host, root, "Keep existing photo", true, () -> new AlertDialog.Builder(host)
+                .setTitle("Discard captured shots?")
+                .setMessage("Keep your saved photo for " + UiKit.dayLabel(day)
+                        + " and discard the shots from this batch?")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Discard batch", (d, w) -> {
+                    clearBatch();
+                    host.showTimeline();
+                }).show(), 12);
         UiKit.addButton(host, root, "Save to another date", false, () -> host.pickDate(day, chosenDate ->
                 saveOrConfirmCapture(choice, chosenDate)), 8);
         UiKit.addButton(host, root, "Replace photo", false, () -> saveChoice(choice, day), 8);
@@ -550,6 +557,11 @@ final class CameraBatchController {
         root.addView(label);
         UiKit.addButton(host, root, "View timeline", true, host::showTimeline, 14);
         if (!host.snapshot().framed() && frame.pose() != null) {
+            TextView baseplateNote = UiKit.text(host,
+                    "A baseplate locks eye alignment for future batches and imports. You can change it anytime in Settings.",
+                    13, UiKit.MUTED);
+            baseplateNote.setPadding(UiKit.dp(host, 2), UiKit.dp(host, 8), 0, 0);
+            root.addView(baseplateNote);
             UiKit.addButton(host, root, "Use as framing baseplate", false,
                     () -> host.openFrameBaseplate(frame, "timeline"), 8);
         }
@@ -643,8 +655,7 @@ final class CameraBatchController {
             }
 
             @Override public void onViewRecycled(@NonNull ChoiceRowHolder holder) {
-                holder.thumb.setTag(null);
-                holder.thumb.setImageDrawable(null);
+                MainActivity.cancelRendered(holder.thumb);
             }
 
             @Override public int getItemCount() {

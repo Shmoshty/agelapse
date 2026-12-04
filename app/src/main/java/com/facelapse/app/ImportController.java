@@ -573,6 +573,10 @@ final class ImportController {
                 });
             }
 
+            @Override public void onViewRecycled(@NonNull AlternativeHolder holder) {
+                MainActivity.cancelRendered(holder.photo);
+            }
+
             @Override public int getItemCount() {
                 return group.size();
             }
@@ -712,7 +716,7 @@ final class ImportController {
             state.incoming.put(day, new ProjectSession.ImportState.StagedPick(
                     existing.photo().withPose(selectedPose), existing.sourceGroupDay()));
         }
-        reviewImportAlignment(index);
+        reviewImportAlignment(indexOfAlignmentCandidate(day));
     }
 
     void resumeAlignmentReview() {

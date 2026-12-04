@@ -101,7 +101,9 @@ final class AlignmentAdjustController {
             UiKit.addAction(host, blendRow, "Photo", () -> previewView.setAlpha(1f));
             controls.addView(blendRow);
         } else {
-            String caption = isReferenceFrame
+            String caption = editingActiveBaseplate
+                    ? UiKit.dayLabel(frame.day()) + " · Rings mark the new timeline eye position"
+                    : isReferenceFrame
                     ? UiKit.dayLabel(frame.day()) + " · Align eyes to the guide rings"
                     : UiKit.dayLabel(frame.day());
             UiKit.paddedText(host, controls, caption);

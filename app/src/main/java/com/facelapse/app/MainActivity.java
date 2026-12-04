@@ -215,7 +215,14 @@ public final class MainActivity extends ComponentActivity {
                     case "camera" -> cameraController.leaveCamera();
                     case "saved" -> showTimeline();
                     case "choices" -> cameraController.showCamera(null);
-                    case "batchAlignment", "captureConflict" -> cameraController.showChoices(null);
+                    case "batchAlignment" -> cameraController.showChoices(null);
+                    case "captureConflict" -> {
+                        if (session.batchState().reviewingChoice != null) {
+                            cameraController.reviewBatchChoice(session.batchState().reviewingChoice);
+                        } else {
+                            cameraController.showChoices(null);
+                        }
+                    }
                     case "importAlignment" -> importController.showImportSummary();
                     case "importReview", "importSummary" -> importController.confirmCancel();
                     case "baseplate" -> settingsController.returnFromBaseplate();
@@ -679,6 +686,9 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout actions = UiKit.line(this);
         UiKit.addAction(this, actions, "Import", this::pickDocuments);
         if (!frames.isEmpty()) UiKit.addAction(this, actions, "Edit", this::openEditor);
+        if (!frames.isEmpty() && customization != null) {
+            UiKit.addAction(this, actions, "Adjust view", () -> setCustomizationVisible(!customizeOpen));
+        }
         if (frames.size() > 1) UiKit.addAction(this, actions, "Compare", this::showCompare);
         LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(-1, -2);
         actionParams.topMargin = UiKit.dp(this, 8);
@@ -953,7 +963,8 @@ public final class MainActivity extends ComponentActivity {
 
     void confirmDeleteFrame(ProjectStore.Frame frame, Consumer<MainActivity> onDeleted,
                             Consumer<MainActivity> onNotDeleted) {
-        boolean isBaseplate = snapshot.reference() != null && snapshot.reference().id().equals(frame.id());
+        boolean isBaseplate = snapshot.framed()
+                && snapshot.reference() != null && snapshot.reference().id().equals(frame.id());
         int totalRemaining = Math.max(0, snapshot.frames().size() - 1);
         ProjectSession activeSession = session;
         ProjectStore targetStore = store;
@@ -1323,6 +1334,13 @@ public final class MainActivity extends ComponentActivity {
         showRendered(image, file, pose, snapshot == null ? null : snapshot.alignment());
     }
 
+    static void cancelRendered(ImageView image) {
+        if (image.getTag() instanceof AtomicInteger existing) {
+            existing.set(0);
+        }
+        image.setImageDrawable(null);
+    }
+
     void showRendered(ImageView image, File file, PhotoEngine.Pose pose, PhotoEngine.Pose target) {
         int generation = pageGeneration;
         int viewToken = renderTokenCounter.incrementAndGet();
@@ -1336,7 +1354,8 @@ public final class MainActivity extends ComponentActivity {
             try {
                 Bitmap bitmap = PhotoEngine.render(file, pose, target, 270, 360, 1100);
                 main.post(() -> {
-                    if (pageGeneration == generation && !isDestroyed() && holder.get() == viewToken) {
+                    if (pageGeneration == generation && !isDestroyed()
+                            && image.getTag() == holder && holder.get() == viewToken) {
                         image.setImageBitmap(bitmap);
                     } else {
                         bitmap.recycle();
@@ -1383,10 +1402,14 @@ public final class MainActivity extends ComponentActivity {
                                 BiConsumer<MainActivity, T> complete,
                                 BiConsumer<MainActivity, Exception> failure) {
         ProjectSession activeSession = session;
+        Context appContext = getApplicationContext();
         ProjectSession.ActiveJob<T> job = new ProjectSession.ActiveJob<>(
                 title, status, cancellable, complete, failure);
         activeSession.setActiveJob(job);
         showBusyScreen(job);
+        if (cancellable) {
+            FacelapseJobService.start(appContext, title, status, true);
+        }
 
         activeSession.projectWriter().submit(() -> {
             try {
@@ -1400,6 +1423,10 @@ public final class MainActivity extends ComponentActivity {
                 job.error = error instanceof Exception ex
                         ? ex : new IOException("The operation could not complete due to a device error.", error);
                 job.finished = true;
+            } finally {
+                if (cancellable) {
+                    FacelapseJobService.stop(appContext);
+                }
             }
             main.post(() -> {
                 MainActivity live = activeSession.attachedActivity();
