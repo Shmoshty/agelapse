@@ -53,8 +53,26 @@ final class VideoExporter {
     }
 
     private static final int DEFAULT_BITRATE = 6_000_000;
+    private static final int MAX_TARGET_BITRATE = 14_000_000;
 
     record EncoderPlan(String codecName, int width, int height, int bitrate, boolean hardware) {}
+
+    /** Scales target AVC bitrate with output pixels and photo speed (high-speed timelapses have low inter-frame redundancy). */
+    static int desiredBitrateFor(int width, int height, int photosPerSecond) {
+        double areaScale = Math.max(0.75, (width * (double) height) / (1080.0 * 1440.0));
+        double speedScale = 1.0 + Math.max(0, photosPerSecond - 6) * 0.045;
+        int target = (int) Math.round(DEFAULT_BITRATE * areaScale * speedScale);
+        return Math.max(DEFAULT_BITRATE, Math.min(MAX_TARGET_BITRATE, target));
+    }
+
+    /** Estimates temp MP4 disk headroom needed before rendering starts. */
+    static long estimatedRequiredBytes(int frameCount, TimelinePresentation presentation) {
+        Framing framing = presentation.framing();
+        int bitrate = desiredBitrateFor(framing.width, framing.height, presentation.speed());
+        double seconds = Math.max(1.0, frameCount / (double) Math.max(1, presentation.speed()));
+        long estimatedVideoBytes = (long) Math.ceil(seconds * (bitrate / 8.0) * 1.25);
+        return estimatedVideoBytes + 32L * 1024 * 1024;
+    }
 
     /** Non-retryable error reading/rendering a source frame (should not trigger codec fallback retries). */
     static final class FrameRenderException extends IOException {
@@ -94,7 +112,7 @@ final class VideoExporter {
         if (frames.isEmpty()) throw new IOException("There are no photos in that range.");
         if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
 
-        List<EncoderPlan> candidates = selectEncoders(framing.width, framing.height);
+        List<EncoderPlan> candidates = selectEncoders(framing.width, framing.height, presentation.speed());
         int decodeLimit = decodeLimitFor(presentation);
         Exception lastError = null;
         for (EncoderPlan plan : candidates) {
@@ -207,7 +225,8 @@ final class VideoExporter {
         }
     }
 
-    private static List<EncoderPlan> selectEncoders(int desiredWidth, int desiredHeight) {
+    private static List<EncoderPlan> selectEncoders(int desiredWidth, int desiredHeight, int speed) {
+        int desiredBitrate = desiredBitrateFor(desiredWidth, desiredHeight, speed);
         MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
         List<EncoderPlan> hardwareRate = new ArrayList<>();
         List<EncoderPlan> hardwareSize = new ArrayList<>();
@@ -222,8 +241,8 @@ final class VideoExporter {
             boolean hardware = info.isHardwareAccelerated();
             android.util.Range<Integer> bitrateRange = video.getBitrateRange();
             int bitrate = bitrateRange != null
-                    ? clampBitrate(DEFAULT_BITRATE, bitrateRange.getLower(), bitrateRange.getUpper())
-                    : DEFAULT_BITRATE;
+                    ? clampBitrate(desiredBitrate, bitrateRange.getLower(), bitrateRange.getUpper())
+                    : desiredBitrate;
 
             int width = desiredWidth;
             int height = desiredHeight;
@@ -248,7 +267,7 @@ final class VideoExporter {
         ordered.addAll(hardwareSize);
         ordered.addAll(softwareRate);
         ordered.addAll(softwareSize);
-        ordered.add(new EncoderPlan(null, desiredWidth, desiredHeight, DEFAULT_BITRATE, false));
+        ordered.add(new EncoderPlan(null, desiredWidth, desiredHeight, desiredBitrate, false));
         return ordered;
     }
 
@@ -289,8 +308,10 @@ final class VideoExporter {
                     if (track >= 0) throw new IOException("The video encoder changed format.");
                     track = muxer.addTrack(codec.getOutputFormat());
                     muxer.start();
+                    deadline = android.os.SystemClock.elapsedRealtime() + 15000;
                 }
                 if (index >= 0) {
+                    deadline = android.os.SystemClock.elapsedRealtime() + 15000;
                     try {
                         if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                             ByteBuffer data = codec.getOutputBuffer(index);

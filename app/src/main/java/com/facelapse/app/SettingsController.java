@@ -94,6 +94,17 @@ final class SettingsController {
         LinearLayout.LayoutParams importParams = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 52));
         importParams.topMargin = UiKit.dp(host, 8);
         settings.addView(UiKit.button(host, "Import baseplate", true, host::launchBaseplatePicker), importParams);
+        if (snapshot.framed()) {
+            LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 52));
+            resetParams.topMargin = UiKit.dp(host, 8);
+            ProjectStore targetStore = host.store();
+            settings.addView(UiKit.button(host, "Reset to default framing", false, () ->
+                    host.updateProject("Restoring default framing", targetStore::clearBaseplateFraming, live -> {
+                        live.session().evictPreviews();
+                        live.session().warmMissingPreviewsAsync(live.snapshot(), live.selectedIndex());
+                        live.showSettings();
+                    })), resetParams);
+        }
 
         UiKit.paddedText(host, settings, "Project day");
         LocalTime start = LocalTime.of(snapshot.dayStart() / 60, snapshot.dayStart() % 60);

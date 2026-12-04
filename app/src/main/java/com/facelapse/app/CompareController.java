@@ -18,6 +18,7 @@ import java.util.Locale;
 /** Side-by-side and adjustable-opacity overlay comparison between any two timeline frames. */
 final class CompareController {
     private final MainActivity host;
+    private final ProjectSession.CompareState state;
     private final int generation;
     private final List<ProjectStore.Frame> frames;
     private final FrameLayout stage;
@@ -26,19 +27,22 @@ final class CompareController {
     private LinearLayout overlayControls;
     private Button sideBySide;
     private Button overlay;
-    private int opacity = 50;
 
     CompareController(MainActivity host, List<ProjectStore.Frame> frames) {
         this.host = host;
+        this.state = host.session().compareState();
         this.generation = host.pageGeneration();
         this.frames = frames;
         this.stage = new FrameLayout(host);
-        this.first = new CompareFrame("First photo");
-        this.second = new CompareFrame("Second photo");
+        this.first = new CompareFrame("First photo", pos -> state.firstIndex = pos);
+        this.second = new CompareFrame("Second photo", pos -> state.secondIndex = pos);
     }
 
     void show(LinearLayout root, int initialSelected) {
-        UiKit.bar(host, root, "Compare", host::showTimeline, "Swap", this::swap, null);
+        UiKit.bar(host, root, "Compare", () -> {
+            state.reset();
+            host.showTimeline();
+        }, "Swap", this::swap, null);
         LinearLayout modes = UiKit.line(host);
         sideBySide = UiKit.button(host, "Side by side", false, () -> setMode(false));
         overlay = UiKit.button(host, "Overlay", false, () -> setMode(true));
@@ -52,14 +56,14 @@ final class CompareController {
 
         overlayControls = UiKit.line(host);
         overlayControls.setGravity(Gravity.CENTER_VERTICAL);
-        TextView opacityLabel = UiKit.text(host, host.getString(R.string.compare_opacity, opacity), 14, UiKit.MUTED);
+        TextView opacityLabel = UiKit.text(host, host.getString(R.string.compare_opacity, state.opacity), 14, UiKit.MUTED);
         overlayControls.addView(opacityLabel);
         SeekBar alpha = UiKit.slider(host, 100, "Second photo opacity", false, value -> {
-            opacity = value;
+            state.opacity = value;
             opacityLabel.setText(host.getString(R.string.compare_opacity, value));
             second.image.setAlpha(value / 100f);
         });
-        alpha.setProgress(opacity);
+        alpha.setProgress(state.opacity);
         overlayControls.addView(alpha, new LinearLayout.LayoutParams(0, UiKit.dp(host, 46), 1));
 
         if (UiKit.isCompactLandscape(host)) {
@@ -86,19 +90,25 @@ final class CompareController {
             root.addView(second.controls());
         }
 
-        first.select(initialSelected == 0 ? frames.size() - 1 : 0);
-        second.select(initialSelected);
-        setMode(false);
+        if (!state.initialized) {
+            state.firstIndex = initialSelected == 0 ? frames.size() - 1 : 0;
+            state.secondIndex = initialSelected;
+            state.initialized = true;
+        }
+        first.select(state.firstIndex);
+        second.select(state.secondIndex);
+        setMode(state.overlayMode);
     }
 
     private void setMode(boolean useOverlay) {
+        state.overlayMode = useOverlay;
         if (first.image.getParent() instanceof ViewGroup parent) parent.removeView(first.image);
         if (second.image.getParent() instanceof ViewGroup parent) parent.removeView(second.image);
         stage.removeAllViews();
         styleMode(sideBySide, !useOverlay);
         styleMode(overlay, useOverlay);
         overlayControls.setVisibility(useOverlay ? View.VISIBLE : View.GONE);
-        second.image.setAlpha(useOverlay ? opacity / 100f : 1f);
+        second.image.setAlpha(useOverlay ? state.opacity / 100f : 1f);
         if (useOverlay) {
             stage.addView(first.image, new FrameLayout.LayoutParams(-1, -1));
             stage.addView(second.image, new FrameLayout.LayoutParams(-1, -1));
@@ -127,6 +137,7 @@ final class CompareController {
     private final class CompareFrame {
         private final ImageView image = new ImageView(host);
         private final String label;
+        private final java.util.function.IntConsumer onSelected;
         private Button date;
         private SeekBar slider;
         private ImageButton previous;
@@ -134,8 +145,9 @@ final class CompareController {
         private int position;
         private int request;
 
-        CompareFrame(String label) {
+        CompareFrame(String label, java.util.function.IntConsumer onSelected) {
             this.label = label;
+            this.onSelected = onSelected;
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
         }
 
@@ -165,6 +177,7 @@ final class CompareController {
 
         void select(int index) {
             position = Math.max(0, Math.min(index, frames.size() - 1));
+            onSelected.accept(position);
             ProjectStore.Frame frame = frames.get(position);
             String day = UiKit.dayLabel(frame.day());
             date.setText(host.getString(R.string.compare_frame_label, label, day));

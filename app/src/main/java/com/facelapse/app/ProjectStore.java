@@ -684,12 +684,12 @@ final class ProjectStore {
         UndoState previous = undo;
         TreeMap<LocalDate, Frame> updated = new TreeMap<>();
         for (Frame frame : previous.frames()) updated.put(frame.day(), frame);
+        List<File> created = new ArrayList<>();
+        boolean committed = false;
         try {
-            for (Frame frame : updated.values()) {
-                savePreview(frame, previous.framed() ? previous.reference() : null);
-            }
+            // Render only the active reference preview immediately (O(1)); other previews regenerate lazily.
             if (previous.reference() != null) {
-                savePreview(previous.reference(), previous.framed() ? previous.reference() : null);
+                savePreview(previous.reference(), previous.framed() ? previous.reference() : null, created);
             }
             writeIndex(updated, previous.reference(), previous.framed(), dayStart, previous.customOrder());
             frames.clear();
@@ -698,9 +698,21 @@ final class ProjectStore {
             framed = previous.framed();
             customOrder = List.copyOf(previous.customOrder());
             undo = null;
+            committed = true;
         } finally {
-            removeUnusedFiles();
+            if (committed) removeUnusedFiles();
+            else deleteCreated(created);
         }
+    }
+
+    /** Resets custom baseplate framing back to default centered eye targets while keeping the ranking reference. */
+    synchronized void clearBaseplateFraming() throws Exception {
+        if (!framed) return;
+        UndoState previous = captureUndo("Default framing restored");
+        writeIndex(frames, reference, false, dayStart, customOrder);
+        framed = false;
+        undo = previous;
+        removeUnusedFiles();
     }
 
     void setReference(Frame frame, Consumer<Integer> progress) throws Exception {
@@ -952,10 +964,24 @@ final class ProjectStore {
                                  Frame restoredReference, boolean restoredFramed, int restoredDayStart,
                                  List<String> restoredOrder, Consumer<Integer> progress,
                                  BooleanSupplier cancelled) throws Exception {
+        replaceAll(restoredFrames, sourceFiles, restoredReference, restoredFramed, restoredDayStart,
+                restoredOrder, List.of(), progress, cancelled);
+    }
+
+    /**
+     * Atomically replaces the entire project using freshly-assigned local IDs and verified staged files.
+     * Existing originals are never reused without verification; move is zero-copy when on the same volume.
+     * Previews beyond the baseplate and latest frame regenerate lazily in the background.
+     */
+    synchronized void replaceAll(List<Frame> restoredFrames, Map<String, File> sourceFiles,
+                                 Frame restoredReference, boolean restoredFramed, int restoredDayStart,
+                                 List<String> restoredOrder, List<File> backupRecoveredFiles,
+                                 Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
         TreeMap<LocalDate, Frame> updated = new TreeMap<>();
         List<File> created = new ArrayList<>();
         boolean committed = false;
         try {
+            int moved = 0;
             for (Frame frame : restoredFrames) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
                 validateFrameId(frame.id());
@@ -970,6 +996,7 @@ final class ProjectStore {
                 moveOrCopyVerified(source, target);
                 created.add(target);
                 updated.put(frame.day(), frame);
+                progress.accept(++moved);
             }
             if (restoredReference != null) {
                 validateFrameId(restoredReference.id());
@@ -985,14 +1012,18 @@ final class ProjectStore {
                     created.add(target);
                 }
             }
-            int count = 0;
-            for (Frame frame : updated.values()) {
-                if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
-                savePreview(frame, restoredFramed ? restoredReference : null, created);
-                progress.accept(++count);
-            }
+            // Render only the baseplate and latest (visible) frame immediately (O(1)); remaining previews warm lazily.
+            Frame baseplate = restoredFramed ? restoredReference : null;
             if (restoredReference != null) {
-                savePreview(restoredReference, restoredFramed ? restoredReference : null, created);
+                if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
+                savePreview(restoredReference, baseplate, created);
+            }
+            if (!updated.isEmpty()) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
+                savePreview(updated.lastEntry().getValue(), baseplate, created);
+                if (restoredReference == null) {
+                    savePreview(updated.firstEntry().getValue(), null, created);
+                }
             }
             int clampedStart = Math.max(0, Math.min(1439, restoredDayStart));
             // Identify and durably protect any pre-existing extra originals BEFORE overwriting timeline.json,
@@ -1052,6 +1083,26 @@ final class ProjectStore {
                 if (inPlace.isFile() && tryMoveToQuarantine(inPlace)) {
                     protectedOriginals.remove(name);
                     movedAny = true;
+                }
+            }
+            // Restore any quarantined originals packaged inside the backup ZIP as well.
+            if (backupRecoveredFiles != null && !backupRecoveredFiles.isEmpty()) {
+                for (File recoveredFile : backupRecoveredFiles) {
+                    if (recoveredFile == null || !recoveredFile.isFile()) continue;
+                    if (tryMoveToQuarantine(recoveredFile)) {
+                        preserved++;
+                    } else {
+                        String fallbackName = "recovered-" + UUID.randomUUID();
+                        File fallbackTarget = new File(originals, fallbackName);
+                        try {
+                            moveOrCopyVerified(recoveredFile, fallbackTarget);
+                            protectedOriginals.add(fallbackName);
+                            movedAny = true;
+                            preserved++;
+                        } catch (IOException ignored) {
+                            originalCleanupBlocked = true;
+                        }
+                    }
                 }
             }
             if (movedAny) {
@@ -1198,7 +1249,10 @@ final class ProjectStore {
         }
         File[] thumbnails = previews.listFiles();
         if (thumbnails != null) {
-            for (File file : thumbnails) if (!retainedPreviews.contains(file.getName())) file.delete();
+            for (File file : thumbnails) {
+                String name = file.getName();
+                if (!name.endsWith(".tmp") && !retainedPreviews.contains(name)) file.delete();
+            }
         }
     }
 

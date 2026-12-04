@@ -1,7 +1,11 @@
 package com.facelapse.app;
 
+import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -18,8 +22,8 @@ import java.util.Locale;
 
 /**
  * Interactive per-frame manual alignment screen (horizontal, vertical, zoom, tilt) with
- * optional baseplate ghost overlay so users can correct imperfect landmark detections or
- * salvage photos where automatic detection failed.
+ * hardware-accelerated matrix preview (zero per-drag bitmap allocations) and either a baseplate
+ * ghost overlay or eye-target guide rings when adjusting the active baseplate itself.
  */
 final class AlignmentAdjustController {
     private static final int SHIFT_STEPS = 60;      // -15.0% .. +15.0% in 0.5% steps
@@ -30,32 +34,29 @@ final class AlignmentAdjustController {
     private final MainActivity host;
     private final ProjectSession.AdjustState state;
     private final int generation;
-    private final ImageView previewImage;
+    private final AdjustedPhotoView previewView;
     private Bitmap sourceBitmap;
-    private Bitmap renderedBitmap;
     private PhotoEngine.Pose basePose;
     private PhotoEngine.Pose targetPose;
+    private SeekBar dxBar;
+    private SeekBar dyBar;
+    private SeekBar zoomBar;
+    private SeekBar tiltBar;
     private boolean disposed;
 
     AlignmentAdjustController(MainActivity host, ProjectSession.AdjustState state) {
         this.host = host;
         this.state = state;
         this.generation = host.pageGeneration();
-        this.previewImage = new ImageView(host);
+        this.previewView = new AdjustedPhotoView(host);
     }
 
     void dispose() {
         if (disposed) return;
         disposed = true;
-        previewImage.setImageDrawable(null);
-        if (renderedBitmap != null && !renderedBitmap.isRecycled()) {
-            renderedBitmap.recycle();
-        }
-        renderedBitmap = null;
-        if (sourceBitmap != null && !sourceBitmap.isRecycled()) {
-            sourceBitmap.recycle();
-        }
+        // Clear references without calling recycle() synchronously on the UI thread while RenderThread may still draw.
         sourceBitmap = null;
+        previewView.clear();
     }
 
     void show(LinearLayout root) {
@@ -67,7 +68,8 @@ final class AlignmentAdjustController {
         ProjectStore.Snapshot snapshot = host.snapshot();
         targetPose = snapshot.alignment();
         ProjectStore.Frame reference = snapshot.reference();
-        boolean showGhost = reference != null && !reference.id().equals(frame.id());
+        boolean isReferenceFrame = reference != null && reference.id().equals(frame.id());
+        boolean showGhost = reference != null && !isReferenceFrame;
 
         UiKit.bar(host, root, "Adjust alignment", this::cancel, "Reset", this::resetSliders, null);
 
@@ -80,57 +82,61 @@ final class AlignmentAdjustController {
             ghost.setContentDescription("Baseplate");
             stage.addView(ghost, new FrameLayout.LayoutParams(-1, -1));
             host.showRendered(ghost, snapshot.originalFile(reference), reference.pose(), targetPose);
-            previewImage.setAlpha(0.55f);
+            previewView.setAlpha(0.55f);
         } else {
-            previewImage.setAlpha(1f);
+            previewView.setAlpha(1f);
+            previewView.setGuideTarget(PhotoEngine.targetEyes(targetPose,
+                    PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT));
         }
-        previewImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        previewImage.setContentDescription("Adjusted photo preview");
-        stage.addView(previewImage, new FrameLayout.LayoutParams(-1, -1));
+        previewView.setContentDescription("Adjusted photo preview");
+        stage.addView(previewView, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout controls = UiKit.column(host);
         if (showGhost) {
             LinearLayout blendRow = UiKit.line(host);
-            UiKit.addAction(host, blendRow, "Baseplate", () -> previewImage.setAlpha(0f));
-            UiKit.addAction(host, blendRow, "Blend", () -> previewImage.setAlpha(0.55f));
-            UiKit.addAction(host, blendRow, "Photo", () -> previewImage.setAlpha(1f));
+            UiKit.addAction(host, blendRow, "Baseplate", () -> previewView.setAlpha(0f));
+            UiKit.addAction(host, blendRow, "Blend", () -> previewView.setAlpha(0.55f));
+            UiKit.addAction(host, blendRow, "Photo", () -> previewView.setAlpha(1f));
             controls.addView(blendRow);
         } else {
-            UiKit.paddedText(host, controls, UiKit.dayLabel(frame.day()));
+            String caption = isReferenceFrame
+                    ? UiKit.dayLabel(frame.day()) + " · Align eyes to the guide rings"
+                    : UiKit.dayLabel(frame.day());
+            UiKit.paddedText(host, controls, caption);
         }
 
         TextView dxLabel = UiKit.text(host, formatShift("Horizontal", state.dxSteps), 13, UiKit.MUTED);
-        SeekBar dxBar = UiKit.slider(host, SHIFT_STEPS, "Horizontal shift", true, progress -> {
+        dxBar = UiKit.slider(host, SHIFT_STEPS, "Horizontal shift", true, progress -> {
             state.dxSteps = progress - SHIFT_STEPS / 2;
             dxLabel.setText(formatShift("Horizontal", state.dxSteps));
-            renderLive();
+            updateLiveMatrix();
         });
         dxBar.setProgress(state.dxSteps + SHIFT_STEPS / 2);
         addSliderRow(controls, dxLabel, dxBar);
 
         TextView dyLabel = UiKit.text(host, formatShift("Vertical", state.dySteps), 13, UiKit.MUTED);
-        SeekBar dyBar = UiKit.slider(host, SHIFT_STEPS, "Vertical shift", true, progress -> {
+        dyBar = UiKit.slider(host, SHIFT_STEPS, "Vertical shift", true, progress -> {
             state.dySteps = progress - SHIFT_STEPS / 2;
             dyLabel.setText(formatShift("Vertical", state.dySteps));
-            renderLive();
+            updateLiveMatrix();
         });
         dyBar.setProgress(state.dySteps + SHIFT_STEPS / 2);
         addSliderRow(controls, dyLabel, dyBar);
 
         TextView zoomLabel = UiKit.text(host, host.getString(R.string.timeline_zoom, state.zoomPercent), 13, UiKit.MUTED);
-        SeekBar zoomBar = UiKit.slider(host, ZOOM_MAX - ZOOM_MIN, "Zoom", true, progress -> {
+        zoomBar = UiKit.slider(host, ZOOM_MAX - ZOOM_MIN, "Zoom", true, progress -> {
             state.zoomPercent = ZOOM_MIN + progress;
             zoomLabel.setText(host.getString(R.string.timeline_zoom, state.zoomPercent));
-            renderLive();
+            updateLiveMatrix();
         });
         zoomBar.setProgress(Math.max(0, Math.min(ZOOM_MAX - ZOOM_MIN, state.zoomPercent - ZOOM_MIN)));
         addSliderRow(controls, zoomLabel, zoomBar);
 
         TextView tiltLabel = UiKit.text(host, formatTilt(state.tiltSteps), 13, UiKit.MUTED);
-        SeekBar tiltBar = UiKit.slider(host, TILT_STEPS, "Tilt rotation", true, progress -> {
+        tiltBar = UiKit.slider(host, TILT_STEPS, "Tilt rotation", true, progress -> {
             state.tiltSteps = progress - TILT_STEPS / 2;
             tiltLabel.setText(formatTilt(state.tiltSteps));
-            renderLive();
+            updateLiveMatrix();
         });
         tiltBar.setProgress(state.tiltSteps + TILT_STEPS / 2);
         addSliderRow(controls, tiltLabel, tiltBar);
@@ -168,7 +174,7 @@ final class AlignmentAdjustController {
                     basePose = frame.pose() != null ? frame.pose()
                             : PhotoEngine.defaultManualPose(decoded.getWidth() / (float) decoded.getHeight());
                     saveButton.setEnabled(true);
-                    renderLive();
+                    updateLiveMatrix();
                 });
             } catch (IOException error) {
                 host.runOnUiThread(() -> {
@@ -197,23 +203,22 @@ final class AlignmentAdjustController {
                 state.tiltSteps * 0.5f);
     }
 
-    private void renderLive() {
+    private void updateLiveMatrix() {
         if (disposed || sourceBitmap == null || sourceBitmap.isRecycled() || basePose == null) return;
         PhotoEngine.Pose adjusted = currentPose();
         Matrix alignment = PhotoEngine.transform(adjusted, targetPose,
                 sourceBitmap.getWidth(), sourceBitmap.getHeight(),
                 PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
-        Bitmap next = PhotoEngine.render(sourceBitmap, alignment,
-                PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
-        Bitmap previous = renderedBitmap;
-        renderedBitmap = next;
-        previewImage.setImageBitmap(next);
-        if (previous != null && !previous.isRecycled()) previous.recycle();
+        previewView.setFrame(sourceBitmap, alignment);
     }
 
     private void resetSliders() {
         state.resetAdjustments();
-        host.showAdjustAlignment();
+        if (dxBar != null) dxBar.setProgress(SHIFT_STEPS / 2);
+        if (dyBar != null) dyBar.setProgress(SHIFT_STEPS / 2);
+        if (zoomBar != null) zoomBar.setProgress(100 - ZOOM_MIN);
+        if (tiltBar != null) tiltBar.setProgress(TILT_STEPS / 2);
+        updateLiveMatrix();
     }
 
     private void save() {
@@ -245,5 +250,69 @@ final class AlignmentAdjustController {
     private static String formatTilt(int halfDegreeSteps) {
         double deg = halfDegreeSteps * 0.5;
         return String.format(Locale.US, "Tilt: %+.1f°", deg);
+    }
+
+    /** Hardware-accelerated matrix preview View with optional eye-target rings; zero allocations per drag. */
+    private static final class AdjustedPhotoView extends View {
+        private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Matrix alignmentMatrix = new Matrix();
+        private final Matrix drawMatrix = new Matrix();
+        private final RectF frameRect = new RectF();
+        private Bitmap bitmap;
+        private float[] guideEyes;
+
+        AdjustedPhotoView(Context context) {
+            super(context);
+            ringPaint.setColor(UiKit.ACCENT);
+            ringPaint.setAlpha(210);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(Math.round(2 * context.getResources().getDisplayMetrics().density));
+        }
+
+        void setGuideTarget(float[] eyes) {
+            this.guideEyes = eyes;
+            invalidate();
+        }
+
+        void setFrame(Bitmap source, Matrix alignment) {
+            this.bitmap = source;
+            this.alignmentMatrix.set(alignment);
+            invalidate();
+        }
+
+        void clear() {
+            this.bitmap = null;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float scale = Math.min(w / (float) PhotoEngine.PREVIEW_WIDTH,
+                    h / (float) PhotoEngine.PREVIEW_HEIGHT);
+            float drawW = PhotoEngine.PREVIEW_WIDTH * scale;
+            float drawH = PhotoEngine.PREVIEW_HEIGHT * scale;
+            float left = (w - drawW) * 0.5f;
+            float top = (h - drawH) * 0.5f;
+            frameRect.set(left, top, left + drawW, top + drawH);
+
+            if (bitmap != null && !bitmap.isRecycled()) {
+                canvas.save();
+                canvas.clipRect(frameRect);
+                drawMatrix.set(alignmentMatrix);
+                drawMatrix.postScale(scale, scale);
+                drawMatrix.postTranslate(left, top);
+                canvas.drawBitmap(bitmap, drawMatrix, bitmapPaint);
+                canvas.restore();
+            }
+
+            if (guideEyes != null) {
+                float r = 9f * getResources().getDisplayMetrics().density;
+                canvas.drawCircle(left + guideEyes[0] * scale, top + guideEyes[1] * scale, r, ringPaint);
+                canvas.drawCircle(left + guideEyes[2] * scale, top + guideEyes[3] * scale, r, ringPaint);
+            }
+        }
     }
 }

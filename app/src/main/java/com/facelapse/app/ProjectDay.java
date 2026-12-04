@@ -6,6 +6,7 @@ import java.time.LocalTime;
 
 final class ProjectDay {
     static final int DEFAULT_START = 4 * 60;
+    static final int MAX_ORDERED_POSITION = 100_000;
     private static final LocalDate UNDATED_START = LocalDate.of(1, 1, 1);
 
     static LocalDate of(LocalDateTime capture, int startMinutes) {
@@ -15,7 +16,9 @@ final class ProjectDay {
     }
 
     static LocalDate ordered(int position) {
-        if (position <= 0 || position > 100_000) throw new IllegalArgumentException("Invalid sequence position");
+        if (position <= 0 || position > MAX_ORDERED_POSITION) {
+            throw new IllegalArgumentException("Invalid sequence position");
+        }
         return UNDATED_START.plusDays(position - 1L);
     }
 

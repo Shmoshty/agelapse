@@ -463,21 +463,51 @@ final class ImportController {
     }
 
     private void keepRemainingUndatedInOrder() {
-        int nextPos = nextUndatedSequencePosition(host.snapshot().frames(), state.incoming.keySet());
-        // Assign the currently reviewed photo first (preserving any manual face selection made on it).
+        List<ProjectStore.Candidate> undated = new ArrayList<>();
+        int cursor = state.position;
         if (state.reviewing != null && state.reviewDate == null) {
-            state.incoming.put(ProjectDay.ordered(nextPos++),
-                    new ProjectSession.ImportState.StagedPick(state.reviewing, null));
-            state.position++;
+            undated.add(state.reviewing);
+            cursor++;
         }
-        while (state.position < state.queue.size()) {
-            ProjectStore.Candidate candidate = state.queue.get(state.position);
+        while (cursor < state.queue.size()) {
+            ProjectStore.Candidate candidate = state.queue.get(cursor);
             if (candidate.day() != null) break;
-            state.incoming.put(ProjectDay.ordered(nextPos++),
-                    new ProjectSession.ImportState.StagedPick(candidate, null));
-            state.position++;
+            undated.add(candidate);
+            cursor++;
         }
+        if (undated.isEmpty()) {
+            advanceImport();
+            return;
+        }
+        List<LocalDate> slots = allocateUndatedAppendSlots(host.snapshot().frames(),
+                state.incoming.keySet(), undated.size());
+        if (slots == null) {
+            host.message("Can’t append " + undated.size()
+                    + (undated.size() == 1 ? " undated photo" : " undated photos")
+                    + ": sequence position would exceed " + ProjectDay.MAX_ORDERED_POSITION
+                    + ". Choose a calendar date instead.");
+            return;
+        }
+        for (int i = 0; i < undated.size(); i++) {
+            state.incoming.put(slots.get(i), new ProjectSession.ImportState.StagedPick(undated.get(i), null));
+        }
+        state.position += undated.size();
         advanceImport();
+    }
+
+    /** Returns sequential undated slots if capacity permits, or null if appending would exceed MAX_ORDERED_POSITION. */
+    static List<LocalDate> allocateUndatedAppendSlots(List<ProjectStore.Frame> existingFrames,
+                                                      Set<LocalDate> incomingDays, int count) {
+        if (count <= 0) return List.of();
+        int nextPos = nextUndatedSequencePosition(existingFrames, incomingDays);
+        if (nextPos <= 0 || (long) nextPos + count - 1 > ProjectDay.MAX_ORDERED_POSITION) {
+            return null;
+        }
+        List<LocalDate> slots = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            slots.add(ProjectDay.ordered(nextPos + i));
+        }
+        return slots;
     }
 
     static int nextUndatedSequencePosition(List<ProjectStore.Frame> existingFrames, Set<LocalDate> incomingDays) {
@@ -613,10 +643,7 @@ final class ImportController {
             showImportSummary();
             return;
         }
-        List<AlignmentReviewController.Candidate> candidates = new ArrayList<>();
-        state.incoming.forEach((date, pick) -> candidates.add(
-                new AlignmentReviewController.Candidate(pick.photo().file(), pick.photo().pose(),
-                        date, pick.sourceGroupDay())));
+        List<AlignmentReviewController.Candidate> candidates = orderedAlignmentCandidates();
         LinearLayout root = host.openPage("importAlignment");
         String action = candidates.size() == 1 ? "Add to timeline" : "Add " + candidates.size() + " photos";
         new AlignmentReviewController(host, candidates, this::showImportSummary, "Back to import",
@@ -633,23 +660,18 @@ final class ImportController {
                     showAlternativesDialog(group, chosen -> {
                         state.incoming.put(candidate.day(),
                                 new ProjectSession.ImportState.StagedPick(chosen, groupDay));
-                        int index = 0;
-                        for (LocalDate key : state.incoming.keySet()) {
-                            if (key.equals(candidate.day())) break;
-                            index++;
-                        }
-                        reviewImportAlignment(index);
+                        reviewImportAlignment(indexOfAlignmentCandidate(candidate.day()));
                     });
                 },
                 candidate -> {
-                    int idx = indexOfIncoming(candidate.day());
+                    int idx = indexOfAlignmentCandidate(candidate.day());
                     host.chooseFace(candidate.source(), host.snapshot().alignment(), false,
                             live -> live.importController().reviewImportAlignment(idx),
                             (live, selectedPose) -> live.importController().onFaceChosenInAlignmentReview(
                                     candidate.day(), selectedPose, idx));
                 },
                 candidate -> {
-                    int idx = indexOfIncoming(candidate.day());
+                    int idx = indexOfAlignmentCandidate(candidate.day());
                     state.incoming.remove(candidate.day());
                     state.skipped++;
                     if (state.incoming.isEmpty()) showImportSummary();
@@ -658,11 +680,28 @@ final class ImportController {
                 pos -> state.alignmentReviewPosition = pos).show(root, startIndex);
     }
 
-    private int indexOfIncoming(LocalDate day) {
-        int index = 0;
-        for (LocalDate key : state.incoming.keySet()) {
-            if (key.equals(day)) return index;
-            index++;
+    /** Orders alignment-review candidates with flagged / no-face / close-winner shots first. */
+    private List<AlignmentReviewController.Candidate> orderedAlignmentCandidates() {
+        List<AlignmentReviewController.Candidate> flagged = new ArrayList<>();
+        List<AlignmentReviewController.Candidate> regular = new ArrayList<>();
+        state.incoming.forEach((date, pick) -> {
+            LocalDate groupDay = pick.sourceGroupDay();
+            boolean needsAttention = pick.photo().pose() == null
+                    || (groupDay != null && (state.closeWinners.contains(groupDay)
+                    || state.qualityFlagged.contains(groupDay)));
+            AlignmentReviewController.Candidate item = new AlignmentReviewController.Candidate(
+                    pick.photo().file(), pick.photo().pose(), date, groupDay);
+            if (needsAttention) flagged.add(item);
+            else regular.add(item);
+        });
+        flagged.addAll(regular);
+        return flagged;
+    }
+
+    private int indexOfAlignmentCandidate(LocalDate day) {
+        List<AlignmentReviewController.Candidate> ordered = orderedAlignmentCandidates();
+        for (int i = 0; i < ordered.size(); i++) {
+            if (ordered.get(i).day().equals(day)) return i;
         }
         return 0;
     }

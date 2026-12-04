@@ -82,4 +82,17 @@ public final class ImportGroupingTest {
         assertEquals(6, ImportController.nextUndatedSequencePosition(existing, incoming));
         assertEquals(1, ImportController.nextUndatedSequencePosition(List.of(), java.util.Set.of()));
     }
+
+    @Test
+    public void undatedAppendValidatesCapacityLimitInsteadOfThrowing() {
+        List<ProjectStore.Frame> atLimit = List.of(
+                new ProjectStore.Frame(ProjectDay.ordered(ProjectDay.MAX_ORDERED_POSITION), "f1", "d1", null));
+        org.junit.Assert.assertNull(ImportController.allocateUndatedAppendSlots(atLimit, java.util.Set.of(), 1));
+
+        List<ProjectStore.Frame> oneLeft = List.of(
+                new ProjectStore.Frame(ProjectDay.ordered(ProjectDay.MAX_ORDERED_POSITION - 1), "f1", "d1", null));
+        List<LocalDate> single = ImportController.allocateUndatedAppendSlots(oneLeft, java.util.Set.of(), 1);
+        assertEquals(List.of(ProjectDay.ordered(ProjectDay.MAX_ORDERED_POSITION)), single);
+        org.junit.Assert.assertNull(ImportController.allocateUndatedAppendSlots(oneLeft, java.util.Set.of(), 2));
+    }
 }

@@ -714,6 +714,79 @@ public final class ProjectStoreAndBackupTest {
         assertTrue(orig2.isFile());
     }
 
+    @Test
+    public void backupAndRestoreRoundTripsQuarantinedRecoveredOriginals() throws Exception {
+        File srcDir = temp.newFolder("backup-with-quarantine-src");
+        ProjectStore src = new ProjectStore(srcDir, STUB_WRITER);
+        File img1 = writeFakeJpeg("q1.jpg", "keep-day-1");
+        File img2 = writeFakeJpeg("q2.jpg", "quarantined-day-2");
+        LocalDate d1 = LocalDate.of(2026, 7, 1);
+        LocalDate d2 = LocalDate.of(2026, 7, 2);
+
+        src.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "q1.jpg", d1, null), d1)), c -> {});
+        src.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "q2.jpg", d2, null), d2)), c -> {});
+        String day2Digest = ProjectStore.sha256(img2);
+
+        // Corrupt timeline.json so rollback quarantines Day 2 into recovered-originals/.
+        Files.write(new File(srcDir, "timeline.json").toPath(), "{bad".getBytes(StandardCharsets.UTF_8));
+        ProjectStore recovered = new ProjectStore(srcDir, STUB_WRITER);
+        assertEquals(1, recovered.snapshot().frames().size());
+        assertEquals(1, recovered.snapshot().quarantinedOriginals().size());
+
+        // Export ZIP backup and restore onto a clean phone directory: quarantined Day 2 must migrate too!
+        ByteArrayOutputStream zipBytes = new ByteArrayOutputStream();
+        ProjectBackup.exportBackup(recovered, TimelinePresentation.DEFAULT, zipBytes, c -> {}, () -> false);
+
+        File dstDir = temp.newFolder("backup-with-quarantine-dst");
+        ProjectStore dst = new ProjectStore(dstDir, STUB_WRITER);
+        ProjectBackup.RestoreResult restored = ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(zipBytes.toByteArray()), dst.newRestoreStageDir(),
+                dst, 0L, c -> {}, () -> false);
+
+        assertEquals(1, restored.snapshot().frames().size());
+        assertEquals(1, restored.snapshot().quarantinedOriginals().size());
+        assertEquals(day2Digest, ProjectStore.sha256(restored.snapshot().quarantinedOriginals().get(0)));
+    }
+
+    @Test
+    public void undoClearFramingAndTmpPreviewSafetyWorkCleanly() throws Exception {
+        File storeDir = temp.newFolder("lazy-undo-framing");
+        int[] renderCalls = {0};
+        ProjectStore.PreviewWriter counting = (orig, pose, target, out) -> {
+            renderCalls[0]++;
+            STUB_WRITER.write(orig, pose, target, out);
+        };
+        ProjectStore store = new ProjectStore(storeDir, counting);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("u1.jpg", "undo-1");
+        File img2 = writeFakeJpeg("u2.jpg", "undo-2");
+        File img3 = writeFakeJpeg("u3.jpg", "undo-3");
+        store.save(List.of(
+                new ProjectStore.Selection(ProjectStore.candidate(img1, "u1.jpg", LocalDate.of(2026, 8, 1), pose), LocalDate.of(2026, 8, 1)),
+                new ProjectStore.Selection(ProjectStore.candidate(img2, "u2.jpg", LocalDate.of(2026, 8, 2), pose), LocalDate.of(2026, 8, 2)),
+                new ProjectStore.Selection(ProjectStore.candidate(img3, "u3.jpg", LocalDate.of(2026, 8, 3), pose), LocalDate.of(2026, 8, 3))
+        ), c -> {});
+
+        store.setReference(store.snapshot().frames().get(0), c -> {});
+        assertTrue(store.snapshot().framed());
+
+        // Clear custom framing back to default while keeping reference; undo restores custom framing.
+        store.clearBaseplateFraming();
+        assertFalse(store.snapshot().framed());
+        assertNotNull(store.snapshot().reference());
+
+        // Simulate an in-flight background warmup .tmp file in previews/ — commit/undo must NOT delete it!
+        File inflightTmp = new File(new File(storeDir, "previews"), "inflight.jpg.1234.tmp");
+        Files.write(inflightTmp.toPath(), "partial".getBytes(StandardCharsets.UTF_8));
+
+        // Undo must be O(1) (at most 1 preview write for reference) and leave *.tmp untouched.
+        renderCalls[0] = 0;
+        store.undoLastChange();
+        assertTrue(renderCalls[0] <= 1);
+        assertTrue(store.snapshot().framed());
+        assertTrue(inflightTmp.isFile());
+    }
+
     private static byte[] buildZip(JSONObject manifest, String photoPath, byte[] photoBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {

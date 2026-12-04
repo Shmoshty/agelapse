@@ -167,6 +167,23 @@ final class ProjectSession {
         }
     }
 
+    /** Compare screen state retained across configuration changes. */
+    static final class CompareState {
+        boolean initialized;
+        int firstIndex;
+        int secondIndex;
+        boolean overlayMode;
+        int opacity = 50;
+
+        void reset() {
+            initialized = false;
+            firstIndex = 0;
+            secondIndex = 0;
+            overlayMode = false;
+            opacity = 50;
+        }
+    }
+
     private static volatile ProjectSession instance;
 
     private final Context appContext;
@@ -232,6 +249,7 @@ final class ProjectSession {
     private final BaseplateState baseplateState = new BaseplateState();
     private final ExportState exportState = new ExportState();
     private final AdjustState adjustState = new AdjustState();
+    private final CompareState compareState = new CompareState();
     private final java.util.concurrent.atomic.AtomicInteger warmGeneration = new java.util.concurrent.atomic.AtomicInteger();
 
     private volatile ProjectStore store;
@@ -278,6 +296,7 @@ final class ProjectSession {
     BaseplateState baseplateState() { return baseplateState; }
     ExportState exportState() { return exportState; }
     AdjustState adjustState() { return adjustState; }
+    CompareState compareState() { return compareState; }
 
     String activeScreen() { return activeScreen; }
     void setActiveScreen(String screen) { activeScreen = screen; }
@@ -405,14 +424,19 @@ final class ProjectSession {
             if (!stillRelevant.getAsBoolean()) return;
             Bitmap again = editorThumbCache.get(key);
             if (again == null) {
+                PreviewBundle generated = null;
                 if (!previewFile.isFile() && originalFile != null && originalFile.isFile()) {
-                    decodeAndCache(previewFile, originalFile, pose, alignment);
+                    generated = decodeAndCache(previewFile, originalFile, pose, alignment);
                 }
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inSampleSize = 4;
-                again = previewFile.isFile()
-                        ? BitmapFactory.decodeFile(previewFile.getAbsolutePath(), options) : null;
-                if (again != null) editorThumbCache.put(key, again);
+                if (generated != null && generated.preview() != null) {
+                    again = generated.preview();
+                } else {
+                    BitmapFactory.Options options = new BitmapFactory.Options();
+                    options.inSampleSize = 4;
+                    again = previewFile.isFile()
+                            ? BitmapFactory.decodeFile(previewFile.getAbsolutePath(), options) : null;
+                    if (again != null) editorThumbCache.put(key, again);
+                }
             }
             Bitmap result = again;
             main.post(() -> {
@@ -425,6 +449,13 @@ final class ProjectSession {
         if (file == null || !file.isFile()) return null;
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+    }
+
+    private static Bitmap decodeArgb8888(File file) {
+        if (file == null || !file.isFile()) return null;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
         return BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
     }
 
@@ -451,7 +482,8 @@ final class ProjectSession {
         if (cached != null) return cached;
         File backdropFile = ProjectStore.backdropFileFor(previewFile);
         Bitmap decoded = decodeRgb565(previewFile);
-        Bitmap backdrop = decoded != null ? decodeRgb565(backdropFile) : null;
+        // Decode 144x192 blurred backdrops at full ARGB_8888 (~110 KB) to eliminate smooth-gradient banding.
+        Bitmap backdrop = decoded != null ? decodeArgb8888(backdropFile) : null;
 
         if ((decoded == null || backdrop == null) && fallbackOriginal != null && fallbackOriginal.isFile()) {
             // Regenerate missing preview and/or uncropped backdrop directly from the original photo
@@ -474,9 +506,7 @@ final class ProjectSession {
                         Bitmap renderedBg = PhotoBackdrop.create(source, alignment,
                                 PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
                         saveJpegQuietly(renderedBg, backdropFile, 85);
-                        backdrop = decodeRgb565(backdropFile);
-                        if (backdrop != null) renderedBg.recycle();
-                        else backdrop = renderedBg;
+                        backdrop = renderedBg;
                     }
                 } finally {
                     source.recycle();

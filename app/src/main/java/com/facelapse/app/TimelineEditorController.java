@@ -124,9 +124,7 @@ final class TimelineEditorController {
         disposed = true;
         main.removeCallbacks(settleStrip);
         photo.setImageDrawable(null);
-        Bitmap oldSource = source;
         source = null;
-        if (oldSource != null && !oldSource.isRecycled()) oldSource.recycle();
         host.session().detectionPool().execute(() -> {
             PhotoEngine.Detector detector = sessionDetector;
             sessionDetector = null;
@@ -334,7 +332,6 @@ final class TimelineEditorController {
         faceTargets.removeAllViews();
         faceChoices.removeAllViews();
         cropToggle.setVisibility(View.INVISIBLE);
-        Bitmap oldSource = source;
         source = null;
         cropped = null;
         ProjectSession.PreviewBundle cached = host.session().cachedPreview(host.snapshot().previewFile(frame));
@@ -344,7 +341,6 @@ final class TimelineEditorController {
         } else {
             photo.setImageDrawable(null);
         }
-        if (oldSource != null && !oldSource.isRecycled()) oldSource.recycle();
     }
 
     private void loadFrame() {
@@ -519,10 +515,10 @@ final class TimelineEditorController {
                         if (hasUnsavedOrderChanges()) {
                             confirmLeave(live -> {
                                 live.showEditor();
-                                live.moveToDate(frame);
+                                live.moveToDate(frame, "editor");
                             });
                         } else {
-                            host.moveToDate(frame);
+                            host.moveToDate(frame, "editor");
                         }
                     } else if (which == 2) {
                         host.openAdjustAlignment(frame, "editor");

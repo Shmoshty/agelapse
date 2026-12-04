@@ -177,6 +177,12 @@ final class ExportController {
         ProjectStore targetStore = host.store();
         ProjectSession.ExportState exportState = state;
         host.runCancellable("Exporting video", "Preparing the video…", cancelled -> {
+            long needed = VideoExporter.estimatedRequiredBytes(photos.size(), spec.presentation());
+            long usable = ProjectBackup.usableSpace(appContext.getCacheDir());
+            if (usable >= 0 && usable < needed) {
+                throw new IOException("Not enough free storage to render this video (need at least "
+                        + Math.max(1, needed / (1024 * 1024)) + " MB of free space).");
+            }
             File output = File.createTempFile("facelapse-", ".mp4", appContext.getCacheDir());
             session.registerStage(output);
             try {

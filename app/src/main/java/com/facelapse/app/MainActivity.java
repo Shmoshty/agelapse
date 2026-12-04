@@ -227,7 +227,11 @@ public final class MainActivity extends ComponentActivity {
                         if (adjustController != null) adjustController.cancel();
                         else showTimeline();
                     }
-                    case "export", "settings", "compare" -> showTimeline();
+                    case "compare" -> {
+                        session.compareState().reset();
+                        showTimeline();
+                    }
+                    case "export", "settings" -> showTimeline();
                     case "timeline" -> {
                         if (customizeOpen && customization != null) setCustomizationVisible(false);
                         else finish();
@@ -438,6 +442,7 @@ public final class MainActivity extends ComponentActivity {
             savePresentation();
         }
         selected = Math.max(0, snapshot.frames().size() - 1);
+        session.warmMissingPreviewsAsync(snapshot, selected);
         notice = "Backup restored";
         showTimeline();
     }
@@ -563,6 +568,7 @@ public final class MainActivity extends ComponentActivity {
                 statusBar.addView(UiKit.button(this, "Undo", false, () ->
                                 updateProject("Undoing change", targetStore::undoLastChange, live -> {
                                     live.session.evictPreviews();
+                                    live.session.warmMissingPreviewsAsync(live.snapshot, live.selected);
                                     live.notice = "Change undone";
                                     live.showTimeline();
                                 })),
@@ -1043,13 +1049,24 @@ public final class MainActivity extends ComponentActivity {
     }
 
     void moveToDate(ProjectStore.Frame frame) {
+        moveToDate(frame, "timeline");
+    }
+
+    void moveToDate(ProjectStore.Frame frame, String returnScreen) {
         pickDate(frame.day(), day -> {
             ProjectStore.Frame existing = existingFrame(day);
             if (existing != null && existing.id().equals(frame.id())) return;
             ProjectStore targetStore = store;
             Runnable move = () -> updateProject("Moving photo", () -> targetStore.moveToDate(frame, day), live -> {
                 live.selectDay(day);
-                live.showTimeline();
+                if ("editor".equals(returnScreen)) {
+                    ProjectSession.EditorState editorState = live.session.editorState();
+                    editorState.draftOrder = new ArrayList<>(live.snapshot.frames());
+                    editorState.position = Math.max(0, Math.min(live.selected, editorState.draftOrder.size() - 1));
+                    live.showEditor();
+                } else {
+                    live.showTimeline();
+                }
             });
             new AlertDialog.Builder(this).setTitle(existing == null ? "Move photo?" : "Swap photos?")
                     .setMessage(existing == null ? "Move this photo to " + UiKit.dayLabel(day) + "?"

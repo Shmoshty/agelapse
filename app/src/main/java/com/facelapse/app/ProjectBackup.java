@@ -101,6 +101,33 @@ final class ProjectBackup {
             manifest.put("presentation", presJson);
         }
 
+        List<File> recoveredFiles = new ArrayList<>();
+        List<String> recoveredArchivePaths = new ArrayList<>();
+        List<File> quarantined = snapshot.quarantinedOriginals();
+        if (!quarantined.isEmpty()) {
+            JSONArray recoveredJson = new JSONArray();
+            int recIndex = 0;
+            for (File file : quarantined) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Backup cancelled.");
+                if (!file.isFile()) continue;
+                recIndex++;
+                String ext = sniffExtension(file);
+                String safeName = file.getName().replaceAll("[^A-Za-z0-9._-]", "_");
+                if (safeName.isEmpty() || safeName.startsWith(".")) safeName = "original-" + recIndex;
+                String archivePath = "recovered/" + recIndex + "-" + safeName
+                        + (safeName.toLowerCase(Locale.ROOT).endsWith("." + ext) ? "" : "." + ext);
+                recoveredJson.put(new JSONObject()
+                        .put("name", safeName)
+                        .put("file", archivePath)
+                        .put("digest", ProjectStore.sha256(file)));
+                recoveredFiles.add(file);
+                recoveredArchivePaths.add(archivePath);
+            }
+            if (recoveredJson.length() > 0) {
+                manifest.put("recoveredOriginals", recoveredJson);
+            }
+        }
+
         try (ZipOutputStream zip = new ZipOutputStream(output)) {
             if (cancelled.getAsBoolean()) throw new CancellationException("Backup cancelled.");
             zip.setLevel(Deflater.DEFAULT_COMPRESSION);
@@ -120,6 +147,20 @@ final class ProjectBackup {
                 }
                 zip.putNextEntry(new ZipEntry(archivePaths.get(frame.id())));
                 try (InputStream input = Files.newInputStream(original.toPath())) {
+                    int read;
+                    while ((read = input.read(buffer)) != -1) {
+                        if (cancelled.getAsBoolean()) throw new CancellationException("Backup cancelled.");
+                        zip.write(buffer, 0, read);
+                    }
+                }
+                zip.closeEntry();
+                progress.accept(++exported);
+            }
+            for (int i = 0; i < recoveredFiles.size(); i++) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Backup cancelled.");
+                File recovered = recoveredFiles.get(i);
+                zip.putNextEntry(new ZipEntry(recoveredArchivePaths.get(i)));
+                try (InputStream input = Files.newInputStream(recovered.toPath())) {
                     int read;
                     while ((read = input.read(buffer)) != -1) {
                         if (cancelled.getAsBoolean()) throw new CancellationException("Backup cancelled.");
@@ -190,7 +231,7 @@ final class ProjectBackup {
                         bytes.write(buffer, 0, read);
                     }
                     manifest = new JSONObject(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
-                } else if (name.startsWith("photos/")) {
+                } else if (name.startsWith("photos/") || name.startsWith("recovered/")) {
                     if (extracted.containsKey(name)) {
                         throw new IOException("Backup archive contains duplicate photo entry: " + name);
                     }
@@ -317,8 +358,25 @@ final class ProjectBackup {
                     TimelineFraming.fromJson(presJson.optJSONObject("crop")));
         }
 
+        List<File> restoredRecoveredFiles = new ArrayList<>();
+        JSONArray recoveredArray = manifest.optJSONArray("recoveredOriginals");
+        if (recoveredArray != null) {
+            for (int i = 0; i < recoveredArray.length(); i++) {
+                if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
+                JSONObject item = recoveredArray.getJSONObject(i);
+                String path = item.getString("file");
+                String expectedDigest = item.getString("digest");
+                File file = extracted.get(path);
+                if (file == null) throw new IOException("Backup is missing recovered photo " + path);
+                if (!expectedDigest.equals(ProjectStore.sha256(file))) {
+                    throw new IOException("Recovered photo integrity check failed for " + path);
+                }
+                restoredRecoveredFiles.add(file);
+            }
+        }
+
         store.replaceAll(restoredFrames, sourceByNewId, restoredRef, restoredFramed, restoredDayStart,
-                order, count -> {
+                order, restoredRecoveredFiles, count -> {
                     statusProgress.accept("Restored " + count + " of " + totalFrames + " photos…");
                     progress.accept(count);
                 }, cancelled);
