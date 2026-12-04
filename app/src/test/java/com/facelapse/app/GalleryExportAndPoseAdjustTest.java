@@ -140,6 +140,85 @@ public final class GalleryExportAndPoseAdjustTest {
         }
     }
 
+    @Test
+    public void centralFaceProcrustesAlignmentReducesChinWobbleAndPreservesSimilarity() {
+        // Realistic T-zone geometry for MediaPipe REGIONS[0]:
+        // left eye (33,133), right eye (362,263), nose bridge (168,6,197,195,5,4,1), nose base/wings (2,98,327).
+        float[][] central = {
+                {0.30f, 0.42f}, {0.40f, 0.42f}, {0.60f, 0.42f}, {0.70f, 0.42f},
+                {0.50f, 0.41f}, {0.50f, 0.44f}, {0.50f, 0.47f}, {0.50f, 0.50f},
+                {0.50f, 0.52f}, {0.50f, 0.54f}, {0.50f, 0.55f},
+                {0.50f, 0.56f}, {0.44f, 0.55f}, {0.56f, 0.55f}
+        };
+        java.util.List<Float> refAnchors = new java.util.ArrayList<>(HermesAlignment.COORDINATE_COUNT);
+        for (float[] pt : central) {
+            refAnchors.add(pt[0]);
+            refAnchors.add(pt[1]);
+        }
+        while (refAnchors.size() < HermesAlignment.COORDINATE_COUNT) {
+            refAnchors.add(0.50f);
+            refAnchors.add(0.60f);
+        }
+        PhotoEngine.Pose ref = new PhotoEngine.Pose(
+                0.35f, 0.42f, 0.65f, 0.42f, 0f, 0f, 0.9f, 10f, 0.75f, refAnchors);
+
+        // Simulate realistic right-eye landmark jitter (+0.020 normalized Y on right eye only)
+        // while the remaining central-face landmarks (left eye + nose bridge/base) are accurate.
+        java.util.List<Float> jitteredAnchors = new java.util.ArrayList<>(refAnchors);
+        // Right eye corners in REGIONS[0] are anchor indices 2 and 3.
+        jitteredAnchors.set(2 * 2 + 1, jitteredAnchors.get(2 * 2 + 1) + 0.020f);
+        jitteredAnchors.set(3 * 2 + 1, jitteredAnchors.get(3 * 2 + 1) + 0.020f);
+        PhotoEngine.Pose jittered = new PhotoEngine.Pose(
+                ref.leftX(), ref.leftY(), ref.rightX(), ref.rightY() + 0.020f,
+                ref.yaw(), ref.pitch(), ref.openness(), ref.sharpness(), ref.widthOverHeight(), jitteredAnchors);
+        PhotoEngine.Pose jitteredTwoEyeOnly = new PhotoEngine.Pose(
+                ref.leftX(), ref.leftY(), ref.rightX(), ref.rightY() + 0.020f,
+                ref.yaw(), ref.pitch(), ref.openness(), ref.sharpness(), ref.widthOverHeight(), null);
+
+        float sw = 900f;
+        float sh = 1200f;
+        int outW = PhotoEngine.PREVIEW_WIDTH;
+        int outH = PhotoEngine.PREVIEW_HEIGHT;
+
+        float[] procrustes = PhotoEngine.alignmentMatrixValues(jittered, ref, sw, sh, outW, outH);
+        float[] twoEye = PhotoEngine.alignmentMatrixValues(jitteredTwoEyeOnly, ref, sw, sh, outW, outH);
+        float[] ideal = PhotoEngine.alignmentMatrixValues(ref, ref, sw, sh, outW, outH);
+
+        // Procrustes matrix must be an orientation-preserving similarity (zero shear).
+        assertEquals(procrustes[0], procrustes[4], 1e-5f);
+        assertEquals(procrustes[1], -procrustes[3], 1e-5f);
+        assertTrue(procrustes[0] * procrustes[4] - procrustes[1] * procrustes[3] > 0f);
+
+        // Measure chin displacement (chin sits around x=0.50, y=0.72 in normalized source space).
+        float chinX = 0.50f * sw;
+        float chinY = 0.72f * sh;
+        double idealX = ideal[0] * chinX + ideal[1] * chinY + ideal[2];
+        double idealY = ideal[3] * chinX + ideal[4] * chinY + ideal[5];
+        double procErr = Math.hypot(
+                (procrustes[0] * chinX + procrustes[1] * chinY + procrustes[2]) - idealX,
+                (procrustes[3] * chinX + procrustes[4] * chinY + procrustes[5]) - idealY);
+        double twoEyeErr = Math.hypot(
+                (twoEye[0] * chinX + twoEye[1] * chinY + twoEye[2]) - idealX,
+                (twoEye[3] * chinX + twoEye[4] * chinY + twoEye[5]) - idealY);
+
+        assertTrue("Expected Procrustes chin error (" + procErr + ") to be < 40% of 2-eye error (" + twoEyeErr + ")",
+                procErr < twoEyeErr * 0.40);
+
+        // Manual CropAdjust on a 14-point Procrustes frame shifts output right by +dx.
+        PhotoEngine.Pose shifted = PhotoEngine.adjustPose(ref, 0.10f, 0f, 1f, 0f);
+        float[] shiftedM = PhotoEngine.alignmentMatrixValues(shifted, ref, sw, sh, outW, outH);
+        double shiftedChinX = shiftedM[0] * chinX + shiftedM[1] * chinY + shiftedM[2];
+        assertTrue(shiftedChinX > idealX + 40.0);
+
+        // Self-baseplate with CropAdjust maps raw eyes onto targetEyes(adjustedBaseplate) cleanly.
+        float[] adjBaseM = PhotoEngine.alignmentMatrixValues(shifted, shifted, sw, sh, outW, outH);
+        float[] adjTargetEyes = PhotoEngine.targetEyes(shifted, outW, outH);
+        double mappedLeftX = adjBaseM[0] * (shifted.leftX() * sw) + adjBaseM[1] * (shifted.leftY() * sh) + adjBaseM[2];
+        double mappedLeftY = adjBaseM[3] * (shifted.leftX() * sw) + adjBaseM[4] * (shifted.leftY() * sh) + adjBaseM[5];
+        assertEquals(adjTargetEyes[0], mappedLeftX, 0.25);
+        assertEquals(adjTargetEyes[1], mappedLeftY, 0.25);
+    }
+
     private File writeBytes(String name, byte[] data) throws Exception {
         File file = new File(temp.getRoot(), name);
         Files.write(file.toPath(), data);

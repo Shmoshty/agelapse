@@ -27,6 +27,8 @@ final class HermesAlignment {
     };
     private static final String[] REGION_NAMES = {"Central face", "Mouth", "Eyelids", "Brows", "Jaw"};
     private static final double[] WEIGHTS = {0.40, 0.20, 0.18, 0.12, 0.10};
+    /** Number of rigid central-face landmarks (eye corners + nose bridge/base) at the start of anchors. */
+    static final int CENTRAL_FACE_ANCHOR_COUNT = REGIONS[0].length;
     static final int COORDINATE_COUNT = 2 * (14 + 16 + 12 + 10 + 21);
 
     static FaceLandmarker detector(Context context) {

@@ -91,9 +91,7 @@ final class ProjectStore {
         }
 
         File previewFile(Frame frame) {
-            Frame baseplate = framed ? reference : null;
-            String suffix = baseplate == null ? "" : "-" + baseplate.id();
-            return new File(previewsDir, frame.id() + suffix + ".jpg");
+            return new File(previewsDir, previewFilename(frame, framed ? reference : null));
         }
 
         File backdropFile(Frame frame) {
@@ -103,6 +101,11 @@ final class ProjectStore {
         PhotoEngine.Pose alignment() {
             return framed && reference != null ? reference.pose() : null;
         }
+    }
+
+    private static String previewFilename(Frame frame, Frame baseplate) {
+        String suffix = baseplate == null ? "" : "-" + baseplate.id();
+        return frame.id() + suffix + "-p2.jpg";
     }
 
     static File backdropFileFor(File previewFile) {
@@ -612,8 +615,7 @@ final class ProjectStore {
     }
 
     private File preview(Frame frame, Frame baseplate) {
-        String suffix = baseplate == null ? "" : "-" + baseplate.id();
-        return new File(previews, frame.id() + suffix + ".jpg");
+        return new File(previews, previewFilename(frame, baseplate));
     }
 
     File newDraft() {

@@ -475,28 +475,20 @@ final class PhotoEngine {
 
     static float cropCoverage(Pose pose, Pose target, int width, int height) {
         float sourceWidth = pose.widthOverHeight;
-        double x1 = pose.leftX * sourceWidth;
-        double y1 = pose.leftY;
-        double svx = (pose.rightX - pose.leftX) * sourceWidth;
-        double svy = pose.rightY - pose.leftY;
-        float[] eyes = targetEyes(target, width, height);
-        double tx1 = eyes[0];
-        double ty1 = eyes[1];
-        double tvx = eyes[2] - tx1;
-        double tvy = eyes[3] - ty1;
-        double tv2 = tvx * tvx + tvy * tvy;
-        if (tv2 <= 1e-9 || svx * svx + svy * svy <= 1e-9) return 0f;
-        double a = (tvx * svx + tvy * svy) / tv2;
-        double b = (tvx * svy - tvy * svx) / tv2;
+        float[] m = alignmentMatrixValues(pose, target, sourceWidth, 1f, width, height);
+        double a = m[0];
+        double b = m[3];
+        double tx = m[2];
+        double ty = m[5];
+        double det = a * a + b * b;
+        if (det <= 1e-12) return 0f;
         int inside = 0;
         for (int row = 0; row < 7; row++) {
-            double py = height * (row + 0.5) / 7.0;
-            double dy = py - ty1;
+            double dy = height * (row + 0.5) / 7.0 - ty;
             for (int col = 0; col < 7; col++) {
-                double px = width * (col + 0.5) / 7.0;
-                double dx = px - tx1;
-                double sx = x1 + a * dx - b * dy;
-                double sy = y1 + b * dx + a * dy;
+                double dx = width * (col + 0.5) / 7.0 - tx;
+                double sx = (a * dx + b * dy) / det;
+                double sy = (-b * dx + a * dy) / det;
                 if (sx >= 0 && sx <= sourceWidth && sy >= 0 && sy <= 1) inside++;
             }
         }
@@ -680,21 +672,156 @@ final class PhotoEngine {
 
     static Matrix transform(Pose pose, Pose target, float sw, float sh, int width, int height) {
         Matrix matrix = new Matrix();
+        matrix.setValues(alignmentMatrixValues(pose, target, sw, sh, width, height));
+        return matrix;
+    }
+
+    /**
+     * Computes the exact 3x3 similarity transform matrix (translation + uniform scale + in-plane rotation,
+     * zero shear) mapping source pixels (sw x sh) into output pixels (width x height).
+     *
+     * When both pose and target have Hermes central-face landmarks (14 rigid points across eye corners
+     * and nose bridge/base), fits a closed-form least-squares 2D rigid Procrustes similarity over all
+     * 14 points to cut chin/mouth wobble from eye-corner jitter and mild head turns. Falls back to
+     * 2-point eye-midpoint similarity when either pose lacks central-face anchors or target is null.
+     */
+    static float[] alignmentMatrixValues(Pose pose, Pose target, float sw, float sh, int width, int height) {
         if (pose == null) {
             float scale = Math.max(width / sw, height / sh);
-            matrix.setScale(scale, scale);
-            matrix.postTranslate((width - sw * scale) / 2, (height - sh * scale) / 2);
-            return matrix;
+            float tx = (width - sw * scale) / 2f;
+            float ty = (height - sh * scale) / 2f;
+            return new float[]{scale, 0f, tx, 0f, scale, ty, 0f, 0f, 1f};
         }
-        // When rendering the active baseplate against itself, targetEyes(target) already encodes target's
-        // CropAdjust, so map raw detected eyes -> targetEyes to apply the adjustment exactly once.
         boolean selfBaseplate = target != null && pose.equals(target);
+        float[] tEyes = targetEyes(target, width, height);
+
+        if (target != null && hasCentralFaceAnchors(pose) && hasCentralFaceAnchors(target)) {
+            float[] procrustes = centralFaceProcrustesValues(pose, target, sw, sh, tEyes, selfBaseplate);
+            if (procrustes != null) return procrustes;
+        }
+
+        // Fallback: 2-point eye-midpoint similarity.
         float[] eyes = selfBaseplate
                 ? new float[]{pose.leftX, pose.leftY, pose.rightX, pose.rightY}
                 : effectiveEyes(pose);
-        float[] from = {eyes[0] * sw, eyes[1] * sh, eyes[2] * sw, eyes[3] * sh};
-        matrix.setPolyToPoly(from, 0, targetEyes(target, width, height), 0, 2);
-        return matrix;
+        double[] sim = similarityFromTwoPoints(
+                eyes[0] * sw, eyes[1] * sh, eyes[2] * sw, eyes[3] * sh,
+                tEyes[0], tEyes[1], tEyes[2], tEyes[3]);
+        if (sim == null) {
+            float scale = Math.max(width / sw, height / sh);
+            return new float[]{scale, 0f, (width - sw * scale) / 2f, 0f, scale, (height - sh * scale) / 2f, 0f, 0f, 1f};
+        }
+        return toMatrixValues(sim[0], sim[1], sim[2], sim[3]);
+    }
+
+    private static boolean hasCentralFaceAnchors(Pose pose) {
+        return pose != null && pose.anchors() != null
+                && pose.anchors().size() >= HermesAlignment.CENTRAL_FACE_ANCHOR_COUNT * 2;
+    }
+
+    private static float[] centralFaceProcrustesValues(Pose pose, Pose target, float sw, float sh,
+                                                       float[] targetOutputEyes, boolean selfBaseplate) {
+        int count = HermesAlignment.CENTRAL_FACE_ANCHOR_COUNT;
+        double tsw = target.widthOverHeight;
+        // Map target's normalized central-face landmarks into output pixel space via target's framing transform.
+        double[] targetToOut = similarityFromTwoPoints(
+                target.leftX * tsw, target.leftY, target.rightX * tsw, target.rightY,
+                targetOutputEyes[0], targetOutputEyes[1], targetOutputEyes[2], targetOutputEyes[3]);
+        if (targetToOut == null) return null;
+
+        List<Float> pAnchors = pose.anchors();
+        List<Float> tAnchors = target.anchors();
+        double[] px = new double[count];
+        double[] py = new double[count];
+        double[] qx = new double[count];
+        double[] qy = new double[count];
+        double mpX = 0;
+        double mpY = 0;
+        double mqX = 0;
+        double mqY = 0;
+        for (int i = 0; i < count; i++) {
+            double sx = pAnchors.get(i * 2) * sw;
+            double sy = pAnchors.get(i * 2 + 1) * sh;
+            double txNorm = tAnchors.get(i * 2) * tsw;
+            double tyNorm = tAnchors.get(i * 2 + 1);
+            if (!Double.isFinite(sx) || !Double.isFinite(sy) || !Double.isFinite(txNorm) || !Double.isFinite(tyNorm)) {
+                return null;
+            }
+            double ox = targetToOut[0] * txNorm - targetToOut[1] * tyNorm + targetToOut[2];
+            double oy = targetToOut[1] * txNorm + targetToOut[0] * tyNorm + targetToOut[3];
+            px[i] = sx;
+            py[i] = sy;
+            qx[i] = ox;
+            qy[i] = oy;
+            mpX += sx;
+            mpY += sy;
+            mqX += ox;
+            mqY += oy;
+        }
+        mpX /= count;
+        mpY /= count;
+        mqX /= count;
+        mqY /= count;
+
+        double denom = 0;
+        double numA = 0;
+        double numB = 0;
+        for (int i = 0; i < count; i++) {
+            double dpx = px[i] - mpX;
+            double dpy = py[i] - mpY;
+            double dqx = qx[i] - mqX;
+            double dqy = qy[i] - mqY;
+            denom += dpx * dpx + dpy * dpy;
+            numA += dpx * dqx + dpy * dqy;
+            numB += dpx * dqy - dpy * dqx;
+        }
+        if (denom <= 1e-9) return null;
+        double a = numA / denom;
+        double b = numB / denom;
+        if (Math.hypot(a, b) <= 1e-6) return null;
+        double tx = mqX - (a * mpX - b * mpY);
+        double ty = mqY - (b * mpX + a * mpY);
+
+        // Compose any manual CropAdjust on non-baseplate frames on top of the Procrustes fit.
+        if (!selfBaseplate && pose.cropAdjust() != null && !pose.cropAdjust().isNone()) {
+            float[] eff = effectiveEyes(pose);
+            double[] adj = similarityFromTwoPoints(
+                    eff[0] * sw, eff[1] * sh, eff[2] * sw, eff[3] * sh,
+                    pose.leftX * sw, pose.leftY * sh, pose.rightX * sw, pose.rightY * sh);
+            if (adj != null) {
+                double aOut = a * adj[0] - b * adj[1];
+                double bOut = b * adj[0] + a * adj[1];
+                double txOut = a * adj[2] - b * adj[3] + tx;
+                double tyOut = b * adj[2] + a * adj[3] + ty;
+                return toMatrixValues(aOut, bOut, txOut, tyOut);
+            }
+        }
+        return toMatrixValues(a, b, tx, ty);
+    }
+
+    /** Closed-form 2D similarity (a, b, tx, ty) mapping (x1, y1)->(u1, v1) and (x2, y2)->(u2, v2). */
+    private static double[] similarityFromTwoPoints(double x1, double y1, double x2, double y2,
+                                                    double u1, double v1, double u2, double v2) {
+        double dx = x2 - x1;
+        double dy = y2 - y1;
+        double d2 = dx * dx + dy * dy;
+        if (d2 <= 1e-12) return null;
+        double du = u2 - u1;
+        double dv = v2 - v1;
+        double a = (dx * du + dy * dv) / d2;
+        double b = (dx * dv - dy * du) / d2;
+        if (Math.hypot(a, b) <= 1e-6) return null;
+        double tx = u1 - (a * x1 - b * y1);
+        double ty = v1 - (b * x1 + a * y1);
+        return new double[]{a, b, tx, ty};
+    }
+
+    private static float[] toMatrixValues(double a, double b, double tx, double ty) {
+        return new float[]{
+                (float) a, (float) -b, (float) tx,
+                (float) b, (float) a, (float) ty,
+                0f, 0f, 1f
+        };
     }
 
     /** Fallback starting pose when manual alignment is opened on a photo without detected landmarks. */

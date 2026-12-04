@@ -216,6 +216,21 @@ public final class FaceResearchRunner extends Instrumentation {
                 }
             }
 
+            // Verify 14-point central-face Procrustes alignment loads cleanly into Android Matrix with zero shear
+            List<Float> refAnchors = new ArrayList<>(HermesAlignment.COORDINATE_COUNT);
+            for (int i = 0; i < HermesAlignment.COORDINATE_COUNT / 2; i++) {
+                double angle = i * (2 * Math.PI / (HermesAlignment.COORDINATE_COUNT / 2.0));
+                refAnchors.add((float) (0.50 + 0.14 * Math.cos(angle)));
+                refAnchors.add((float) (0.48 + 0.14 * Math.sin(angle)));
+            }
+            PhotoEngine.Pose procrustesRef = new PhotoEngine.Pose(0.36f, 0.42f, 0.64f, 0.42f, 0, 0, 0.9f, 10f, 0.75f, refAnchors);
+            float[] mVals = new float[9];
+            PhotoEngine.transform(procrustesRef, procrustesRef, 900f, 1200f,
+                    PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT).getValues(mVals);
+            if (Math.abs(mVals[0] - mVals[4]) > 1e-4f || Math.abs(mVals[1] + mVals[3]) > 1e-4f) {
+                throw new IOException("14-point Procrustes matrix is not a pure similarity");
+            }
+
             // Verify rotated-photo WYSIWYG clipping parity (blurred backdrop fills corners, no black triangles)
             PhotoEngine.Pose tiltedPose = new PhotoEngine.Pose(0.32f, 0.36f, 0.68f, 0.48f, 0, 0, 0.9f, 10f, 0.75f, null);
             for (VideoExporter.Framing framing : VideoExporter.Framing.values()) {
