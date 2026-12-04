@@ -317,20 +317,31 @@ final class ProjectSession {
 
     void updateProgress(String status) {
         ActiveJob<?> job = activeJob;
-        if (job != null) {
-            job.status = status;
-            if (job.cancellable) {
-                long now = android.os.SystemClock.elapsedRealtime();
-                if (now - lastNotificationUpdateMs >= 250) {
-                    lastNotificationUpdateMs = now;
-                    FacelapseJobService.update(appContext, job.title, status, true);
-                }
-            }
-        }
+        if (job != null) job.status = status;
         main.post(() -> {
             MainActivity live = attachedActivity;
             if (live != null) live.updateProgressText(status);
+            if (job != null && job.cancellable && activeJob == job) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now - lastNotificationUpdateMs >= 250) {
+                    lastNotificationUpdateMs = now;
+                    FacelapseJobService.updateOnMainThread(appContext, job.title, status, true);
+                }
+            }
         });
+    }
+
+    void requestCancelFromService() {
+        ActiveJob<?> job = activeJob;
+        if (job != null && job.cancellable) {
+            job.requestCancel();
+            main.post(() -> {
+                MainActivity live = attachedActivity;
+                if (live != null) live.onExternalCancelRequested();
+                FacelapseJobService.updateOnMainThread(appContext, job.title,
+                        appContext.getString(R.string.cancelling), false);
+            });
+        }
     }
 
     ProjectStore storeOrNull() { return store; }

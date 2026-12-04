@@ -208,7 +208,7 @@ final class SettingsController {
         ProjectStore targetStore = host.store();
         TimelinePresentation presentation = host.presentation();
         int total = host.snapshot().frames().size();
-        host.runCancellable("Backing up project", "Writing ZIP archive…", cancelled -> {
+        host.runForegroundCancellable("Backing up project", "Writing ZIP archive…", cancelled -> {
             boolean ok = false;
             try (OutputStream out = appContext.getContentResolver().openOutputStream(destination, "wt")) {
                 if (out == null) throw new IOException("Couldn’t open the selected backup location.");
@@ -240,7 +240,7 @@ final class SettingsController {
         ProjectSession session = host.session();
         ProjectStore existingStore = host.store();
         boolean recoveryMode = host.snapshot() == null;
-        host.runCancellable("Restoring backup", "Validating and extracting backup…", cancelled -> {
+        host.runForegroundCancellable("Restoring backup", "Validating and extracting backup…", cancelled -> {
             ProjectStore targetStore = existingStore != null
                     ? existingStore : session.createUnpublishedRecoveryStore();
             File stage = targetStore.newRestoreStageDir();

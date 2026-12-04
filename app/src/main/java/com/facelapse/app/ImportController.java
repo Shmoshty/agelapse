@@ -103,7 +103,7 @@ final class ImportController {
         PhotoEngine.Pose reference = snap.reference() == null ? null : snap.reference().pose();
         PhotoEngine.Pose alignment = snap.alignment();
         Map<String, PhotoEngine.Pose> existingDayPoses = buildExistingDayPoses(snap);
-        host.runCancellable("Preparing your photos", "Reading photos and capture dates…",
+        host.runForegroundCancellable("Preparing your photos", "Reading photos and capture dates…",
                 cancelled -> {
                     ProjectStore.Scan scan = ProjectStore.scan(appContext, uris, stage, dayStart,
                             existingDayPoses,
@@ -132,7 +132,7 @@ final class ImportController {
         PhotoEngine.Pose alignment = snap.alignment();
         Map<String, PhotoEngine.Pose> existingDayPoses = buildExistingDayPoses(snap);
         List<File> copy = List.copyOf(files);
-        host.runCancellable("Checking recovered photos", "Reading preserved originals…",
+        host.runForegroundCancellable("Checking recovered photos", "Reading preserved originals…",
                 cancelled -> {
                     ProjectStore.Scan scan = ProjectStore.scanLocalFiles(appContext, copy, stage, dayStart,
                             existingDayPoses,
@@ -250,10 +250,21 @@ final class ImportController {
         while (state.position < state.queue.size()) {
             ProjectStore.Candidate photo = state.queue.get(state.position);
             LocalDate day = photo.day();
-            if (identicalOn(day, photo) || state.keepSavedOnConflict && host.existingFrame(day) != null) {
+            if (state.keepSavedOnConflict && host.existingFrame(day) != null) {
                 state.skipped++;
                 state.position++;
                 continue;
+            }
+            if (identicalOn(day, photo)) {
+                // If the group contains a distinct alternate shot for the same day, keep it reviewable
+                // rather than silently discarding the entire group because the top pick matched the saved photo.
+                ProjectStore.Candidate distinctAlt = firstDistinctAlternative(day, photo.digest());
+                if (distinctAlt == null) {
+                    state.skipped++;
+                    state.position++;
+                    continue;
+                }
+                photo = distinctAlt;
             }
             boolean needsReview = day == null
                     || occupied(day)
@@ -271,6 +282,15 @@ final class ImportController {
         }
         state.reviewing = null;
         showImportSummary();
+    }
+
+    private ProjectStore.Candidate firstDistinctAlternative(LocalDate day, String existingDigest) {
+        if (day == null || existingDigest == null) return null;
+        List<ProjectStore.Candidate> group = state.alternativesByGroup.getOrDefault(day, List.of());
+        for (ProjectStore.Candidate candidate : group) {
+            if (!existingDigest.equals(candidate.digest())) return candidate;
+        }
+        return null;
     }
 
     private boolean occupied(LocalDate date) {
@@ -734,7 +754,7 @@ final class ImportController {
         ProjectStore targetStore = host.store();
         LocalDate lastDay = photos.get(photos.size() - 1).day();
         int countTotal = photos.size();
-        host.runCancellable("Adding photos", "Saving aligned previews…", cancelled -> {
+        host.runForegroundCancellable("Adding photos", "Saving aligned previews…", cancelled -> {
             targetStore.save(photos, count -> session.updateProgress("Saved " + count + " of " + countTotal + " photos…"),
                     cancelled);
             // If any imported photo came from recovery quarantine, remove its duplicate quarantined copy now.

@@ -109,6 +109,7 @@ public final class MainActivity extends ComponentActivity {
     private Uri pendingBaseplate;
     private Uri pendingBackupExport;
     private Uri pendingBackupRestore;
+    private Boolean pendingCameraPermissionResult;
 
     private final ActivityResultLauncher<String[]> baseplatePicker = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(), uri -> {
@@ -132,8 +133,10 @@ public final class MainActivity extends ComponentActivity {
             });
 
     private final ActivityResultLauncher<String> cameraPermission =
-            registerForActivityResult(new ActivityResultContracts.RequestPermission(),
-                    allowed -> cameraController.onCameraPermissionResult(allowed));
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), allowed -> {
+                if (snapshot == null) pendingCameraPermissionResult = allowed;
+                else cameraController.onCameraPermissionResult(allowed);
+            });
 
     private final ActivityResultLauncher<Intent> documentPicker =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -311,6 +314,10 @@ public final class MainActivity extends ComponentActivity {
             Uri destination = pendingVideoDestination;
             pendingVideoDestination = null;
             exportController.onDestinationChosen(destination);
+        } else if (pendingCameraPermissionResult != null) {
+            boolean allowed = pendingCameraPermissionResult;
+            pendingCameraPermissionResult = null;
+            cameraController.onCameraPermissionResult(allowed);
         } else {
             resumeRetainedScreen();
         }
@@ -474,10 +481,11 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout card = UiKit.card(this);
             card.addView(UiKit.text(this, "Couldn’t open the timeline", 22, UiKit.INK));
             UiKit.paddedText(this, card,
-                    "The local timeline index could not be read. You can try again or restore a saved project backup ZIP.");
+                    "The local timeline index could not be read. You can recover surviving local photos, restore a backup ZIP, or try again.");
             page.addView(card);
             page.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
             UiKit.addButton(this, page, "Restore from backup", true, this::launchBackupRestore, 12);
+            UiKit.addButton(this, page, "Recover local photos", false, this::confirmRecoverLocalOriginals, 8);
             UiKit.addButton(this, page, "Try again", false, this::openStoreAndResume, 8);
             return;
         }
@@ -661,6 +669,9 @@ public final class MainActivity extends ComponentActivity {
                 LinearLayout actions = UiKit.line(this);
                 UiKit.addAction(this, actions, "Import", this::pickDocuments);
                 UiKit.addAction(this, actions, "Edit", this::openEditor);
+                if (customization != null) {
+                    UiKit.addAction(this, actions, "Adjust view", () -> setCustomizationVisible(!customizeOpen));
+                }
                 if (frames.size() > 1) UiKit.addAction(this, actions, "Compare", this::showCompare);
                 LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(-1, -2);
                 actionParams.topMargin = UiKit.dp(this, 8);
@@ -1385,19 +1396,54 @@ public final class MainActivity extends ComponentActivity {
         });
     }
 
+    private void confirmRecoverLocalOriginals() {
+        new AlertDialog.Builder(this)
+                .setTitle("Recover local photos?")
+                .setMessage("Moves any surviving local original photos into recovery storage and opens a clean timeline so you can re-import them.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Recover", (d, w) -> {
+                    ProjectSession activeSession = session;
+                    File filesDir = getApplicationContext().getFilesDir();
+                    run("Recovering local photos", "Preserving surviving originals…", () -> {
+                        ProjectStore recovered = ProjectStore.recoverOrphanedOriginals(filesDir);
+                        ProjectStore.Snapshot snap = recovered.snapshot();
+                        activeSession.adoptRecoveredStore(recovered, snap);
+                        return snap;
+                    }, (live, snap) -> {
+                        live.store = activeSession.storeOrNull();
+                        live.snapshot = snap;
+                        List<File> recovered = snap.quarantinedOriginals();
+                        if (!recovered.isEmpty()) {
+                            live.importController.scanLocalFiles(recovered);
+                        } else {
+                            live.showTimeline();
+                        }
+                    }, (live, error) -> {
+                        live.showTimeline();
+                        live.showError(error);
+                    });
+                }).show();
+    }
+
     <T> void run(String title, String status, Callable<T> operation,
                  BiConsumer<MainActivity, T> complete,
                  BiConsumer<MainActivity, Exception> failure) {
-        executeJob(title, status, false, cancelled -> operation.call(), complete, failure);
+        executeJob(title, status, false, false, cancelled -> operation.call(), complete, failure);
     }
 
     <T> void runCancellable(String title, String status, CancellableTask<T> operation,
                             BiConsumer<MainActivity, T> complete,
                             BiConsumer<MainActivity, Exception> failure) {
-        executeJob(title, status, true, operation, complete, failure);
+        executeJob(title, status, true, false, operation, complete, failure);
     }
 
-    private <T> void executeJob(String title, String status, boolean cancellable,
+    <T> void runForegroundCancellable(String title, String status, CancellableTask<T> operation,
+                                      BiConsumer<MainActivity, T> complete,
+                                      BiConsumer<MainActivity, Exception> failure) {
+        executeJob(title, status, true, true, operation, complete, failure);
+    }
+
+    private <T> void executeJob(String title, String status, boolean cancellable, boolean foregroundService,
                                 CancellableTask<T> operation,
                                 BiConsumer<MainActivity, T> complete,
                                 BiConsumer<MainActivity, Exception> failure) {
@@ -1407,8 +1453,8 @@ public final class MainActivity extends ComponentActivity {
                 title, status, cancellable, complete, failure);
         activeSession.setActiveJob(job);
         showBusyScreen(job);
-        if (cancellable) {
-            FacelapseJobService.start(appContext, title, status, true);
+        if (foregroundService) {
+            FacelapseJobService.start(appContext, title, status, cancellable);
         }
 
         activeSession.projectWriter().submit(() -> {
@@ -1424,8 +1470,8 @@ public final class MainActivity extends ComponentActivity {
                         ? ex : new IOException("The operation could not complete due to a device error.", error);
                 job.finished = true;
             } finally {
-                if (cancellable) {
-                    FacelapseJobService.stop(appContext);
+                if (foregroundService) {
+                    main.post(() -> FacelapseJobService.stop(appContext));
                 }
             }
             main.post(() -> {
@@ -1482,6 +1528,11 @@ public final class MainActivity extends ComponentActivity {
         } else {
             if (job.onComplete != null) job.onComplete.accept(this, job.result);
         }
+    }
+
+    void onExternalCancelRequested() {
+        if (cancelJobButton != null) cancelJobButton.setEnabled(false);
+        if (progressText != null) progressText.setText(getString(R.string.cancelling));
     }
 
     private void requestCancelActiveJob() {

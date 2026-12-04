@@ -851,6 +851,40 @@ public final class ProjectStoreAndBackupTest {
         assertTrue(restarted.snapshot().quarantinedOriginals().isEmpty());
     }
 
+    @Test
+    public void recoverOrphanedOriginalsRescuesInterruptedFirstSaveAndClearFramingResetsCropAdjust() throws Exception {
+        // Simulate interrupted first save: original photo exists on disk with no timeline.json.
+        File orphanDir = temp.newFolder("interrupted-first-save");
+        File originalsDir = new File(orphanDir, "originals");
+        assertTrue(originalsDir.mkdirs());
+        File orphaned = new File(originalsDir, "orphan-first-save");
+        Files.write(orphaned.toPath(), new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 1, 2, 3});
+        String orphanDigest = ProjectStore.sha256(orphaned);
+
+        assertThrows(IOException.class, () -> new ProjectStore(orphanDir, STUB_WRITER));
+        ProjectStore recovered = ProjectStore.recoverOrphanedOriginals(orphanDir, STUB_WRITER);
+        assertTrue(recovered.snapshot().frames().isEmpty());
+        assertEquals(1, recovered.snapshot().quarantinedOriginals().size());
+        assertEquals(orphanDigest, ProjectStore.sha256(recovered.snapshot().quarantinedOriginals().get(0)));
+
+        // Store reopens cleanly now that the orphaned original is quarantined.
+        ProjectStore reopened = new ProjectStore(orphanDir, STUB_WRITER);
+        assertEquals(1, reopened.snapshot().quarantinedOriginals().size());
+
+        // Verify clearBaseplateFraming clears manual CropAdjust on the former baseplate frame.
+        PhotoEngine.Pose basePose = PhotoEngine.adjustPose(
+                HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0),
+                0.08f, -0.04f, 1.1f, 5f);
+        File img = writeFakeJpeg("clr.jpg", "clear-framing");
+        LocalDate d1 = LocalDate.of(2026, 10, 1);
+        reopened.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img, "clr.jpg", d1, basePose), d1)), c -> {});
+        reopened.setReference(reopened.snapshot().frames().get(0), c -> {});
+        assertFalse(reopened.snapshot().frames().get(0).pose().cropAdjust().isNone());
+        reopened.clearBaseplateFraming();
+        assertFalse(reopened.snapshot().framed());
+        assertTrue(reopened.snapshot().frames().get(0).pose().cropAdjust().isNone());
+    }
+
     private static byte[] buildZip(JSONObject manifest, String photoPath, byte[] photoBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {

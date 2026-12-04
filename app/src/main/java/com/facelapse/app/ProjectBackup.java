@@ -39,6 +39,7 @@ final class ProjectBackup {
     static final String MANIFEST_ENTRY = "facelapse-backup.json";
     private static final int FORMAT_VERSION = 1;
     private static final long MAX_MANIFEST_BYTES = 32L * 1024 * 1024;
+    private static final long MAX_BACKUP_PHOTO_BYTES = 256L * 1024 * 1024;
     private static final int MAX_BACKUP_ENTRIES = 50_000;
     private static final long MIN_FREE_DISK_BYTES = 128L * 1024 * 1024;
 
@@ -145,6 +146,9 @@ final class ProjectBackup {
                 if (!original.isFile()) {
                     throw new IOException("Original photo missing for " + frame.day());
                 }
+                if (original.length() > MAX_BACKUP_PHOTO_BYTES) {
+                    throw new IOException("Original photo for " + frame.day() + " exceeds the 256 MB backup photo limit.");
+                }
                 zip.putNextEntry(new ZipEntry(archivePaths.get(frame.id())));
                 try (InputStream input = Files.newInputStream(original.toPath())) {
                     int read;
@@ -159,6 +163,9 @@ final class ProjectBackup {
             for (int i = 0; i < recoveredFiles.size(); i++) {
                 if (cancelled.getAsBoolean()) throw new CancellationException("Backup cancelled.");
                 File recovered = recoveredFiles.get(i);
+                if (recovered.length() > MAX_BACKUP_PHOTO_BYTES) {
+                    throw new IOException("Recovered photo " + recovered.getName() + " exceeds the 256 MB backup photo limit.");
+                }
                 zip.putNextEntry(new ZipEntry(recoveredArchivePaths.get(i)));
                 try (InputStream input = Files.newInputStream(recovered.toPath())) {
                     int read;
@@ -243,8 +250,8 @@ final class ProjectBackup {
                             if (cancelled.getAsBoolean()) throw new CancellationException("Restore cancelled.");
                             fileBytes += read;
                             bytesSinceSpaceCheck += read;
-                            if (fileBytes > ProjectStore.MAX_IMAGE_BYTES) {
-                                throw new IOException("A photo in the backup exceeds the 64 MB image limit.");
+                            if (fileBytes > MAX_BACKUP_PHOTO_BYTES) {
+                                throw new IOException("A photo in the backup exceeds the 256 MB photo limit.");
                             }
                             if (bytesSinceSpaceCheck >= 8L * 1024 * 1024) {
                                 bytesSinceSpaceCheck = 0;

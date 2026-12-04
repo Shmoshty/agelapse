@@ -163,6 +163,28 @@ final class ProjectStore {
         return new ProjectStore(files, previewWriter, false);
     }
 
+    /**
+     * Recovers surviving local originals when no valid timeline index exists (e.g., an interrupted first save).
+     * Quarantines or durably protects every file in originals/ BEFORE removing unreadable index files,
+     * then initializes a clean store with quarantinedOriginals ready for re-import.
+     */
+    static ProjectStore recoverOrphanedOriginals(File files) throws Exception {
+        return recoverOrphanedOriginals(files, ProjectStore::renderAndWritePreview);
+    }
+
+    static ProjectStore recoverOrphanedOriginals(File files, PreviewWriter previewWriter) throws Exception {
+        ProjectStore shell = new ProjectStore(files, previewWriter, false);
+        int preserved = shell.quarantineUnreferencedOriginals(Set.of(), null);
+        if (shell.indexFile.exists() && !shell.indexFile.delete()) {
+            throw new IOException("Couldn't clear the unreadable timeline index.");
+        }
+        if (shell.indexPrevFile.exists()) shell.indexPrevFile.delete();
+        if (shell.indexBackupFile.exists()) shell.indexBackupFile.delete();
+        shell.quarantinedOriginalsCount = preserved;
+        shell.recoveredFromBackup = preserved > 0;
+        return shell;
+    }
+
     private ProjectStore(File files, PreviewWriter previewWriter, boolean loadExisting) throws Exception {
         this.rootDir = files;
         this.previewWriter = previewWriter;
@@ -763,8 +785,23 @@ final class ProjectStore {
     /** Resets custom baseplate framing back to default centered eye targets while keeping the ranking reference. */
     synchronized void clearBaseplateFraming() throws Exception {
         if (!framed) return;
+        TreeMap<LocalDate, Frame> updated = new TreeMap<>(frames);
+        Frame nextRef = reference;
+        // Clear any manual CropAdjust on the former baseplate frame so it snaps to default eye targets with all other frames.
+        if (nextRef != null && nextRef.pose() != null && !nextRef.pose().cropAdjust().isNone()) {
+            PhotoEngine.Pose clearedPose = PhotoEngine.adjustPose(nextRef.pose(), 0f, 0f, 1f, 0f);
+            Frame clearedRef = new Frame(nextRef.day(), nextRef.id(), nextRef.digest(), clearedPose);
+            Frame inTimeline = updated.get(nextRef.day());
+            if (inTimeline != null && inTimeline.id().equals(nextRef.id())) {
+                updated.put(nextRef.day(), clearedRef);
+            }
+            nextRef = clearedRef;
+        }
         UndoState previous = captureUndo("Default framing restored");
-        writeIndex(frames, reference, false, dayStart, customOrder);
+        writeIndex(updated, nextRef, false, dayStart, customOrder);
+        frames.clear();
+        frames.putAll(updated);
+        reference = nextRef;
         framed = false;
         undo = previous;
         removeUnusedFiles();

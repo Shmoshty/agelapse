@@ -1,5 +1,6 @@
 package com.facelapse.app;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -7,28 +8,32 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.os.IBinder;
 
 import androidx.core.content.ContextCompat;
 
 /**
  * Keeps long-running exports, backups, restores, and bulk imports alive when the user switches
- * apps or locks the screen, exposing live status and a Cancel action via startForeground().
+ * apps or locks the screen, exposing live progress and a Cancel action in the notification shade.
+ * Complies with Android 12-15 startForeground() timing, main-thread update, and dataSync timeout rules.
  */
 public final class FacelapseJobService extends Service {
     private static final String CHANNEL_ID = "facelapse_jobs";
     private static final int NOTIFICATION_ID = 1001;
     private static final String ACTION_START = "com.facelapse.app.JOB_START";
-    private static final String ACTION_STOP = "com.facelapse.app.JOB_STOP";
     private static final String ACTION_CANCEL = "com.facelapse.app.JOB_CANCEL";
     private static final String EXTRA_TITLE = "title";
     private static final String EXTRA_STATUS = "status";
     private static final String EXTRA_CANCELLABLE = "cancellable";
 
     private static volatile FacelapseJobService activeInstance;
+    private static volatile boolean pendingStop;
 
     static void start(Context context, String title, String status, boolean cancellable) {
+        pendingStop = false;
         Intent intent = new Intent(context, FacelapseJobService.class)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_TITLE, title)
@@ -41,16 +46,29 @@ public final class FacelapseJobService extends Service {
         }
     }
 
-    static void update(Context context, String title, String status, boolean cancellable) {
-        FacelapseJobService live = activeInstance;
-        if (live == null) return;
-        live.postForeground(title, status, cancellable);
+    /** Must be called on the main thread; updates the ongoing notification without re-entering startForeground(). */
+    static void updateOnMainThread(Context context, String title, String status, boolean cancellable) {
+        if (activeInstance == null || pendingStop) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        try {
+            ensureChannel(manager);
+            manager.notify(NOTIFICATION_ID, buildNotification(context, title, status, cancellable));
+        } catch (RuntimeException ignored) {}
     }
 
     static void stop(Context context) {
-        try {
-            context.stopService(new Intent(context, FacelapseJobService.class));
-        } catch (RuntimeException ignored) {}
+        pendingStop = true;
+        FacelapseJobService live = activeInstance;
+        if (live != null) {
+            live.stopForeground(STOP_FOREGROUND_REMOVE);
+            live.stopSelf();
+        }
     }
 
     @Override public void onCreate() {
@@ -61,17 +79,9 @@ public final class FacelapseJobService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_CANCEL.equals(action)) {
-            ProjectSession.ActiveJob<?> active = ProjectSession.get(this).activeJob();
-            if (active != null && active.cancellable) {
-                active.requestCancel();
-            }
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-        if (ACTION_STOP.equals(action)) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
+            // Route cancel through ProjectSession so the Activity updates to "Cancelling…" and stops
+            // the service cleanly once the background worker finishes unwinding.
+            ProjectSession.get(this).requestCancelFromService();
             return START_NOT_STICKY;
         }
         String title = intent != null && intent.getStringExtra(EXTRA_TITLE) != null
@@ -79,22 +89,28 @@ public final class FacelapseJobService extends Service {
         String status = intent != null && intent.getStringExtra(EXTRA_STATUS) != null
                 ? intent.getStringExtra(EXTRA_STATUS) : "Working…";
         boolean cancellable = intent != null && intent.getBooleanExtra(EXTRA_CANCELLABLE, false);
-        if (!postForeground(title, status, cancellable)) {
+
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager != null) ensureChannel(manager);
+        Notification notification = buildNotification(this, title, status, cancellable);
+        try {
+            // Always satisfy startForeground() before stopping if the job already finished quickly.
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } catch (RuntimeException restricted) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (pendingStop || ProjectSession.get(this).activeJob() == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
         }
         return START_NOT_STICKY;
     }
 
-    private boolean postForeground(String title, String status, boolean cancellable) {
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        if (manager != null) ensureChannel(manager);
-        Notification notification = buildNotification(this, title, status, cancellable);
-        try {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            return true;
-        } catch (RuntimeException restricted) {
-            return false;
-        }
+    @Override public void onTimeout(int startId, int fgsType) {
+        // Android 15 (targetSdk 35) dataSync foreground-service timeout handler.
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
     }
 
     @Override public void onDestroy() {

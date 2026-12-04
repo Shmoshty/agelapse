@@ -125,10 +125,21 @@ final class AlignmentReviewController {
         controlsHost.addView(frameLabel);
         int clampedInitial = Math.max(0, Math.min(initialPosition, candidates.size() - 1));
         if (candidates.size() > 1) {
+            LinearLayout navRow = UiKit.line(host);
+            navRow.setGravity(Gravity.CENTER_VERTICAL);
             SeekBar photos = UiKit.slider(host, candidates.size() - 1, "Choose a photo to preview",
                     false, this::select);
             photos.setProgress(clampedInitial);
-            controlsHost.addView(photos, new LinearLayout.LayoutParams(-1, UiKit.dp(host, 44)));
+            navRow.addView(UiKit.iconButton(host, R.drawable.ic_chevron_left, "Previous photo", false, 16,
+                    () -> {
+                        if (position > 0) photos.setProgress(position - 1);
+                    }), new LinearLayout.LayoutParams(UiKit.dp(host, 44), UiKit.dp(host, 44)));
+            navRow.addView(photos, new LinearLayout.LayoutParams(0, UiKit.dp(host, 44), 1));
+            navRow.addView(UiKit.iconButton(host, R.drawable.ic_chevron_right, "Next photo", false, 16,
+                    () -> {
+                        if (position + 1 < candidates.size()) photos.setProgress(position + 1);
+                    }), new LinearLayout.LayoutParams(UiKit.dp(host, 44), UiKit.dp(host, 44)));
+            controlsHost.addView(navRow);
         }
         if (alternativeCount != null && pickAlternative != null) {
             switchShotButton = UiKit.addButton(host, controlsHost, "Compare batch photos", false,

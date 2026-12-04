@@ -176,7 +176,7 @@ final class ExportController {
         ProjectSession session = host.session();
         ProjectStore targetStore = host.store();
         ProjectSession.ExportState exportState = state;
-        host.runCancellable("Exporting video", "Preparing the video…", cancelled -> {
+        host.runForegroundCancellable("Exporting video", "Preparing the video…", cancelled -> {
             long needed = VideoExporter.estimatedRequiredBytes(photos.size(), spec.presentation());
             long usable = ProjectBackup.usableSpace(appContext.getCacheDir());
             if (usable >= 0 && usable < needed) {
