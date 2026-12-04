@@ -134,6 +134,34 @@ final class ProjectSession {
         File renderedRetryFile;
     }
 
+    /** Per-frame manual alignment state retained across configuration changes. */
+    static final class AdjustState {
+        ProjectStore.Frame frame;
+        String returnScreen = "editor";
+        int dxSteps;
+        int dySteps;
+        int zoomPercent = 100;
+        int tiltSteps;
+
+        void start(ProjectStore.Frame target, String backTo) {
+            frame = target;
+            returnScreen = backTo;
+            resetAdjustments();
+        }
+
+        void resetAdjustments() {
+            dxSteps = 0;
+            dySteps = 0;
+            zoomPercent = 100;
+            tiltSteps = 0;
+        }
+
+        void clear() {
+            frame = null;
+            resetAdjustments();
+        }
+    }
+
     private static volatile ProjectSession instance;
 
     private final Context appContext;
@@ -198,6 +226,8 @@ final class ProjectSession {
     private final EditorState editorState = new EditorState();
     private final BaseplateState baseplateState = new BaseplateState();
     private final ExportState exportState = new ExportState();
+    private final AdjustState adjustState = new AdjustState();
+    private final java.util.concurrent.atomic.AtomicInteger warmGeneration = new java.util.concurrent.atomic.AtomicInteger();
 
     private volatile ProjectStore store;
     private volatile ProjectStore.Snapshot cachedSnapshot;
@@ -242,6 +272,7 @@ final class ProjectSession {
     EditorState editorState() { return editorState; }
     BaseplateState baseplateState() { return baseplateState; }
     ExportState exportState() { return exportState; }
+    AdjustState adjustState() { return adjustState; }
 
     String activeScreen() { return activeScreen; }
     void setActiveScreen(String screen) { activeScreen = screen; }
@@ -547,6 +578,74 @@ final class ProjectSession {
     void evictPreviews() {
         previewCache.evictAll();
         editorThumbCache.evictAll();
+    }
+
+    /**
+     * Lazily regenerates missing derived previews and backdrops outward from startIndex on the
+     * low-priority prefetch pool after an instant baseplate switch, stopping if the snapshot changes.
+     */
+    void warmMissingPreviewsAsync(ProjectStore.Snapshot snapshot, int startIndex) {
+        if (snapshot == null || snapshot.frames().isEmpty()) return;
+        int myGen = warmGeneration.incrementAndGet();
+        List<ProjectStore.Frame> frames = snapshot.frames();
+        int total = frames.size();
+        int center = Math.max(0, Math.min(startIndex, total - 1));
+        PhotoEngine.Pose alignment = snapshot.alignment();
+        prefetchPool.execute(() -> {
+            for (int radius = 0; radius < total; radius++) {
+                if (warmGeneration.get() != myGen || cachedSnapshot != snapshot) return;
+                int right = center + radius;
+                if (right < total) {
+                    warmOneFrameOnDisk(snapshot, frames.get(right), alignment);
+                }
+                if (radius > 0) {
+                    if (warmGeneration.get() != myGen || cachedSnapshot != snapshot) return;
+                    int left = center - radius;
+                    if (left >= 0) {
+                        warmOneFrameOnDisk(snapshot, frames.get(left), alignment);
+                    }
+                }
+            }
+        });
+    }
+
+    private void warmOneFrameOnDisk(ProjectStore.Snapshot snapshot, ProjectStore.Frame frame,
+                                    PhotoEngine.Pose alignment) {
+        File previewFile = snapshot.previewFile(frame);
+        File backdropFile = snapshot.backdropFile(frame);
+        if (previewFile.isFile() && backdropFile.isFile()) return;
+        File originalFile = snapshot.originalFile(frame);
+        if (!originalFile.isFile()) return;
+        try {
+            Bitmap source = PhotoEngine.decode(originalFile, 2000);
+            try {
+                android.graphics.Matrix matrix = PhotoEngine.transform(frame.pose(), alignment,
+                        source.getWidth(), source.getHeight(),
+                        PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+                if (!previewFile.isFile()) {
+                    Bitmap rendered = PhotoEngine.render(source, matrix,
+                            PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+                    try {
+                        saveJpegQuietly(rendered, previewFile, 91);
+                    } finally {
+                        rendered.recycle();
+                    }
+                }
+                if (!backdropFile.isFile()) {
+                    Bitmap renderedBg = PhotoBackdrop.create(source, matrix,
+                            PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+                    try {
+                        saveJpegQuietly(renderedBg, backdropFile, 85);
+                    } finally {
+                        renderedBg.recycle();
+                    }
+                }
+            } finally {
+                source.recycle();
+            }
+        } catch (Throwable ignored) {
+            // Best-effort background warmup; foreground decode regenerates on demand if needed.
+        }
     }
 
     List<PhotoEngine.DetectedFace> cachedDetections(ProjectStore.Frame frame, boolean hermes) {

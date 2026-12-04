@@ -56,6 +56,13 @@ final class VideoExporter {
 
     record EncoderPlan(String codecName, int width, int height, int bitrate, boolean hardware) {}
 
+    /** Non-retryable error reading/rendering a source frame (should not trigger codec fallback retries). */
+    static final class FrameRenderException extends IOException {
+        FrameRenderException(Throwable cause) {
+            super(cause.getMessage() != null ? cause.getMessage() : "Couldn't render a timeline photo.", cause);
+        }
+    }
+
     static int clampBitrate(int desired, int minBitrate, int maxBitrate) {
         int lo = Math.max(1, minBitrate);
         int hi = Math.max(lo, maxBitrate);
@@ -97,6 +104,10 @@ final class VideoExporter {
                 return;
             } catch (CancellationException userCancelled) {
                 throw userCancelled;
+            } catch (FrameRenderException renderError) {
+                output.delete();
+                if (renderError.getCause() instanceof IOException io) throw io;
+                throw renderError;
             } catch (IOException | RuntimeException encoderError) {
                 android.util.Log.w("Facelapse", "Export failed with encoder " + plan.codecName()
                         + " (" + plan.width() + "x" + plan.height() + "); trying fallback", encoderError);
@@ -141,8 +152,13 @@ final class VideoExporter {
                 for (int i = 0; i < frames.size(); i++) {
                     if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
                     ProjectStore.Frame frame = frames.get(i);
-                    Bitmap bitmap = PhotoEngine.renderTimeline(store.original(frame), frame.pose(), store.alignment(),
-                            presentation, width, height, decodeLimit);
+                    Bitmap bitmap;
+                    try {
+                        bitmap = PhotoEngine.renderTimeline(store.original(frame), frame.pose(), store.alignment(),
+                                presentation, width, height, decodeLimit);
+                    } catch (IOException | RuntimeException renderError) {
+                        throw new FrameRenderException(renderError);
+                    }
                     try {
                         renderer.load(bitmap);
                     } finally {

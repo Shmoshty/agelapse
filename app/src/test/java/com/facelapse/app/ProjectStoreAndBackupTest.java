@@ -527,6 +527,141 @@ public final class ProjectStoreAndBackupTest {
         assertFalse(store.snapshot().framed());
     }
 
+    @Test
+    public void failedQuarantineProtectionSurvivesRestartAndSubsequentSave() throws Exception {
+        File storeDir = temp.newFolder("durable-quarantine");
+        ProjectStore store = new ProjectStore(storeDir, STUB_WRITER);
+        File img1 = writeFakeJpeg("dq1.jpg", "durable-one");
+        File img2 = writeFakeJpeg("dq2.jpg", "durable-two");
+        File img3 = writeFakeJpeg("dq3.jpg", "durable-three");
+        LocalDate d1 = LocalDate.of(2026, 4, 1);
+        LocalDate d2 = LocalDate.of(2026, 4, 2);
+        LocalDate d3 = LocalDate.of(2026, 4, 3);
+
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "dq1.jpg", d1, null), d1)), c -> {});
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "dq2.jpg", d2, null), d2)), c -> {});
+        File orig2 = store.snapshot().originalFile(store.snapshot().frames().get(1));
+        assertTrue(orig2.isFile());
+
+        // Block recovered-originals with a regular file so quarantine move fails during rollback.
+        File blocker = new File(storeDir, "recovered-originals");
+        Files.write(blocker.toPath(), "block-dir".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(storeDir, "timeline.json").toPath(), "{bad".getBytes(StandardCharsets.UTF_8));
+
+        ProjectStore afterRollback = new ProjectStore(storeDir, STUB_WRITER);
+        assertTrue(afterRollback.snapshot().recoveredFromBackup());
+        assertEquals(1, afterRollback.snapshot().quarantinedOriginals().size());
+        assertTrue(orig2.isFile());
+        assertTrue(new File(storeDir, "recovered-originals.json").isFile());
+
+        // Simulate full process restart: timeline.json now loads normally, yet orig2 must remain protected!
+        ProjectStore restarted = new ProjectStore(storeDir, STUB_WRITER);
+        assertEquals(1, restarted.snapshot().quarantinedOriginals().size());
+        assertEquals(orig2.getName(), restarted.snapshot().quarantinedOriginals().get(0).getName());
+
+        // Subsequent save triggers removeUnusedFiles() — orig2 must NOT be deleted.
+        restarted.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img3, "dq3.jpg", d3, null), d3)), c -> {});
+        assertTrue(orig2.isFile());
+        assertEquals(1, restarted.snapshot().quarantinedOriginals().size());
+
+        // Once the blocker is cleared, next restart migrates orig2 cleanly into recovered-originals/.
+        assertTrue(blocker.delete());
+        ProjectStore migrated = new ProjectStore(storeDir, STUB_WRITER);
+        assertFalse(orig2.isFile());
+        assertEquals(1, migrated.snapshot().quarantinedOriginals().size());
+        assertEquals("recovered-originals", migrated.snapshot().quarantinedOriginals().get(0).getParentFile().getName());
+        assertFalse(new File(storeDir, "recovered-originals.json").exists());
+
+        migrated.discardQuarantinedOriginals();
+        assertTrue(migrated.snapshot().quarantinedOriginals().isEmpty());
+    }
+
+    @Test
+    public void restoringOlderBackupPreservesNewerLocalOriginalsAcrossNormalAndRecoveryModes() throws Exception {
+        File storeDir = temp.newFolder("older-backup-restore");
+        ProjectStore store = new ProjectStore(storeDir, STUB_WRITER);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("ob1.jpg", "backup-day-1");
+        File img2 = writeFakeJpeg("ob2.jpg", "backup-day-2");
+        File img3 = writeFakeJpeg("ob3.jpg", "newer-local-day-3");
+        File img4 = writeFakeJpeg("ob4.jpg", "post-restore-day-4");
+        LocalDate d1 = LocalDate.of(2026, 6, 1);
+        LocalDate d2 = LocalDate.of(2026, 6, 2);
+        LocalDate d3 = LocalDate.of(2026, 6, 3);
+        LocalDate d4 = LocalDate.of(2026, 6, 4);
+
+        store.save(List.of(
+                new ProjectStore.Selection(ProjectStore.candidate(img1, "ob1.jpg", d1, pose), d1),
+                new ProjectStore.Selection(ProjectStore.candidate(img2, "ob2.jpg", d2, pose), d2)
+        ), c -> {});
+        ByteArrayOutputStream zipBytes = new ByteArrayOutputStream();
+        ProjectBackup.exportBackup(store, TimelinePresentation.DEFAULT, zipBytes, c -> {}, () -> false);
+
+        // User takes Day 3 AFTER creating the Day 1-2 backup.
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img3, "ob3.jpg", d3, pose), d3)), c -> {});
+        String day3Digest = ProjectStore.sha256(img3);
+
+        // Case A: Normal restore of older Day 1-2 backup must preserve Day 3 in quarantine without duplicating Day 1-2.
+        ProjectBackup.RestoreResult normalRestored = ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(zipBytes.toByteArray()), store.newRestoreStageDir(),
+                store, 0L, c -> {}, () -> false);
+        assertEquals(2, normalRestored.snapshot().frames().size());
+        assertEquals(1, normalRestored.snapshot().quarantinedCount());
+        assertEquals(1, normalRestored.snapshot().quarantinedOriginals().size());
+        assertEquals(day3Digest, ProjectStore.sha256(normalRestored.snapshot().quarantinedOriginals().get(0)));
+
+        // Subsequent save must not delete quarantined Day 3.
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img4, "ob4.jpg", d4, pose), d4)), c -> {});
+        assertEquals(1, store.snapshot().quarantinedOriginals().size());
+
+        // Case B: Corrupt index + recovery-mode restore of older backup preserves Day 4 (and existing Day 3).
+        File recoveryDir = temp.newFolder("recovery-older-backup");
+        ProjectStore recInitial = new ProjectStore(recoveryDir, STUB_WRITER);
+        recInitial.save(List.of(
+                new ProjectStore.Selection(ProjectStore.candidate(img1, "ob1.jpg", d1, pose), d1),
+                new ProjectStore.Selection(ProjectStore.candidate(img2, "ob2.jpg", d2, pose), d2),
+                new ProjectStore.Selection(ProjectStore.candidate(img3, "ob3.jpg", d3, pose), d3)
+        ), c -> {});
+        Files.write(new File(recoveryDir, "timeline.json").toPath(), "{corrupt".getBytes(StandardCharsets.UTF_8));
+        new File(recoveryDir, "timeline.json.prev").delete();
+
+        ProjectStore recoveryShell = ProjectStore.openForRecovery(recoveryDir, STUB_WRITER);
+        ProjectBackup.RestoreResult recRestored = ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(zipBytes.toByteArray()), recoveryShell.newRestoreStageDir(),
+                recoveryShell, 0L, c -> {}, () -> false);
+        assertEquals(2, recRestored.snapshot().frames().size());
+        assertEquals(1, recRestored.snapshot().quarantinedOriginals().size());
+        assertEquals(day3Digest, ProjectStore.sha256(recRestored.snapshot().quarantinedOriginals().get(0)));
+    }
+
+    @Test
+    public void baseplateUpdateCommitsInConstantTimeWithoutReRenderingAllOtherFrames() throws Exception {
+        File storeDir = temp.newFolder("lazy-baseplate");
+        int[] renderCalls = {0};
+        ProjectStore.PreviewWriter countingWriter = (orig, pose, target, out) -> {
+            renderCalls[0]++;
+            STUB_WRITER.write(orig, pose, target, out);
+        };
+        ProjectStore store = new ProjectStore(storeDir, countingWriter);
+        PhotoEngine.Pose pose = HermesAlignmentTest.makePose(0.35f, 0.42f, 0.65f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
+        File img1 = writeFakeJpeg("l1.jpg", "lazy-1");
+        File img2 = writeFakeJpeg("l2.jpg", "lazy-2");
+        File img3 = writeFakeJpeg("l3.jpg", "lazy-3");
+        store.save(List.of(
+                new ProjectStore.Selection(ProjectStore.candidate(img1, "l1.jpg", LocalDate.of(2026, 3, 1), pose), LocalDate.of(2026, 3, 1)),
+                new ProjectStore.Selection(ProjectStore.candidate(img2, "l2.jpg", LocalDate.of(2026, 3, 2), pose), LocalDate.of(2026, 3, 2)),
+                new ProjectStore.Selection(ProjectStore.candidate(img3, "l3.jpg", LocalDate.of(2026, 3, 3), pose), LocalDate.of(2026, 3, 3))
+        ), c -> {});
+        renderCalls[0] = 0;
+
+        // Switching baseplate renders only the baseplate preview synchronously (1 call, not 3).
+        ProjectStore.Frame ref = store.snapshot().frames().get(0);
+        store.setReference(ref, c -> {});
+        assertEquals(1, renderCalls[0]);
+        assertTrue(store.snapshot().framed());
+        assertTrue(store.snapshot().previewFile(ref).isFile());
+    }
+
     private static byte[] buildZip(JSONObject manifest, String photoPath, byte[] photoBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {

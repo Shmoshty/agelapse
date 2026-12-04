@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
@@ -28,6 +27,8 @@ import androidx.camera.core.CameraSelector;
 import androidx.camera.core.ImageCapture;
 import androidx.camera.core.ImageCaptureException;
 import androidx.camera.core.Preview;
+import androidx.camera.core.UseCaseGroup;
+import androidx.camera.core.ViewPort;
 import androidx.camera.core.resolutionselector.AspectRatioStrategy;
 import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.lifecycle.ProcessCameraProvider;
@@ -115,10 +116,9 @@ final class CameraBatchController {
         LinearLayout root = host.openPage("camera");
         UiKit.bar(host, root, "Today’s batch", this::leaveCamera, null, null, null);
 
-        boolean landscape = host.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
         FrameLayout stage = new FrameLayout(host);
-        CameraGuideView.AspectFrameLayout viewfinder = new CameraGuideView.AspectFrameLayout(host,
-                landscape ? 4f / 3f : 3f / 4f);
+        // Keep the viewfinder 3:4 in both portrait and landscape so eye targets and captured ViewPort crop agree 1:1.
+        CameraGuideView.AspectFrameLayout viewfinder = new CameraGuideView.AspectFrameLayout(host, 3f / 4f);
         viewfinder.setBackground(UiKit.background(host, UiKit.PANEL, 24, UiKit.BORDER));
         viewfinder.setClipToOutline(true);
 
@@ -255,7 +255,17 @@ final class CameraBatchController {
                 CameraSelector selector = useFront
                         ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
                 guide.setMirrored(useFront);
-                cameraProvider.bindToLifecycle(host, selector, preview, camera);
+                ViewPort viewPort = view.getViewPort();
+                if (viewPort != null) {
+                    UseCaseGroup group = new UseCaseGroup.Builder()
+                            .addUseCase(preview)
+                            .addUseCase(camera)
+                            .setViewPort(viewPort)
+                            .build();
+                    cameraProvider.bindToLifecycle(host, selector, group);
+                } else {
+                    cameraProvider.bindToLifecycle(host, selector, preview, camera);
+                }
                 shutter.setEnabled(true);
             } catch (Exception error) {
                 camera = null;
@@ -564,7 +574,7 @@ final class CameraBatchController {
                 : cue == null ? "Choose a photo" : "Try another shot";
         UiKit.bar(host, root, heading, () -> showCamera(cue), null, null, null);
         String prompt = noBaseplate && cue == null
-                ? "Your first saved photo becomes your framing guide."
+                ? "Your first eligible photo guides photo ranking. Apply a baseplate in Settings to lock custom framing."
                 : state.confirmWinner && cue == null
                 ? "The top shots scored closely. Choose which photo to save."
                 : cue;

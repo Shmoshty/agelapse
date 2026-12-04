@@ -79,11 +79,13 @@ final class ProjectStore {
     record Scan(List<Candidate> ready, int unreadable) {}
 
     /**
-     * Immutable point-in-time snapshot that derives original/preview paths and alignment target
-     * without acquiring ProjectStore's monitor on the UI thread.
+     * Immutable point-in-time snapshot that derives original/preview paths, alignment target,
+     * and undo/recovery state without acquiring ProjectStore's monitor or touching disk on the UI thread.
      */
     record Snapshot(List<Frame> frames, Frame reference, boolean customOrder, boolean framed,
-                    int dayStart, File originalsDir, File previewsDir) {
+                    int dayStart, File originalsDir, File previewsDir,
+                    boolean canUndo, String undoLabel, boolean recoveredFromBackup,
+                    int quarantinedCount, List<File> quarantinedOriginals) {
         File originalFile(Frame frame) {
             return new File(originalsDir, frame.id());
         }
@@ -125,6 +127,7 @@ final class ProjectStore {
     private final File originals;
     private final File previews;
     private final File recoveredOriginals;
+    private final File protectedInventoryFile;
     private final File indexFile;
     private final File indexPrevFile;
     private final File indexBackupFile;
@@ -138,7 +141,7 @@ final class ProjectStore {
     private UndoState undo;
     private boolean recoveredFromBackup;
     private int quarantinedOriginalsCount;
-    // Any unindexed originals that failed to move to recovered-originals/ stay protected from cleanup.
+    // Durable inventory of unindexed originals that could not be moved into recovered-originals/.
     private final LinkedHashSet<String> protectedOriginals = new LinkedHashSet<>();
 
     ProjectStore(File files) throws Exception {
@@ -165,10 +168,12 @@ final class ProjectStore {
         previews = directory(files, "previews");
         drafts = directory(files, "drafts");
         recoveredOriginals = new File(files, "recovered-originals");
+        protectedInventoryFile = new File(files, "recovered-originals.json");
         indexFile = new File(files, "timeline.json");
         indexPrevFile = new File(files, "timeline.json.prev");
         indexBackupFile = new File(files, "timeline.json.bak");
 
+        loadProtectedOriginals();
         if (loadExisting) {
             loadValidatedIndex();
         }
@@ -188,10 +193,17 @@ final class ProjectStore {
     }
 
     synchronized List<File> quarantinedOriginals() {
+        List<File> preserved = new ArrayList<>();
         File[] files = recoveredOriginals.listFiles(File::isFile);
-        if (files == null || files.length == 0) return List.of();
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-        return List.of(files);
+        if (files != null) {
+            Collections.addAll(preserved, files);
+        }
+        for (String name : protectedOriginals) {
+            File inPlace = new File(originals, name);
+            if (inPlace.isFile()) preserved.add(inPlace);
+        }
+        preserved.sort(Comparator.comparingLong(File::lastModified));
+        return List.copyOf(preserved);
     }
 
     synchronized void discardQuarantinedOriginals() {
@@ -199,8 +211,74 @@ final class ProjectStore {
         if (files != null) {
             for (File file : files) file.delete();
         }
+        if (!protectedOriginals.isEmpty()) {
+            protectedOriginals.clear();
+            if (protectedInventoryFile.exists()) protectedInventoryFile.delete();
+            removeUnusedFiles();
+        }
         quarantinedOriginalsCount = 0;
         recoveredFromBackup = false;
+    }
+
+    private void loadProtectedOriginals() {
+        if (!protectedInventoryFile.isFile()) return;
+        boolean changed = false;
+        try {
+            JSONArray entries = new JSONArray(new String(Files.readAllBytes(protectedInventoryFile.toPath()),
+                    StandardCharsets.UTF_8));
+            for (int i = 0; i < entries.length(); i++) {
+                String name = entries.optString(i, "");
+                if (name.isEmpty() || name.contains("/") || name.contains("\\") || "..".equals(name)) {
+                    changed = true;
+                    continue;
+                }
+                File inPlace = new File(originals, name);
+                if (!inPlace.isFile()) {
+                    changed = true;
+                    continue;
+                }
+                // Retry moving into recovered-originals/ on startup; keep protected in-place if move still fails.
+                if (tryMoveToQuarantine(inPlace)) {
+                    changed = true;
+                } else {
+                    protectedOriginals.add(name);
+                }
+            }
+        } catch (Exception ignored) {
+            // Corrupt inventory file: ignore and leave originals untouched until next save.
+        }
+        if (changed) saveProtectedOriginals();
+    }
+
+    private void saveProtectedOriginals() {
+        try {
+            if (protectedOriginals.isEmpty()) {
+                if (protectedInventoryFile.exists()) protectedInventoryFile.delete();
+                return;
+            }
+            JSONArray array = new JSONArray();
+            for (String name : protectedOriginals) array.put(name);
+            byte[] bytes = array.toString().getBytes(StandardCharsets.UTF_8);
+            writeAtomically(protectedInventoryFile, stream -> stream.write(bytes));
+        } catch (IOException ignored) {
+            // Best-effort durable inventory persistence; in-memory protection stays active.
+        }
+    }
+
+    private boolean tryMoveToQuarantine(File file) {
+        try {
+            if (!recoveredOriginals.isDirectory() && !recoveredOriginals.mkdirs()) {
+                return false;
+            }
+            File target = new File(recoveredOriginals, file.getName());
+            if (target.exists()) {
+                target = new File(recoveredOriginals, file.getName() + "-" + UUID.randomUUID().toString().substring(0, 8));
+            }
+            Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (IOException moveFailed) {
+            return false;
+        }
     }
 
     /**
@@ -274,24 +352,37 @@ final class ProjectStore {
         LinkedHashSet<String> referenced = new LinkedHashSet<>();
         for (Frame frame : loaded.frames().values()) referenced.add(frame.id());
         if (loaded.reference() != null) referenced.add(loaded.reference().id());
+        return quarantineUnreferencedOriginals(referenced, null);
+    }
+
+    private int quarantineUnreferencedOriginals(Set<String> referencedIds, Set<String> restoredDigests) {
         File[] existing = originals.listFiles(File::isFile);
         if (existing == null || existing.length == 0) return 0;
         int preserved = 0;
+        boolean protectedChanged = false;
         for (File file : existing) {
-            if (referenced.contains(file.getName())) continue;
-            try {
-                if (!recoveredOriginals.isDirectory() && !recoveredOriginals.mkdirs()) {
-                    throw new IOException("Couldn't create quarantine directory");
+            String name = file.getName();
+            if (referencedIds.contains(name)) continue;
+            if (restoredDigests != null && !protectedOriginals.contains(name)) {
+                try {
+                    if (restoredDigests.contains(sha256(file))) {
+                        // Already restored under a new ID in the backup; safe for cleanup.
+                        continue;
+                    }
+                } catch (Exception ignored) {
+                    // If hashing fails, err on the side of preserving the original.
                 }
-                File target = new File(recoveredOriginals, file.getName());
-                Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (tryMoveToQuarantine(file)) {
+                if (protectedOriginals.remove(name)) protectedChanged = true;
                 preserved++;
-            } catch (IOException moveFailed) {
-                // Quarantine failed: protect the file in-place so future cleanup never deletes it.
-                protectedOriginals.add(file.getName());
+            } else {
+                // Quarantine move failed: persist in durable inventory so restarts and saves never delete it.
+                if (protectedOriginals.add(name)) protectedChanged = true;
                 preserved++;
             }
         }
+        if (protectedChanged) saveProtectedOriginals();
         return preserved;
     }
 
@@ -367,8 +458,13 @@ final class ProjectStore {
     }
 
     synchronized Snapshot snapshot() {
+        List<File> quarantined = quarantinedOriginals();
+        boolean undoAvailable = undo != null;
+        String undoText = undo == null ? null : undo.label();
         if (customOrder.isEmpty()) {
-            return new Snapshot(List.copyOf(frames.values()), reference, false, framed, dayStart, originals, previews);
+            return new Snapshot(List.copyOf(frames.values()), reference, false, framed, dayStart,
+                    originals, previews, undoAvailable, undoText, recoveredFromBackup,
+                    quarantinedOriginalsCount, quarantined);
         }
         Map<String, Frame> remaining = new LinkedHashMap<>();
         for (Frame frame : frames.values()) remaining.put(frame.id(), frame);
@@ -378,7 +474,9 @@ final class ProjectStore {
             if (frame != null) ordered.add(frame);
         }
         ordered.addAll(remaining.values());
-        return new Snapshot(List.copyOf(ordered), reference, true, framed, dayStart, originals, previews);
+        return new Snapshot(List.copyOf(ordered), reference, true, framed, dayStart,
+                originals, previews, undoAvailable, undoText, recoveredFromBackup,
+                quarantinedOriginalsCount, quarantined);
     }
 
     synchronized long projectSizeBytes() {
@@ -386,6 +484,7 @@ final class ProjectStore {
         LinkedHashSet<String> ids = new LinkedHashSet<>();
         for (Frame frame : frames.values()) ids.add(frame.id());
         if (reference != null) ids.add(reference.id());
+        ids.addAll(protectedOriginals);
         for (String id : ids) {
             File file = new File(originals, id);
             if (file.isFile()) total += file.length();
@@ -517,13 +616,9 @@ final class ProjectStore {
             if (nextRef != null && nextRef.id().equals(target.id())) {
                 nextRef = chooseFallbackReference(updated.values());
                 if (nextRef == null) nextFramed = false;
-                int count = 0;
-                for (Frame remaining : updated.values()) {
-                    if (cancelled.getAsBoolean()) throw new CancellationException("Delete cancelled.");
-                    savePreview(remaining, nextFramed ? nextRef : null, created);
-                    progress.accept(++count);
-                }
+                if (cancelled.getAsBoolean()) throw new CancellationException("Delete cancelled.");
                 if (nextRef != null) savePreview(nextRef, nextFramed ? nextRef : null, created);
+                progress.accept(Math.max(1, updated.size()));
             }
             UndoState previous = captureUndo("Photo removed");
             writeIndex(updated, nextRef, nextFramed, dayStart, order);
@@ -595,14 +690,10 @@ final class ProjectStore {
         List<File> created = new ArrayList<>();
         boolean committed = false;
         try {
-            int count = 0;
-            for (Frame existing : frames.values()) {
-                if (cancelled.getAsBoolean()) throw new CancellationException("Baseplate update cancelled.");
-                savePreview(existing, frame, created);
-                progress.accept(++count);
-            }
             if (cancelled.getAsBoolean()) throw new CancellationException("Baseplate update cancelled.");
+            // Render the baseplate preview immediately and commit metadata in O(1); other frames regenerate lazily on demand.
             savePreview(frame, frame, created);
+            progress.accept(Math.max(1, frames.size()));
             UndoState previous = captureUndo("Baseplate updated");
             writeIndex(frames, frame, true, dayStart, customOrder);
             reference = frame;
@@ -647,6 +738,7 @@ final class ProjectStore {
         List<File> created = new ArrayList<>();
         boolean committed = false;
         try {
+            if (cancelled.getAsBoolean()) throw new CancellationException("Baseplate update cancelled.");
             File targetOriginal = original(replacement);
             Files.copy(original(frame).toPath(), targetOriginal.toPath());
             created.add(targetOriginal);
@@ -655,12 +747,9 @@ final class ProjectStore {
                 int slot = order.indexOf(frame.id());
                 if (slot >= 0) order.set(slot, replacement.id());
             }
-            int count = 0;
-            for (Frame existing : updated.values()) {
-                if (cancelled.getAsBoolean()) throw new CancellationException("Baseplate update cancelled.");
-                savePreview(existing, replacement, created);
-                progress.accept(++count);
-            }
+            // Render the new baseplate preview immediately; other frames regenerate lazily on demand.
+            savePreview(replacement, replacement, created);
+            progress.accept(Math.max(1, updated.size()));
             UndoState previous = captureUndo("Baseplate updated");
             writeIndex(updated, replacement, true, dayStart, order);
             frames.clear();
@@ -754,17 +843,10 @@ final class ProjectStore {
                 int slot = order.indexOf(frame.id());
                 if (slot >= 0) order.set(slot, replacement.id());
             }
-            if (updatingBaseplate && framed) {
-                int count = 0;
-                for (Frame existing : updated.values()) {
-                    if (cancelled.getAsBoolean()) throw new CancellationException("Face update cancelled.");
-                    savePreview(existing, nextRef, created);
-                    progress.accept(++count);
-                }
-            } else {
-                savePreview(replacement, framed ? nextRef : null, created);
-                progress.accept(1);
-            }
+            if (cancelled.getAsBoolean()) throw new CancellationException("Face update cancelled.");
+            // Render the updated frame immediately; if this is the active baseplate, remaining previews regenerate lazily.
+            savePreview(replacement, framed ? nextRef : null, created);
+            progress.accept(updatingBaseplate && framed ? Math.max(1, updated.size()) : 1);
             UndoState previous = captureUndo("Face selection updated");
             writeIndex(updated, nextRef, framed, dayStart, order);
             frames.clear();
@@ -901,7 +983,19 @@ final class ProjectStore {
             customOrder = List.copyOf(restoredOrder);
             undo = null;
             recoveredFromBackup = false;
-            quarantinedOriginalsCount = 0;
+
+            // Preserve any pre-existing local originals that aren't in the restored backup (e.g., newer photos).
+            LinkedHashSet<String> restoredIds = new LinkedHashSet<>();
+            LinkedHashSet<String> restoredDigests = new LinkedHashSet<>();
+            for (Frame frame : updated.values()) {
+                restoredIds.add(frame.id());
+                restoredDigests.add(frame.digest());
+            }
+            if (restoredReference != null) {
+                restoredIds.add(restoredReference.id());
+                restoredDigests.add(restoredReference.digest());
+            }
+            quarantinedOriginalsCount = quarantineUnreferencedOriginals(restoredIds, restoredDigests);
             committed = true;
         } finally {
             // Never run orphan cleanup unless the new index committed (preserves existing originals on failed recovery).
@@ -1047,16 +1141,16 @@ final class ProjectStore {
 
     static Scan scan(Context context, List<Uri> uris, File stage, int dayStart, Consumer<Integer> progress)
             throws IOException {
-        return scan(context, uris, stage, dayStart, Set.of(), progress, () -> false);
+        return scan(context, uris, stage, dayStart, Map.of(), progress, () -> false);
     }
 
     static Scan scan(Context context, List<Uri> uris, File stage, int dayStart, Consumer<Integer> progress,
                      BooleanSupplier cancelled) throws IOException {
-        return scan(context, uris, stage, dayStart, Set.of(), progress, cancelled);
+        return scan(context, uris, stage, dayStart, Map.of(), progress, cancelled);
     }
 
     static Scan scan(Context context, List<Uri> uris, File stage, int dayStart,
-                     Set<String> existingDayDigests, Consumer<Integer> progress,
+                     Map<String, PhotoEngine.Pose> existingDayPoses, Consumer<Integer> progress,
                      BooleanSupplier cancelled) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         directory(stage.getParentFile(), stage.getName());
@@ -1089,7 +1183,7 @@ final class ProjectStore {
                                         && !entryName.startsWith(".") && IMAGE.matcher(entryName).matches()) {
                                     try {
                                         result.add(stagePhoto(zip, stage, entryName, entry.getName(), null, dayStart,
-                                                existingDayDigests, detector, totalBytes, cancelled));
+                                                existingDayPoses, detector, totalBytes, cancelled));
                                     } catch (CancellationException | ImportBudgetException fatal) {
                                         throw fatal;
                                     } catch (Exception invalid) {
@@ -1105,7 +1199,7 @@ final class ProjectStore {
                             throw new ImportBudgetException("Too many photos selected in one import.");
                         }
                         result.add(stagePhoto(input, stage, name, name, providerDate(resolver, uri), dayStart,
-                                existingDayDigests, detector, totalBytes, cancelled));
+                                existingDayPoses, detector, totalBytes, cancelled));
                         progress.accept(++count);
                     }
                 } catch (CancellationException | ImportBudgetException fatal) {
@@ -1120,7 +1214,7 @@ final class ProjectStore {
 
     /** Scans local files (e.g., quarantined recovered originals) through the same import staging pipeline. */
     static Scan scanLocalFiles(Context context, List<File> files, File stage, int dayStart,
-                               Set<String> existingDayDigests, Consumer<Integer> progress,
+                               Map<String, PhotoEngine.Pose> existingDayPoses, Consumer<Integer> progress,
                                BooleanSupplier cancelled) throws IOException {
         directory(stage.getParentFile(), stage.getName());
         List<Candidate> result = new ArrayList<>();
@@ -1135,7 +1229,7 @@ final class ProjectStore {
                             ? Instant.ofEpochMilli(source.lastModified()).atZone(ZoneId.systemDefault()).toLocalDateTime()
                             : null;
                     result.add(stagePhoto(input, stage, source.getName(), source.getName(), modified, dayStart,
-                            existingDayDigests, detector, totalBytes, cancelled));
+                            existingDayPoses, detector, totalBytes, cancelled));
                     progress.accept(++count);
                 } catch (CancellationException | ImportBudgetException fatal) {
                     throw fatal;
@@ -1197,7 +1291,8 @@ final class ProjectStore {
     }
 
     private static Candidate stagePhoto(InputStream input, File stage, String name, String pathHint,
-                                        LocalDateTime fallback, int dayStart, Set<String> existingDayDigests,
+                                        LocalDateTime fallback, int dayStart,
+                                        Map<String, PhotoEngine.Pose> existingDayPoses,
                                         PhotoEngine.Detector detector, long[] totalBytes,
                                         BooleanSupplier cancelled) throws Exception {
         File output = File.createTempFile("photo-", ".image", stage);
@@ -1221,10 +1316,14 @@ final class ProjectStore {
             }
             String digest = toHex(hasher.digest());
             CaptureDate date = captureDate(output, name, pathHint, fallback, dayStart);
-            // Skip expensive MediaPipe inference for exact (day, digest) duplicates already in the timeline.
-            if (date.day() != null && existingDayDigests != null
-                    && existingDayDigests.contains(dayDigestKey(date.day(), digest))) {
-                return new Candidate(output, name, date.day(), digest, null, date.dateOnly(), date.shifted(), null);
+            // Skip expensive MediaPipe inference for exact (day, digest) duplicates already in the timeline,
+            // while carrying the saved frame's pose so multi-shot comparisons still score accurately.
+            if (date.day() != null && existingDayPoses != null) {
+                String key = dayDigestKey(date.day(), digest);
+                if (existingDayPoses.containsKey(key)) {
+                    return new Candidate(output, name, date.day(), digest, existingDayPoses.get(key),
+                            date.dateOnly(), date.shifted(), null);
+                }
             }
             PhotoEngine.Detection detection = PhotoEngine.detect(output, detector);
             return new Candidate(output, name, date.day(), digest, detection.baselinePose(),

@@ -102,11 +102,11 @@ final class ImportController {
         int dayStart = snap.dayStart();
         PhotoEngine.Pose reference = snap.reference() == null ? null : snap.reference().pose();
         PhotoEngine.Pose alignment = snap.alignment();
-        Set<String> existingDayDigests = buildExistingDayDigests(snap);
+        Map<String, PhotoEngine.Pose> existingDayPoses = buildExistingDayPoses(snap);
         host.runCancellable("Preparing your photos", "Reading photos and capture dates…",
                 cancelled -> {
                     ProjectStore.Scan scan = ProjectStore.scan(appContext, uris, stage, dayStart,
-                            existingDayDigests,
+                            existingDayPoses,
                             count -> session.updateProgress("Checked " + count + (count == 1 ? " photo…" : " photos…")),
                             cancelled);
                     session.updateProgress("Ranking candidates…");
@@ -130,12 +130,12 @@ final class ImportController {
         int dayStart = snap.dayStart();
         PhotoEngine.Pose reference = snap.reference() == null ? null : snap.reference().pose();
         PhotoEngine.Pose alignment = snap.alignment();
-        Set<String> existingDayDigests = buildExistingDayDigests(snap);
+        Map<String, PhotoEngine.Pose> existingDayPoses = buildExistingDayPoses(snap);
         List<File> copy = List.copyOf(files);
         host.runCancellable("Checking recovered photos", "Reading preserved originals…",
                 cancelled -> {
                     ProjectStore.Scan scan = ProjectStore.scanLocalFiles(appContext, copy, stage, dayStart,
-                            existingDayDigests,
+                            existingDayPoses,
                             count -> session.updateProgress("Checked " + count + (count == 1 ? " photo…" : " photos…")),
                             cancelled);
                     GroupingPlan plan = planGrouping(scan.ready(), reference, alignment);
@@ -145,12 +145,12 @@ final class ImportController {
                 (live, error) -> live.importController().onScanFailed(error));
     }
 
-    private static Set<String> buildExistingDayDigests(ProjectStore.Snapshot snap) {
-        LinkedHashSet<String> set = new LinkedHashSet<>();
+    private static Map<String, PhotoEngine.Pose> buildExistingDayPoses(ProjectStore.Snapshot snap) {
+        Map<String, PhotoEngine.Pose> map = new HashMap<>();
         for (ProjectStore.Frame frame : snap.frames()) {
-            set.add(ProjectStore.dayDigestKey(frame.day(), frame.digest()));
+            map.put(ProjectStore.dayDigestKey(frame.day(), frame.digest()), frame.pose());
         }
-        return set;
+        return map;
     }
 
     private void onScanComplete(ScanWithPlan result) {
@@ -647,6 +647,13 @@ final class ImportController {
                             live -> live.importController().reviewImportAlignment(idx),
                             (live, selectedPose) -> live.importController().onFaceChosenInAlignmentReview(
                                     candidate.day(), selectedPose, idx));
+                },
+                candidate -> {
+                    int idx = indexOfIncoming(candidate.day());
+                    state.incoming.remove(candidate.day());
+                    state.skipped++;
+                    if (state.incoming.isEmpty()) showImportSummary();
+                    else reviewImportAlignment(Math.min(idx, state.incoming.size() - 1));
                 },
                 pos -> state.alignmentReviewPosition = pos).show(root, startIndex);
     }

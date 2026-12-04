@@ -348,6 +348,11 @@ final class ProjectBackup {
     }
 
     static String sniffExtension(File file) {
+        String sniffed = sniffExtensionOrNull(file);
+        return sniffed != null ? sniffed : "jpg";
+    }
+
+    static String sniffExtensionOrNull(File file) {
         byte[] header = new byte[12];
         try (InputStream in = Files.newInputStream(file.toPath())) {
             int read = in.read(header);
@@ -362,12 +367,19 @@ final class ProjectBackup {
                 return "webp";
             }
             if (read >= 12 && header[4] == 'f' && header[5] == 't' && header[6] == 'y' && header[7] == 'p') {
+                if (header[8] == 'a' && header[9] == 'v' && header[10] == 'i'
+                        && (header[11] == 'f' || header[11] == 's')) {
+                    return "avif";
+                }
                 return "heic";
             }
+            if (read >= 2 && header[0] == 'B' && header[1] == 'M') {
+                return "bmp";
+            }
         } catch (IOException ignored) {
-            // Default to jpg below.
+            return null;
         }
-        return "jpg";
+        return null;
     }
 
     private ProjectBackup() {}

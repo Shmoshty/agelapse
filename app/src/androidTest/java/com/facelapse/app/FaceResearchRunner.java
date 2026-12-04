@@ -138,6 +138,16 @@ public final class FaceResearchRunner extends Instrumentation {
 
             // Verify Hermes native landmarker: detect, detectWithBitmap (<= and > displayMaxSide), and HDR RGBA_F16
             if (PhotoEngine.usesHermes(getTargetContext())) {
+                // Verify standard 8-bit JPEG decodes at full 32-bit ARGB_8888 (never downgraded to 16-bit RGB_565).
+                Bitmap decodedCheck = PhotoEngine.decode(sample1, 1200);
+                try {
+                    if (decodedCheck.getConfig() != Bitmap.Config.ARGB_8888) {
+                        throw new IOException("Expected ARGB_8888 decode for JPEG, got " + decodedCheck.getConfig());
+                    }
+                } finally {
+                    decodedCheck.recycle();
+                }
+
                 try (PhotoEngine.Detector detector = PhotoEngine.detector(getTargetContext())) {
                     PhotoEngine.Detection det = PhotoEngine.detect(sample1, detector);
                     if (det == null) throw new IOException("Hermes detector returned null");

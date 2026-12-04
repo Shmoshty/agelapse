@@ -137,12 +137,12 @@ final class SettingsController {
         restoreParams.topMargin = UiKit.dp(host, 8);
         settings.addView(UiKit.button(host, "Restore from backup", false, this::confirmRestore), restoreParams);
 
-        List<File> quarantined = host.store().quarantinedOriginals();
+        List<File> quarantined = snapshot.quarantinedOriginals();
         if (!quarantined.isEmpty()) {
             UiKit.paddedText(host, settings, "Recovered originals");
             UiKit.paddedText(host, settings, quarantined.size()
-                    + (quarantined.size() == 1 ? " photo was preserved during index recovery."
-                    : " photos were preserved during index recovery."));
+                    + (quarantined.size() == 1 ? " photo was preserved during recovery."
+                    : " photos were preserved during recovery."));
             LinearLayout qActions = UiKit.line(host);
             UiKit.addAction(host, qActions, "Re-import", () -> host.importController().scanLocalFiles(quarantined));
             UiKit.addAction(host, qActions, "Discard", () -> new AlertDialog.Builder(host)
@@ -150,8 +150,9 @@ final class SettingsController {
                     .setMessage("Permanently remove the " + quarantined.size() + " preserved original(s) from recovery storage?")
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Discard", (d, w) -> {
-                        host.store().discardQuarantinedOriginals();
-                        host.showSettings();
+                        ProjectStore targetStore = host.store();
+                        host.updateProject("Clearing recovered photos",
+                                targetStore::discardQuarantinedOriginals, MainActivity::showSettings);
                     }).show());
             settings.addView(qActions);
         }

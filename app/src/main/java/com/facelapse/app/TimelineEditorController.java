@@ -512,12 +512,23 @@ final class TimelineEditorController {
 
     private void rowOptions(ProjectStore.Frame frame) {
         new AlertDialog.Builder(host).setTitle(UiKit.dayLabel(frame.day()))
-                .setItems(new String[]{"Move to position", "Move to date", "Use as baseplate",
-                        "Choose face", "Delete photo"}, (dialog, which) -> {
+                .setItems(new String[]{"Move to position", "Move to date", "Adjust alignment",
+                        "Use as baseplate", "Choose face", "Delete photo"}, (dialog, which) -> {
                     if (which == 0) moveToPosition(frame);
-                    else if (which == 1) confirmLeave(live -> live.moveToDate(frame));
-                    else if (which == 2) confirmLeave(live -> live.openFrameBaseplate(frame, "editor"));
-                    else if (which == 3) {
+                    else if (which == 1) {
+                        if (hasUnsavedOrderChanges()) {
+                            confirmLeave(live -> {
+                                live.showEditor();
+                                live.moveToDate(frame);
+                            });
+                        } else {
+                            host.moveToDate(frame);
+                        }
+                    } else if (which == 2) {
+                        host.openAdjustAlignment(frame, "editor");
+                    } else if (which == 3) {
+                        confirmLeave(live -> live.openFrameBaseplate(frame, "editor"));
+                    } else if (which == 4) {
                         host.chooseFrameFace(frame, "editor");
                     } else {
                         confirmDeleteFromEditor(frame);

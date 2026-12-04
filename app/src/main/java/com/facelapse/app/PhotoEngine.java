@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorSpace;
 import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
 import android.graphics.Paint;
@@ -99,8 +100,8 @@ final class PhotoEngine {
     static Bitmap decode(File file, int maxSide) throws IOException {
         return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file), (decoder, info, source) -> {
             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-            // Prevent 10-bit HDR HEIC/AVIF/PNG from decoding as RGBA_F16, which MediaPipe rejects.
-            decoder.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
+            // Keep 8-bit JPEGs at full 32-bit ARGB_8888 (never RGB_565) and map wide-gamut/HDR to sRGB.
+            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
             int largest = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
             if (largest > maxSide) {
                 double scale = (double) maxSide / largest;
@@ -614,5 +615,65 @@ final class PhotoEngine {
         float[] from = {pose.leftX * sw, pose.leftY * sh, pose.rightX * sw, pose.rightY * sh};
         matrix.setPolyToPoly(from, 0, targetEyes(target, width, height), 0, 2);
         return matrix;
+    }
+
+    /** Fallback starting pose when manual alignment is opened on a photo without detected landmarks. */
+    static Pose defaultManualPose(float widthOverHeight) {
+        float aspect = Float.isFinite(widthOverHeight) && widthOverHeight > 0 ? widthOverHeight : 0.75f;
+        return new Pose(0.365f, 0.42f, 0.635f, 0.42f, 0f, 0f, 1f, 0f, aspect, null);
+    }
+
+    /**
+     * Applies user-controlled shift, zoom, and tilt adjustments to a frame's eye coordinates.
+     * Positive dx shifts the rendered photo right, positive dy shifts it down, scaleFactor > 1 zooms in,
+     * and positive rotateDeg rotates the rendered photo clockwise.
+     */
+    static Pose adjustPose(Pose base, float dxNorm, float dyNorm, float scaleFactor, float rotateDeg) {
+        if (base == null) return null;
+        float aspect = Float.isFinite(base.widthOverHeight) && base.widthOverHeight > 0 ? base.widthOverHeight : 0.75f;
+        float clampedScale = Math.max(0.5f, Math.min(2.0f, Float.isFinite(scaleFactor) ? scaleFactor : 1f));
+        float clampedDx = Math.max(-0.5f, Math.min(0.5f, Float.isFinite(dxNorm) ? dxNorm : 0f));
+        float clampedDy = Math.max(-0.5f, Math.min(0.5f, Float.isFinite(dyNorm) ? dyNorm : 0f));
+        double radians = Math.toRadians(Math.max(-45f, Math.min(45f, Float.isFinite(rotateDeg) ? rotateDeg : 0f)));
+
+        double lx = base.leftX * aspect;
+        double ly = base.leftY;
+        double rx = base.rightX * aspect;
+        double ry = base.rightY;
+        double mx = (lx + rx) * 0.5;
+        double my = (ly + ry) * 0.5;
+        double vx = rx - lx;
+        double vy = ry - ly;
+        double span = Math.hypot(vx, vy);
+        if (span < 1e-5) return base;
+
+        // Eye-aligned orthonormal basis (u points right along eyes, w points down in output space).
+        double ux = vx / span;
+        double uy = vy / span;
+        double wx = -uy;
+        double wy = ux;
+
+        // One output-frame width corresponds to ~span / 0.31 in isotropic source coordinates.
+        double frameUnit = span / 0.31;
+        double shiftX = clampedDx * frameUnit;
+        double shiftY = clampedDy * frameUnit;
+        double newMx = mx - shiftX * ux - shiftY * wx;
+        double newMy = my - shiftX * uy - shiftY * wy;
+
+        // Zoom in -> smaller source eye span; rotate output clockwise (+rad) -> rotate source vector CCW (-rad).
+        double cos = Math.cos(radians);
+        double sin = Math.sin(radians);
+        double scaledVx = vx / clampedScale;
+        double scaledVy = vy / clampedScale;
+        double rotVx = scaledVx * cos + scaledVy * sin;
+        double rotVy = -scaledVx * sin + scaledVy * cos;
+
+        float newLeftX = (float) ((newMx - rotVx * 0.5) / aspect);
+        float newLeftY = (float) (newMy - rotVy * 0.5);
+        float newRightX = (float) ((newMx + rotVx * 0.5) / aspect);
+        float newRightY = (float) (newMy + rotVy * 0.5);
+
+        return new Pose(newLeftX, newLeftY, newRightX, newRightY,
+                base.yaw, base.pitch, base.openness, base.sharpness, aspect, null);
     }
 }

@@ -77,6 +77,7 @@ public final class MainActivity extends ComponentActivity {
     private ImportController importController;
     private CameraBatchController cameraController;
     private TimelineEditorController editorController;
+    private AlignmentAdjustController adjustController;
 
     private LinearLayout root;
     private String screen = "";
@@ -222,6 +223,10 @@ public final class MainActivity extends ComponentActivity {
                         if (editorController != null) editorController.confirmLeave(MainActivity::showTimeline);
                         else showTimeline();
                     }
+                    case "adjustAlignment" -> {
+                        if (adjustController != null) adjustController.cancel();
+                        else showTimeline();
+                    }
                     case "export", "settings", "compare" -> showTimeline();
                     case "timeline" -> {
                         if (customizeOpen && customization != null) setCustomizationVisible(false);
@@ -337,6 +342,10 @@ public final class MainActivity extends ComponentActivity {
                 if (!session.editorState().draftOrder.isEmpty()) showEditor();
                 else showTimeline();
             }
+            case "adjustAlignment" -> {
+                if (session.adjustState().frame != null) showAdjustAlignment();
+                else showTimeline();
+            }
             case "compare" -> {
                 frames = snapshot.frames();
                 if (frames.size() > 1) showCompare();
@@ -409,6 +418,7 @@ public final class MainActivity extends ComponentActivity {
 
     void onBaseplateApplied(ProjectStore.Snapshot updated) {
         applyUpdatedSnapshot(updated);
+        session.warmMissingPreviewsAsync(updated, selected);
         notice = "Baseplate updated";
         showTimeline();
     }
@@ -508,41 +518,47 @@ public final class MainActivity extends ComponentActivity {
             });
         }
 
-        if (store.recoveredFromBackup()) {
+        if (snapshot.recoveredFromBackup() || snapshot.quarantinedCount() > 0) {
             LinearLayout backupNotice = UiKit.line(this);
             backupNotice.setGravity(Gravity.CENTER_VERTICAL);
             backupNotice.setPadding(0, 0, 0, UiKit.dp(this, 8));
-            List<File> quarantined = store.quarantinedOriginals();
-            int extra = Math.max(store.quarantinedOriginalsCount(), quarantined.size());
-            String msg = extra > 0
-                    ? "Recovered timeline from backup index (" + extra
-                            + (extra == 1 ? " extra original preserved)." : " extra originals preserved).")
-                    : "Recovered timeline from backup index.";
+            List<File> quarantined = snapshot.quarantinedOriginals();
+            int extra = Math.max(snapshot.quarantinedCount(), quarantined.size());
+            String msg;
+            if (snapshot.recoveredFromBackup()) {
+                msg = extra > 0
+                        ? "Recovered timeline from backup index (" + extra
+                                + (extra == 1 ? " extra original preserved)." : " extra originals preserved).")
+                        : "Recovered timeline from backup index.";
+            } else {
+                msg = extra + (extra == 1 ? " local original not in the backup was preserved."
+                        : " local originals not in the backup were preserved.");
+            }
             backupNotice.addView(UiKit.text(this, msg, 13, UiKit.ACCENT), new LinearLayout.LayoutParams(0, -2, 1));
+            ProjectStore targetStore = store;
             if (!quarantined.isEmpty()) {
-                backupNotice.addView(UiKit.button(this, "Re-import", false, () -> {
-                    store.clearRecoveryNotice();
-                    importController.scanLocalFiles(quarantined);
-                }), new LinearLayout.LayoutParams(-2, UiKit.dp(this, 38)));
+                backupNotice.addView(UiKit.button(this, "Re-import", false, () ->
+                        updateProject("Preparing recovery", targetStore::clearRecoveryNotice,
+                                live -> live.importController().scanLocalFiles(quarantined))),
+                        new LinearLayout.LayoutParams(-2, UiKit.dp(this, 38)));
             }
             LinearLayout.LayoutParams dismissParams = new LinearLayout.LayoutParams(-2, UiKit.dp(this, 38));
             dismissParams.leftMargin = UiKit.dp(this, 6);
-            backupNotice.addView(UiKit.button(this, "Dismiss", false, () -> {
-                store.clearRecoveryNotice();
-                showTimeline();
-            }), dismissParams);
+            backupNotice.addView(UiKit.button(this, "Dismiss", false, () ->
+                    updateProject("Dismissing notice", targetStore::clearRecoveryNotice, MainActivity::showTimeline)),
+                    dismissParams);
             root.addView(backupNotice);
         }
 
-        if (notice != null || store.canUndo()) {
+        if (notice != null || snapshot.canUndo()) {
             LinearLayout statusBar = UiKit.line(this);
             statusBar.setGravity(Gravity.CENTER_VERTICAL);
-            String label = notice != null ? notice : store.undoLabel() != null ? store.undoLabel() : "Timeline updated";
+            String label = notice != null ? notice : snapshot.undoLabel() != null ? snapshot.undoLabel() : "Timeline updated";
             TextView feedback = UiKit.text(this, label, 14, UiKit.ACCENT);
             feedback.setPadding(UiKit.dp(this, 2), UiKit.dp(this, 4), UiKit.dp(this, 2), UiKit.dp(this, 10));
             feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             statusBar.addView(feedback, new LinearLayout.LayoutParams(0, -2, 1));
-            if (store.canUndo()) {
+            if (snapshot.canUndo()) {
                 ProjectStore targetStore = store;
                 statusBar.addView(UiKit.button(this, "Undo", false, () ->
                                 updateProject("Undoing change", targetStore::undoLastChange, live -> {
@@ -918,11 +934,13 @@ public final class MainActivity extends ComponentActivity {
         stopPlayback();
         ProjectStore.Frame frame = frames.get(selected);
         new AlertDialog.Builder(this).setTitle(UiKit.dayLabel(frame.day()))
-                .setItems(new String[]{"Move to date", "Use as baseplate", "Choose face", "Delete photo"},
+                .setItems(new String[]{"Move to date", "Adjust alignment", "Use as baseplate",
+                                "Choose face", "Delete photo"},
                         (dialog, which) -> {
                             if (which == 0) moveToDate(frame);
-                            else if (which == 1) openFrameBaseplate(frame, "timeline");
-                            else if (which == 2) chooseFrameFace(frame, "timeline");
+                            else if (which == 1) openAdjustAlignment(frame, "timeline");
+                            else if (which == 2) openFrameBaseplate(frame, "timeline");
+                            else if (which == 3) chooseFrameFace(frame, "timeline");
                             else confirmDeleteFrame(frame, MainActivity::showTimeline, MainActivity::showTimeline);
                         }).show();
     }
@@ -1000,6 +1018,22 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout page = openPage("editor");
         editorController = new TimelineEditorController(this, editorState.draftOrder, editorState.position);
         editorController.show(page);
+    }
+
+    void openAdjustAlignment(ProjectStore.Frame frame, String returnScreen) {
+        session.adjustState().start(frame, returnScreen);
+        showAdjustAlignment();
+    }
+
+    void showAdjustAlignment() {
+        ProjectSession.AdjustState adjustState = session.adjustState();
+        if (adjustState.frame == null) {
+            returnToScreen(adjustState.returnScreen);
+            return;
+        }
+        LinearLayout page = openPage("adjustAlignment");
+        adjustController = new AlignmentAdjustController(this, adjustState);
+        adjustController.show(page);
     }
 
     void returnToScreen(String target) {
@@ -1145,6 +1179,7 @@ public final class MainActivity extends ComponentActivity {
                 }, (live, updated) -> {
                     live.applyUpdatedSnapshot(updated);
                     live.selectDay(frame.day());
+                    if (isBaseplate) live.session.warmMissingPreviewsAsync(updated, live.selected);
                     if (!updated.frames().isEmpty()) {
                         ProjectStore.Frame replacement = updated.frames().get(live.selected);
                         List<ProjectStore.Frame> draftOrder = live.session.editorState().draftOrder;
@@ -1443,6 +1478,10 @@ public final class MainActivity extends ComponentActivity {
             editorController.dispose();
             editorController = null;
         }
+        if (adjustController != null) {
+            adjustController.dispose();
+            adjustController = null;
+        }
         stopPlayback();
         screen = name;
         if (!name.equals("busy") && !name.equals("unavailable")) {
@@ -1491,6 +1530,10 @@ public final class MainActivity extends ComponentActivity {
             editorController.dispose();
             editorController = null;
         }
+        if (adjustController != null) {
+            adjustController.dispose();
+            adjustController = null;
+        }
         // Only cancel jobs and discard temporary sessions when truly finishing (not rotating).
         if (!isChangingConfigurations() && isFinishing()) {
             ProjectSession.ActiveJob<?> job = session.activeJob();
@@ -1499,6 +1542,7 @@ public final class MainActivity extends ComponentActivity {
             importController.clear();
             settingsController.clearBaseplate();
             exportController.clearRetryFile();
+            session.adjustState().clear();
         }
         super.onDestroy();
     }

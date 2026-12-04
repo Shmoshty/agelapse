@@ -38,6 +38,7 @@ final class AlignmentReviewController {
     private final Function<Candidate, Integer> alternativeCount;
     private final Consumer<Candidate> pickAlternative;
     private final Consumer<Candidate> chooseFace;
+    private final Consumer<Candidate> skipCandidate;
     private final IntConsumer onPositionChanged;
     private final int generation;
     private final PhotoEngine.Pose target;
@@ -64,6 +65,17 @@ final class AlignmentReviewController {
                               Consumer<Candidate> pickAlternative,
                               Consumer<Candidate> chooseFace,
                               IntConsumer onPositionChanged) {
+        this(host, candidates, back, backLabel, confirmLabel, confirm,
+                alternativeCount, pickAlternative, chooseFace, null, onPositionChanged);
+    }
+
+    AlignmentReviewController(MainActivity host, List<Candidate> candidates, Runnable back,
+                              String backLabel, String confirmLabel, Runnable confirm,
+                              Function<Candidate, Integer> alternativeCount,
+                              Consumer<Candidate> pickAlternative,
+                              Consumer<Candidate> chooseFace,
+                              Consumer<Candidate> skipCandidate,
+                              IntConsumer onPositionChanged) {
         this.host = host;
         this.candidates = candidates;
         this.back = back;
@@ -73,6 +85,7 @@ final class AlignmentReviewController {
         this.alternativeCount = alternativeCount;
         this.pickAlternative = pickAlternative;
         this.chooseFace = chooseFace;
+        this.skipCandidate = skipCandidate;
         this.onPositionChanged = onPositionChanged;
         this.generation = host.pageGeneration();
         this.target = host.snapshot().alignment();
@@ -125,6 +138,10 @@ final class AlignmentReviewController {
         if (chooseFace != null) {
             chooseFaceButton = UiKit.addButton(host, controlsHost, "Choose face", false,
                     () -> chooseFace.accept(candidates.get(position)), 6);
+        }
+        if (skipCandidate != null) {
+            UiKit.addButton(host, controlsHost, "Skip this photo", false,
+                    () -> skipCandidate.accept(candidates.get(position)), 6);
         }
         confirmButton = UiKit.addButton(host, controlsHost, confirmLabel, true, confirm, 8);
         UiKit.addButton(host, controlsHost, backLabel, false, back, 8);
