@@ -175,10 +175,12 @@ final class ProjectStore {
         indexPrevFile = new File(files, "timeline.json.prev");
         indexBackupFile = new File(files, "timeline.json.bak");
 
-        loadProtectedOriginals();
         if (loadExisting) {
             loadValidatedIndex();
         }
+        // Always load protected inventory AFTER validating the active index so a failed pre-commit
+        // restore never quarantines an original still referenced by timeline.json.
+        loadProtectedOriginals(loadExisting);
     }
 
     synchronized boolean recoveredFromBackup() {
@@ -224,12 +226,56 @@ final class ProjectStore {
         recoveredFromBackup = false;
     }
 
-    private void loadProtectedOriginals() {
+    /** Removes any quarantined original whose SHA-256 digest is now safely stored in the timeline. */
+    synchronized void removeQuarantinedDigests(Set<String> importedDigests) {
+        if (importedDigests == null || importedDigests.isEmpty()) return;
+        File[] files = recoveredOriginals.listFiles(File::isFile);
+        if (files != null) {
+            for (File file : files) {
+                try {
+                    if (importedDigests.contains(sha256(file))) file.delete();
+                } catch (Exception ignored) {
+                    // Keep file if digest cannot be verified.
+                }
+            }
+        }
+        if (!protectedOriginals.isEmpty()) {
+            boolean changed = false;
+            List<String> copy = new ArrayList<>(protectedOriginals);
+            for (String name : copy) {
+                File inPlace = new File(originals, name);
+                if (!inPlace.isFile()) {
+                    protectedOriginals.remove(name);
+                    changed = true;
+                    continue;
+                }
+                try {
+                    if (importedDigests.contains(sha256(inPlace))) {
+                        protectedOriginals.remove(name);
+                        changed = true;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (changed) {
+                try {
+                    saveProtectedOriginals();
+                } catch (IOException ignored) {
+                    originalCleanupBlocked = true;
+                }
+                removeUnusedFiles();
+            }
+        }
+    }
+
+    private void loadProtectedOriginals(boolean allowQuarantineMove) {
         if (!protectedInventoryFile.exists()) return;
         if (!protectedInventoryFile.isFile()) {
             originalCleanupBlocked = true;
             return;
         }
+        LinkedHashSet<String> activeReferenced = new LinkedHashSet<>();
+        for (Frame frame : frames.values()) activeReferenced.add(frame.id());
+        if (reference != null) activeReferenced.add(reference.id());
         boolean changed = false;
         try {
             JSONArray entries = new JSONArray(new String(Files.readAllBytes(protectedInventoryFile.toPath()),
@@ -240,13 +286,18 @@ final class ProjectStore {
                     changed = true;
                     continue;
                 }
+                // Never quarantine an original that is still actively referenced by the validated index.
+                if (activeReferenced.contains(name)) {
+                    changed = true;
+                    continue;
+                }
                 File inPlace = new File(originals, name);
                 if (!inPlace.isFile()) {
                     changed = true;
                     continue;
                 }
                 // Retry moving into recovered-originals/ on startup; keep protected in-place if move still fails.
-                if (tryMoveToQuarantine(inPlace)) {
+                if (allowQuarantineMove && tryMoveToQuarantine(inPlace)) {
                     changed = true;
                 } else {
                     protectedOriginals.add(name);
@@ -979,6 +1030,7 @@ final class ProjectStore {
                                  Consumer<Integer> progress, BooleanSupplier cancelled) throws Exception {
         TreeMap<LocalDate, Frame> updated = new TreeMap<>();
         List<File> created = new ArrayList<>();
+        List<String> newlyProtected = new ArrayList<>();
         boolean committed = false;
         try {
             int moved = 0;
@@ -1038,7 +1090,6 @@ final class ProjectStore {
                 restoredIds.add(restoredReference.id());
                 restoredDigests.add(restoredReference.digest());
             }
-            List<String> newlyProtected = new ArrayList<>();
             File[] preExisting = originals.listFiles(File::isFile);
             if (preExisting != null) {
                 for (File file : preExisting) {
@@ -1116,8 +1167,19 @@ final class ProjectStore {
             committed = true;
         } finally {
             // Never run orphan cleanup unless the new index committed (preserves existing originals on failed recovery).
-            if (committed) removeUnusedFiles();
-            else deleteCreated(created);
+            if (committed) {
+                removeUnusedFiles();
+            } else {
+                if (!newlyProtected.isEmpty()) {
+                    protectedOriginals.removeAll(newlyProtected);
+                    try {
+                        saveProtectedOriginals();
+                    } catch (IOException ignored) {
+                        originalCleanupBlocked = true;
+                    }
+                }
+                deleteCreated(created);
+            }
         }
     }
 
@@ -1275,6 +1337,7 @@ final class ProjectStore {
                      Map<String, PhotoEngine.Pose> existingDayPoses, Consumer<Integer> progress,
                      BooleanSupplier cancelled) throws IOException {
         ContentResolver resolver = context.getContentResolver();
+        ensureImportDiskHeadroom(stage);
         directory(stage.getParentFile(), stage.getName());
         List<Candidate> result = new ArrayList<>();
         int skipped = 0;
@@ -1309,6 +1372,7 @@ final class ProjectStore {
                                     } catch (CancellationException | ImportBudgetException fatal) {
                                         throw fatal;
                                     } catch (Exception invalid) {
+                                        rethrowIfFatalStorageError(invalid);
                                         skipped++;
                                     }
                                     progress.accept(++count);
@@ -1327,6 +1391,7 @@ final class ProjectStore {
                 } catch (CancellationException | ImportBudgetException fatal) {
                     throw fatal;
                 } catch (Exception unreadable) {
+                    rethrowIfFatalStorageError(unreadable);
                     skipped++;
                 }
             }
@@ -1338,6 +1403,7 @@ final class ProjectStore {
     static Scan scanLocalFiles(Context context, List<File> files, File stage, int dayStart,
                                Map<String, PhotoEngine.Pose> existingDayPoses, Consumer<Integer> progress,
                                BooleanSupplier cancelled) throws IOException {
+        ensureImportDiskHeadroom(stage);
         directory(stage.getParentFile(), stage.getName());
         List<Candidate> result = new ArrayList<>();
         int skipped = 0;
@@ -1356,11 +1422,33 @@ final class ProjectStore {
                 } catch (CancellationException | ImportBudgetException fatal) {
                     throw fatal;
                 } catch (Exception unreadable) {
+                    rethrowIfFatalStorageError(unreadable);
                     skipped++;
                 }
             }
         }
         return new Scan(Collections.unmodifiableList(result), skipped);
+    }
+
+    private static void ensureImportDiskHeadroom(File stage) throws IOException {
+        File parent = stage.getParentFile();
+        if (parent == null) return;
+        long usable = ProjectBackup.usableSpace(parent);
+        if (usable >= 0 && usable < 64L * 1024 * 1024) {
+            throw new ImportBudgetException("Not enough free storage to import photos (need at least 64 MB free).");
+        }
+    }
+
+    private static void rethrowIfFatalStorageError(Exception error) throws IOException {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            String msg = current.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("enospc") || lower.contains("no space left") || lower.contains("disk full")) {
+                    throw new ImportBudgetException("Not enough free storage to continue importing.");
+                }
+            }
+        }
     }
 
     static String dayDigestKey(LocalDate day, String digest) {

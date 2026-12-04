@@ -979,6 +979,7 @@ public final class MainActivity extends ComponentActivity {
                         }, (live, updated) -> {
                             live.applyUpdatedSnapshot(updated);
                             live.selected = Math.max(0, Math.min(live.selected, updated.frames().size() - 1));
+                            if (isBaseplate) live.session.warmMissingPreviewsAsync(updated, live.selected);
                             live.notice = "Photo removed";
                             onDeleted.accept(live);
                         }, (live, error) -> {

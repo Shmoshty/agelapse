@@ -40,6 +40,7 @@
     <string name="editor_hint_multi_face">Face %1$d is active · Tap another face to switch</string>
     <string name="review_frame_indexed">%1$s · %2$d / %3$d</string>
     <string name="review_preview_unavailable">Preview unavailable</string>
+    <string name="choose_face_in_shot">Choose face in shot %1$d</string>
     <string name="facelapse_icon_back_path" translatable="false">M29,13H46A5,5 0,0 1,51 18V43A5,5 0,0 1,46 48H29A5,5 0,0 1,24 43V18A5,5 0,0 1,29 13Z</string>
     <string name="facelapse_icon_middle_path" translatable="false">M25,17H42A5,5 0,0 1,47 22V47A5,5 0,0 1,42 52H25A5,5 0,0 1,20 47V22A5,5 0,0 1,25 17Z</string>
     <string name="facelapse_icon_front_path" translatable="false">M20,21H37A5,5 0,0 1,42 26V51A5,5 0,0 1,37 56H20A5,5 0,0 1,15 51V26A5,5 0,0 1,20 21Z</string>

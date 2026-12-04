@@ -378,9 +378,9 @@ final class PhotoEngine {
         }
 
         float coverage = cropCoverage(pose, target, PREVIEW_WIDTH, PREVIEW_HEIGHT);
-        // Adapt the blink gate to the user's own baseplate eye openness so naturally narrower eyes aren't over-flagged.
+        // Adapt the blink gate to the user's own baseplate eye openness (floored at 0.15 so a squinted baseplate never disables blink gating).
         float minOpenness = reference != null && reference.openness() > 0f
-                ? Math.min(MIN_HERMES_OPENNESS, reference.openness() * 0.65f)
+                ? Math.max(0.15f, Math.min(MIN_HERMES_OPENNESS, reference.openness() * 0.65f))
                 : MIN_HERMES_OPENNESS;
 
         if (reference != null && reference.anchors() != null) {
@@ -639,8 +639,39 @@ final class PhotoEngine {
             float scale = Math.max(width / sw, height);
             float x = (width - sw * scale) / 2;
             float y = (height - scale) / 2;
-            return new float[]{target.leftX * sw * scale + x, target.leftY * scale + y,
-                    target.rightX * sw * scale + x, target.rightY * scale + y};
+            float t1x = target.leftX * sw * scale + x;
+            float t1y = target.leftY * scale + y;
+            float t2x = target.rightX * sw * scale + x;
+            float t2y = target.rightY * scale + y;
+            CropAdjust adj = target.cropAdjust();
+            if (adj == null || adj.isNone()) {
+                return new float[]{t1x, t1y, t2x, t2y};
+            }
+            // Map target's detected eyes through its own CropAdjust similarity transform so every
+            // timeline frame, CameraGuideView ring, and review ghost aligns pixel-for-pixel with the baseplate.
+            float[] eff = effectiveEyes(target);
+            double e1x = eff[0] * sw;
+            double e1y = eff[1];
+            double dex = eff[2] * sw - e1x;
+            double dey = eff[3] - e1y;
+            double de2 = dex * dex + dey * dey;
+            if (de2 <= 1e-12) {
+                return new float[]{t1x, t1y, t2x, t2y};
+            }
+            double dtx = t2x - t1x;
+            double dty = t2y - t1y;
+            double a = (dex * dtx + dey * dty) / de2;
+            double b = (dex * dty - dey * dtx) / de2;
+            double r1x = target.leftX * sw - e1x;
+            double r1y = target.leftY - e1y;
+            double r2x = target.rightX * sw - e1x;
+            double r2y = target.rightY - e1y;
+            return new float[]{
+                    (float) (t1x + a * r1x - b * r1y),
+                    (float) (t1y + b * r1x + a * r1y),
+                    (float) (t1x + a * r2x - b * r2y),
+                    (float) (t1y + b * r2x + a * r2y)
+            };
         }
         float span = Math.min(width * 0.31f, height * 0.26f);
         return new float[]{(width - span) / 2, height * 0.42f,
@@ -655,7 +686,12 @@ final class PhotoEngine {
             matrix.postTranslate((width - sw * scale) / 2, (height - sh * scale) / 2);
             return matrix;
         }
-        float[] eyes = effectiveEyes(pose);
+        // When rendering the active baseplate against itself, targetEyes(target) already encodes target's
+        // CropAdjust, so map raw detected eyes -> targetEyes to apply the adjustment exactly once.
+        boolean selfBaseplate = target != null && pose.equals(target);
+        float[] eyes = selfBaseplate
+                ? new float[]{pose.leftX, pose.leftY, pose.rightX, pose.rightY}
+                : effectiveEyes(pose);
         float[] from = {eyes[0] * sw, eyes[1] * sh, eyes[2] * sw, eyes[3] * sh};
         matrix.setPolyToPoly(from, 0, targetEyes(target, width, height), 0, 2);
         return matrix;

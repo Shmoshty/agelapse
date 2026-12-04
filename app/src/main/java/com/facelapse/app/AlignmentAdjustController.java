@@ -26,9 +26,9 @@ import java.util.Locale;
  * ghost overlay or eye-target guide rings when adjusting the active baseplate itself.
  */
 final class AlignmentAdjustController {
-    private static final int SHIFT_STEPS = 60;      // -15.0% .. +15.0% in 0.5% steps
-    private static final int ZOOM_MIN = 80;         // 80% .. 125% in 1% steps
-    private static final int ZOOM_MAX = 125;
+    private static final int SHIFT_STEPS = 100;     // -25.0% .. +25.0% in 0.5% steps
+    private static final int ZOOM_MIN = 65;         // 65% .. 150% in 1% steps
+    private static final int ZOOM_MAX = 150;
     private static final int TILT_STEPS = 60;       // -15.0 deg .. +15.0 deg in 0.5 deg steps
 
     private final MainActivity host;
@@ -38,6 +38,7 @@ final class AlignmentAdjustController {
     private Bitmap sourceBitmap;
     private PhotoEngine.Pose basePose;
     private PhotoEngine.Pose targetPose;
+    private boolean editingActiveBaseplate;
     private SeekBar dxBar;
     private SeekBar dyBar;
     private SeekBar zoomBar;
@@ -69,6 +70,7 @@ final class AlignmentAdjustController {
         targetPose = snapshot.alignment();
         ProjectStore.Frame reference = snapshot.reference();
         boolean isReferenceFrame = reference != null && reference.id().equals(frame.id());
+        editingActiveBaseplate = isReferenceFrame && snapshot.framed();
         boolean showGhost = reference != null && !isReferenceFrame;
 
         UiKit.bar(host, root, "Adjust alignment", this::cancel, "Reset", this::resetSliders, null);
@@ -206,9 +208,14 @@ final class AlignmentAdjustController {
     private void updateLiveMatrix() {
         if (disposed || sourceBitmap == null || sourceBitmap.isRecycled() || basePose == null) return;
         PhotoEngine.Pose adjusted = currentPose();
-        Matrix alignment = PhotoEngine.transform(adjusted, targetPose,
+        PhotoEngine.Pose effectiveTarget = editingActiveBaseplate ? adjusted : targetPose;
+        Matrix alignment = PhotoEngine.transform(adjusted, effectiveTarget,
                 sourceBitmap.getWidth(), sourceBitmap.getHeight(),
                 PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+        if (editingActiveBaseplate) {
+            previewView.setGuideTarget(PhotoEngine.targetEyes(adjusted,
+                    PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT));
+        }
         previewView.setFrame(sourceBitmap, alignment);
     }
 

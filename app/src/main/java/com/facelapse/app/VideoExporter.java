@@ -57,6 +57,20 @@ final class VideoExporter {
 
     record EncoderPlan(String codecName, int width, int height, int bitrate, boolean hardware) {}
 
+    /**
+     * Picks an output frame rate in [24, 60] that is an exact integer multiple of photosPerSecond
+     * so every photo holds for an identical duration with zero 33ms/67ms cadence judder.
+     */
+    static int outputFpsFor(int photosPerSecond) {
+        int speed = Math.max(1, Math.min(60, photosPerSecond));
+        if (OUTPUT_FPS % speed == 0) return OUTPUT_FPS;
+        for (int mult = 1; mult * speed <= 60; mult++) {
+            int candidate = mult * speed;
+            if (candidate >= 24) return candidate;
+        }
+        return OUTPUT_FPS;
+    }
+
     /** Scales target AVC bitrate with output pixels and photo speed (high-speed timelapses have low inter-frame redundancy). */
     static int desiredBitrateFor(int width, int height, int photosPerSecond) {
         double areaScale = Math.max(0.75, (width * (double) height) / (1080.0 * 1440.0));
@@ -112,13 +126,14 @@ final class VideoExporter {
         if (frames.isEmpty()) throw new IOException("There are no photos in that range.");
         if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
 
-        List<EncoderPlan> candidates = selectEncoders(framing.width, framing.height, presentation.speed());
+        int outputFps = outputFpsFor(presentation.speed());
+        List<EncoderPlan> candidates = selectEncoders(framing.width, framing.height, presentation.speed(), outputFps);
         int decodeLimit = decodeLimitFor(presentation);
         Exception lastError = null;
         for (EncoderPlan plan : candidates) {
             if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
             try {
-                exportWithPlan(store, frames, presentation, output, progress, cancelled, plan, decodeLimit);
+                exportWithPlan(store, frames, presentation, output, progress, cancelled, plan, decodeLimit, outputFps);
                 return;
             } catch (CancellationException userCancelled) {
                 throw userCancelled;
@@ -140,7 +155,7 @@ final class VideoExporter {
     private static void exportWithPlan(ProjectStore store, List<ProjectStore.Frame> frames,
                                        TimelinePresentation presentation, File output,
                                        Consumer<Integer> progress, BooleanSupplier cancelled,
-                                       EncoderPlan plan, int decodeLimit) throws IOException {
+                                       EncoderPlan plan, int decodeLimit, int outputFps) throws IOException {
         MediaCodec codec = null;
         Surface surface = null;
         MediaMuxer muxer = null;
@@ -152,7 +167,7 @@ final class VideoExporter {
             MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_BIT_RATE, plan.bitrate());
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, outputFps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
             codec = plan.codecName() != null
@@ -182,11 +197,11 @@ final class VideoExporter {
                     } finally {
                         bitmap.recycle();
                     }
-                    int next = (int) Math.round((i + 1) * (double) OUTPUT_FPS / presentation.speed());
+                    int next = (int) Math.round((i + 1) * (double) outputFps / presentation.speed());
                     while (videoFrame < next) {
                         if (cancelled.getAsBoolean()) throw new CancellationException("Video export cancelled.");
                         drain.read(false, cancelled);
-                        renderer.frame(videoFrame * 1_000_000_000L / OUTPUT_FPS, width, height);
+                        renderer.frame(videoFrame * 1_000_000_000L / outputFps, width, height);
                         videoFrame++;
                     }
                     progress.accept(i + 1);
@@ -225,7 +240,7 @@ final class VideoExporter {
         }
     }
 
-    private static List<EncoderPlan> selectEncoders(int desiredWidth, int desiredHeight, int speed) {
+    private static List<EncoderPlan> selectEncoders(int desiredWidth, int desiredHeight, int speed, int outputFps) {
         int desiredBitrate = desiredBitrateFor(desiredWidth, desiredHeight, speed);
         MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
         List<EncoderPlan> hardwareRate = new ArrayList<>();
@@ -253,7 +268,7 @@ final class VideoExporter {
                 if (!video.isSizeSupported(width, height)) continue;
             }
             EncoderPlan plan = new EncoderPlan(info.getName(), width, height, bitrate, hardware);
-            boolean rateSupported = video.areSizeAndRateSupported(width, height, OUTPUT_FPS);
+            boolean rateSupported = video.areSizeAndRateSupported(width, height, outputFps);
             if (hardware) {
                 if (rateSupported) hardwareRate.add(plan);
                 else hardwareSize.add(plan);

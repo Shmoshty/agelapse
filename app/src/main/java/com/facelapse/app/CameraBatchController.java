@@ -15,14 +15,15 @@ import android.provider.Settings;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
+import androidx.annotation.NonNull;
 import androidx.camera.core.CameraSelector;
 import androidx.camera.core.ImageCapture;
 import androidx.camera.core.ImageCaptureException;
@@ -34,6 +35,8 @@ import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.common.util.concurrent.ListenableFuture;
 
@@ -546,6 +549,10 @@ final class CameraBatchController {
         label.setPadding(UiKit.dp(host, 2), UiKit.dp(host, 10), 0, 0);
         root.addView(label);
         UiKit.addButton(host, root, "View timeline", true, host::showTimeline, 14);
+        if (!host.snapshot().framed() && frame.pose() != null) {
+            UiKit.addButton(host, root, "Use as framing baseplate", false,
+                    () -> host.openFrameBaseplate(frame, "timeline"), 8);
+        }
         if (!galleryRequested) {
             UiKit.addButton(host, root, "Save copy to gallery", false, () -> retryGallerySave(frame), 8);
         } else if (!gallerySaved) {
@@ -583,25 +590,84 @@ final class CameraBatchController {
             hint.setPadding(0, 0, 0, UiKit.dp(host, 10));
             root.addView(hint);
         }
-        ScrollView scroll = new ScrollView(host);
-        LinearLayout list = UiKit.column(host);
-        scroll.addView(list);
-        for (int i = 0; i < state.choices.size(); i++) {
-            PhotoEngine.Choice choice = state.choices.get(i);
-            int number = state.files.indexOf(choice.file()) + 1;
-            String prefix = i == 0 && choice.cue() == null
-                    ? (choice.unreferenced() ? "Recommended · " : "Best match · ") : "";
-            String label = prefix + "Shot " + number + (choice.cue() != null ? " · " + choice.cue() : "");
-            host.addPhotoRow(list, choice.file(), choice.pose(), label, "Review", () -> reviewBatchChoice(choice));
-            if (choice.pose() == null) {
-                list.addView(UiKit.button(host, "Choose face in shot " + number, false, () -> host.chooseFace(
-                        choice.file(), host.snapshot().alignment(), false,
-                        live -> live.cameraController().showChoices(cue),
-                        (live, selectedPose) -> live.cameraController().onFaceChosenForChoice(choice, selectedPose))));
+        RecyclerView recycler = new RecyclerView(host);
+        recycler.setLayoutManager(new LinearLayoutManager(host));
+        List<PhotoEngine.Choice> choices = List.copyOf(state.choices);
+        PhotoEngine.Pose alignment = host.snapshot().alignment();
+        recycler.setAdapter(new RecyclerView.Adapter<ChoiceRowHolder>() {
+            @NonNull @Override public ChoiceRowHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+                LinearLayout container = UiKit.column(host);
+                container.setLayoutParams(new RecyclerView.LayoutParams(-1, -2));
+                LinearLayout card = UiKit.line(host);
+                card.setGravity(Gravity.CENTER_VERTICAL);
+                card.setPadding(UiKit.dp(host, 12), UiKit.dp(host, 12), UiKit.dp(host, 12), UiKit.dp(host, 12));
+                card.setBackground(UiKit.background(host, UiKit.PANEL, 18, UiKit.BORDER));
+                LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
+                cardParams.bottomMargin = UiKit.dp(host, 8);
+                ImageView thumb = UiKit.imagePanel(host);
+                card.addView(thumb, new LinearLayout.LayoutParams(UiKit.dp(host, 64), UiKit.dp(host, 84)));
+                TextView title = UiKit.text(host, "", 16, UiKit.INK);
+                title.setPadding(UiKit.dp(host, 14), 0, UiKit.dp(host, 10), 0);
+                card.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+                Button reviewBtn = UiKit.button(host, "Review", false, () -> {});
+                card.addView(reviewBtn, new LinearLayout.LayoutParams(-2, UiKit.dp(host, 44)));
+                container.addView(card, cardParams);
+                Button faceBtn = UiKit.button(host, "Choose face", false, () -> {});
+                LinearLayout.LayoutParams faceParams = new LinearLayout.LayoutParams(-1, UiKit.dp(host, 46));
+                faceParams.bottomMargin = UiKit.dp(host, 10);
+                container.addView(faceBtn, faceParams);
+                return new ChoiceRowHolder(container, thumb, title, reviewBtn, faceBtn);
             }
-        }
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+            @Override public void onBindViewHolder(@NonNull ChoiceRowHolder holder, int position) {
+                PhotoEngine.Choice choice = choices.get(position);
+                int number = state.files.indexOf(choice.file()) + 1;
+                String prefix = position == 0 && choice.cue() == null
+                        ? (choice.unreferenced() ? "Recommended · " : "Best match · ") : "";
+                String label = prefix + "Shot " + number + (choice.cue() != null ? " · " + choice.cue() : "");
+                holder.title.setText(label);
+                holder.thumb.setImageDrawable(null);
+                holder.thumb.setContentDescription(label);
+                host.showRendered(holder.thumb, choice.file(), choice.pose(), alignment);
+                holder.reviewBtn.setOnClickListener(v -> reviewBatchChoice(choice));
+                if (choice.pose() == null) {
+                    holder.faceBtn.setVisibility(View.VISIBLE);
+                    holder.faceBtn.setText(host.getString(R.string.choose_face_in_shot, number));
+                    holder.faceBtn.setOnClickListener(v -> host.chooseFace(
+                            choice.file(), host.snapshot().alignment(), false,
+                            live -> live.cameraController().showChoices(cue),
+                            (live, selectedPose) -> live.cameraController().onFaceChosenForChoice(choice, selectedPose)));
+                } else {
+                    holder.faceBtn.setVisibility(View.GONE);
+                }
+            }
+
+            @Override public void onViewRecycled(@NonNull ChoiceRowHolder holder) {
+                holder.thumb.setTag(null);
+                holder.thumb.setImageDrawable(null);
+            }
+
+            @Override public int getItemCount() {
+                return choices.size();
+            }
+        });
+        root.addView(recycler, new LinearLayout.LayoutParams(-1, 0, 1));
         UiKit.addButton(host, root, "Keep shooting", true, () -> showCamera(cue), 10);
+    }
+
+    private static final class ChoiceRowHolder extends RecyclerView.ViewHolder {
+        final ImageView thumb;
+        final TextView title;
+        final Button reviewBtn;
+        final Button faceBtn;
+
+        ChoiceRowHolder(View itemView, ImageView thumb, TextView title, Button reviewBtn, Button faceBtn) {
+            super(itemView);
+            this.thumb = thumb;
+            this.title = title;
+            this.reviewBtn = reviewBtn;
+            this.faceBtn = faceBtn;
+        }
     }
 
     private void onFaceChosenForChoice(PhotoEngine.Choice choice, PhotoEngine.Pose selectedPose) {

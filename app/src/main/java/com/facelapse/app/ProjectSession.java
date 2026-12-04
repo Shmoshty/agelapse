@@ -148,9 +148,9 @@ final class ProjectSession {
             returnScreen = backTo;
             PhotoEngine.CropAdjust existing = target != null && target.pose() != null
                     ? target.pose().cropAdjust() : PhotoEngine.CropAdjust.NONE;
-            dxSteps = Math.max(-30, Math.min(30, Math.round(existing.dx() / 0.005f)));
-            dySteps = Math.max(-30, Math.min(30, Math.round(existing.dy() / 0.005f)));
-            zoomPercent = Math.max(80, Math.min(125, Math.round(existing.scale() * 100f)));
+            dxSteps = Math.max(-50, Math.min(50, Math.round(existing.dx() / 0.005f)));
+            dySteps = Math.max(-50, Math.min(50, Math.round(existing.dy() / 0.005f)));
+            zoomPercent = Math.max(65, Math.min(150, Math.round(existing.scale() * 100f)));
             tiltSteps = Math.max(-30, Math.min(30, Math.round(existing.tiltDeg() / 0.5f)));
         }
 

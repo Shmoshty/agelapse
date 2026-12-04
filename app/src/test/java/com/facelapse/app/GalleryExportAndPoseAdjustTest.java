@@ -106,6 +106,40 @@ public final class GalleryExportAndPoseAdjustTest {
         assertEquals(-6.5f, roundTripped.cropAdjust().tiltDeg(), 1e-4f);
     }
 
+    @Test
+    public void targetEyesReflectsBaseplateCropAdjustAndOutputFpsHasZeroCadenceJudder() {
+        PhotoEngine.Pose base = PhotoEngine.defaultManualPose(0.75f);
+        float[] neutral = PhotoEngine.targetEyes(base, 540, 720);
+
+        // Shifting baseplate right/down moves targetEyes right/down.
+        PhotoEngine.Pose shifted = PhotoEngine.adjustPose(base, 0.10f, 0.08f, 1f, 0f);
+        float[] shiftedTarget = PhotoEngine.targetEyes(shifted, 540, 720);
+        assertTrue(shiftedTarget[0] > neutral[0] + 40f);
+        assertTrue(shiftedTarget[1] > neutral[1] + 30f);
+
+        // Zooming baseplate in widens target eye span by the zoom factor.
+        PhotoEngine.Pose zoomed = PhotoEngine.adjustPose(base, 0f, 0f, 1.25f, 0f);
+        float[] zoomedTarget = PhotoEngine.targetEyes(zoomed, 540, 720);
+        double neutralSpan = Math.hypot(neutral[2] - neutral[0], neutral[3] - neutral[1]);
+        double zoomedSpan = Math.hypot(zoomedTarget[2] - zoomedTarget[0], zoomedTarget[3] - zoomedTarget[1]);
+        assertEquals(neutralSpan * 1.25, zoomedSpan, 0.5);
+
+        // Tilting baseplate clockwise (+10 deg) tilts targetEyes clockwise (right eye lower = larger Y).
+        PhotoEngine.Pose tilted = PhotoEngine.adjustPose(base, 0f, 0f, 1f, 10f);
+        float[] tiltedTarget = PhotoEngine.targetEyes(tilted, 540, 720);
+        assertTrue(tiltedTarget[3] > tiltedTarget[1]);
+        double angle = Math.toDegrees(Math.atan2(
+                tiltedTarget[3] - tiltedTarget[1], tiltedTarget[2] - tiltedTarget[0]));
+        assertEquals(10.0, angle, 0.1);
+
+        // Every speed 1..30 selects an output FPS in [24, 60] that is an exact integer multiple of speed.
+        for (int speed = 1; speed <= 30; speed++) {
+            int fps = VideoExporter.outputFpsFor(speed);
+            assertTrue("fps=" + fps + " for speed=" + speed, fps >= 24 && fps <= 60);
+            assertEquals("fps=" + fps + " not exact multiple of speed=" + speed, 0, fps % speed);
+        }
+    }
+
     private File writeBytes(String name, byte[] data) throws Exception {
         File file = new File(temp.getRoot(), name);
         Files.write(file.toPath(), data);

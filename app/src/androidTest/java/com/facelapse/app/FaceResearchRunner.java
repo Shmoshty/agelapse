@@ -195,6 +195,27 @@ public final class FaceResearchRunner extends Instrumentation {
                 throw new IOException("Expected persisted backdrop sidecar " + bgSidecar.getName());
             }
 
+            // Verify baseplate CropAdjust parity via real Android Matrix.setPolyToPoly:
+            // both the adjusted baseplate itself and any other frame must land their eyes on targetEyes(baseplate).
+            PhotoEngine.Pose rawBase = PhotoEngine.defaultManualPose(0.75f);
+            PhotoEngine.Pose adjBase = PhotoEngine.adjustPose(rawBase, 0.08f, -0.05f, 1.15f, 7.5f);
+            PhotoEngine.Pose otherPose = new PhotoEngine.Pose(0.30f, 0.38f, 0.66f, 0.44f, 0, 0, 0.9f, 10f, 0.75f, null);
+            float[] expectedTarget = PhotoEngine.targetEyes(adjBase, PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT);
+            float[] baseMapped = {adjBase.leftX() * 900f, adjBase.leftY() * 1200f,
+                    adjBase.rightX() * 900f, adjBase.rightY() * 1200f};
+            PhotoEngine.transform(adjBase, adjBase, 900f, 1200f, PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT)
+                    .mapPoints(baseMapped);
+            float[] otherMapped = {otherPose.leftX() * 900f, otherPose.leftY() * 1200f,
+                    otherPose.rightX() * 900f, otherPose.rightY() * 1200f};
+            PhotoEngine.transform(otherPose, adjBase, 900f, 1200f, PhotoEngine.PREVIEW_WIDTH, PhotoEngine.PREVIEW_HEIGHT)
+                    .mapPoints(otherMapped);
+            for (int k = 0; k < 4; k++) {
+                if (Math.abs(baseMapped[k] - expectedTarget[k]) > 0.25f
+                        || Math.abs(otherMapped[k] - expectedTarget[k]) > 0.25f) {
+                    throw new IOException("Baseplate CropAdjust targetEyes parity mismatch at coord " + k);
+                }
+            }
+
             // Verify rotated-photo WYSIWYG clipping parity (blurred backdrop fills corners, no black triangles)
             PhotoEngine.Pose tiltedPose = new PhotoEngine.Pose(0.32f, 0.36f, 0.68f, 0.48f, 0, 0, 0.9f, 10f, 0.75f, null);
             for (VideoExporter.Framing framing : VideoExporter.Framing.values()) {

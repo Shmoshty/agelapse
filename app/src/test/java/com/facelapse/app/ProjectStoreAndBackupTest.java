@@ -787,6 +787,52 @@ public final class ProjectStoreAndBackupTest {
         assertTrue(inflightTmp.isFile());
     }
 
+    @Test
+    public void failedRestoreIndexWriteNeverQuarantinesActiveOriginalOnRestart() throws Exception {
+        File storeDir = temp.newFolder("transactional-restore");
+        ProjectStore store = new ProjectStore(storeDir, STUB_WRITER);
+        File img1 = writeFakeJpeg("tr1.jpg", "transact-one");
+        File img2 = writeFakeJpeg("tr2.jpg", "transact-two");
+        LocalDate d1 = LocalDate.of(2026, 9, 1);
+        LocalDate d2 = LocalDate.of(2026, 9, 2);
+
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "tr1.jpg", d1, null), d1)), c -> {});
+        ByteArrayOutputStream day1Backup = new ByteArrayOutputStream();
+        ProjectBackup.exportBackup(store, TimelinePresentation.DEFAULT, day1Backup, c -> {}, () -> false);
+
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "tr2.jpg", d2, null), d2)), c -> {});
+        File orig2 = store.snapshot().originalFile(store.snapshot().frames().get(1));
+        assertTrue(orig2.isFile());
+
+        // Force writeIndex(timeline.json) to fail by placing a directory at timeline.json.new.
+        File indexTempBlocker = new File(storeDir, "timeline.json.new");
+        assertTrue(indexTempBlocker.mkdirs());
+        Files.write(new File(indexTempBlocker, "keep").toPath(), "x".getBytes(StandardCharsets.UTF_8));
+
+        assertThrows(IOException.class, () -> ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(day1Backup.toByteArray()), store.newRestoreStageDir(),
+                store, 0L, c -> {}, () -> false));
+
+        // Even if recovered-originals.json still existed from a crash before finally, restarting MUST validate
+        // timeline.json first and NEVER quarantine orig2 (which timeline.json still actively references).
+        Files.write(new File(storeDir, "recovered-originals.json").toPath(),
+                new JSONArray().put(orig2.getName()).toString().getBytes(StandardCharsets.UTF_8));
+        ProjectStore restarted = new ProjectStore(storeDir, STUB_WRITER);
+        assertEquals(2, restarted.snapshot().frames().size());
+        assertTrue(orig2.isFile());
+        assertTrue(restarted.snapshot().quarantinedOriginals().isEmpty());
+
+        // Verify removeQuarantinedDigests cleans up quarantined files once re-imported.
+        String d2Digest = ProjectStore.sha256(orig2);
+        File qDir = new File(storeDir, "recovered-originals");
+        assertTrue(qDir.mkdirs());
+        File qCopy = new File(qDir, "recovered-copy.jpg");
+        Files.copy(orig2.toPath(), qCopy.toPath());
+        assertEquals(1, restarted.snapshot().quarantinedOriginals().size());
+        restarted.removeQuarantinedDigests(java.util.Set.of(d2Digest));
+        assertTrue(restarted.snapshot().quarantinedOriginals().isEmpty());
+    }
+
     private static byte[] buildZip(JSONObject manifest, String photoPath, byte[] photoBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {

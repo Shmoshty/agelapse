@@ -721,7 +721,11 @@ final class ImportController {
 
     private void commitImport() {
         List<ProjectStore.Selection> photos = new ArrayList<>();
-        state.incoming.forEach((date, pick) -> photos.add(new ProjectStore.Selection(pick.photo(), date)));
+        Set<String> committedDigests = new LinkedHashSet<>();
+        state.incoming.forEach((date, pick) -> {
+            photos.add(new ProjectStore.Selection(pick.photo(), date));
+            committedDigests.add(pick.photo().digest());
+        });
         ProjectSession session = host.session();
         ProjectStore targetStore = host.store();
         LocalDate lastDay = photos.get(photos.size() - 1).day();
@@ -729,6 +733,8 @@ final class ImportController {
         host.runCancellable("Adding photos", "Saving aligned previews…", cancelled -> {
             targetStore.save(photos, count -> session.updateProgress("Saved " + count + " of " + countTotal + " photos…"),
                     cancelled);
+            // If any imported photo came from recovery quarantine, remove its duplicate quarantined copy now.
+            targetStore.removeQuarantinedDigests(committedDigests);
             ProjectStore.Snapshot updated = targetStore.snapshot();
             session.publishSnapshot(updated);
             return updated;
