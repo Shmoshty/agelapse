@@ -662,6 +662,58 @@ public final class ProjectStoreAndBackupTest {
         assertTrue(store.snapshot().previewFile(ref).isFile());
     }
 
+    @Test
+    public void failedQuarantineAndInventoryWriteNeverAllowsSilentOriginalDeletion() throws Exception {
+        File storeDir = temp.newFolder("blocked-bookkeeping");
+        ProjectStore store = new ProjectStore(storeDir, STUB_WRITER);
+        File img1 = writeFakeJpeg("bb1.jpg", "book-one");
+        File img2 = writeFakeJpeg("bb2.jpg", "book-two");
+        File img3 = writeFakeJpeg("bb3.jpg", "book-three");
+        LocalDate d1 = LocalDate.of(2026, 2, 1);
+        LocalDate d2 = LocalDate.of(2026, 2, 2);
+        LocalDate d3 = LocalDate.of(2026, 2, 3);
+
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img1, "bb1.jpg", d1, null), d1)), c -> {});
+        ByteArrayOutputStream day1Backup = new ByteArrayOutputStream();
+        ProjectBackup.exportBackup(store, TimelinePresentation.DEFAULT, day1Backup, c -> {}, () -> false);
+
+        store.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img2, "bb2.jpg", d2, null), d2)), c -> {});
+        File orig2 = store.snapshot().originalFile(store.snapshot().frames().get(1));
+        assertTrue(orig2.isFile());
+
+        // Block BOTH recovered-originals (regular file) AND recovered-originals.json (non-empty directory).
+        File quarantineBlocker = new File(storeDir, "recovered-originals");
+        Files.write(quarantineBlocker.toPath(), "block-dir".getBytes(StandardCharsets.UTF_8));
+        File inventoryDirBlocker = new File(storeDir, "recovered-originals.json");
+        assertTrue(inventoryDirBlocker.mkdirs());
+        Files.write(new File(inventoryDirBlocker, "keep").toPath(), "x".getBytes(StandardCharsets.UTF_8));
+
+        // 1. Corrupt timeline.json -> rollback cannot move OR durably record orig2, so open MUST fail loudly
+        //    without silently overwriting timeline.json!
+        byte[] validTimeline = Files.readAllBytes(new File(storeDir, "timeline.json").toPath());
+        Files.write(new File(storeDir, "timeline.json").toPath(), "{bad".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IOException.class, () -> new ProjectStore(storeDir, STUB_WRITER));
+        assertTrue(orig2.isFile());
+
+        // 2. Restore valid timeline.json, then attempt older-backup restore while inventory write is blocked:
+        //    restore MUST fail before overwriting timeline.json, leaving orig2 intact!
+        Files.write(new File(storeDir, "timeline.json").toPath(), validTimeline);
+        ProjectStore reopened = new ProjectStore(storeDir, STUB_WRITER);
+        assertThrows(IOException.class, () -> ProjectBackup.restoreBackup(
+                new ByteArrayInputStream(day1Backup.toByteArray()), reopened.newRestoreStageDir(),
+                reopened, 0L, c -> {}, () -> false));
+        assertTrue(orig2.isFile());
+        assertEquals(2, reopened.snapshot().frames().size());
+
+        // 3. Even if an unreferenced file exists while recovered-originals.json is corrupt/blocked,
+        //    subsequent saves MUST NOT delete any original from originals/.
+        File unindexed = new File(new File(storeDir, "originals"), "orphan-original");
+        Files.write(unindexed.toPath(), "precious-unindexed".getBytes(StandardCharsets.UTF_8));
+        reopened.save(List.of(new ProjectStore.Selection(ProjectStore.candidate(img3, "bb3.jpg", d3, null), d3)), c -> {});
+        assertTrue(unindexed.isFile());
+        assertTrue(orig2.isFile());
+    }
+
     private static byte[] buildZip(JSONObject manifest, String photoPath, byte[] photoBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {

@@ -223,6 +223,10 @@ final class AlignmentAdjustController {
         if (adjusted == null || frame == null) return;
         dispose();
         state.clear();
+        if (adjusted.equals(frame.pose())) {
+            host.returnToScreen(returnScreen);
+            return;
+        }
         host.saveFrameFace(frame, adjusted, returnScreen);
     }
 

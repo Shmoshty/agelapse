@@ -50,42 +50,60 @@ public final class GalleryExportAndPoseAdjustTest {
     }
 
     @Test
-    public void adjustPoseAppliesShiftZoomAndTiltInExpectedDirections() {
-        PhotoEngine.Pose base = PhotoEngine.defaultManualPose(0.75f);
+    public void adjustPosePreservesLandmarksAndAnchorsWhileShiftingEffectiveEyes() throws Exception {
+        PhotoEngine.Pose base = HermesAlignmentTest.makePose(
+                0.365f, 0.42f, 0.635f, 0.42f, 0.9f, 10f, 0.75f, 0, 1, 0, 0, 0);
 
-        // Identity preserves eyes exactly.
+        // Zero-change adjustment returns base with landmarks and Hermes anchors intact.
         PhotoEngine.Pose identity = PhotoEngine.adjustPose(base, 0f, 0f, 1f, 0f);
-        assertEquals(base.leftX(), identity.leftX(), 1e-5f);
-        assertEquals(base.leftY(), identity.leftY(), 1e-5f);
-        assertEquals(base.rightX(), identity.rightX(), 1e-5f);
-        assertEquals(base.rightY(), identity.rightY(), 1e-5f);
+        assertEquals(base, identity);
+        assertNotNull(identity.anchors());
+        assertEquals(0.0, HermesAlignment.residual(identity, base), 1e-6);
 
-        // Positive dx shifts rendered photo right -> source eye midpoint moves left (smaller X).
+        // Positive dx shifts rendered photo right -> effective source eye midpoint moves left (smaller X),
+        // while detected landmarks and Hermes anchors remain unchanged for ranking.
         PhotoEngine.Pose rightShift = PhotoEngine.adjustPose(base, 0.10f, 0f, 1f, 0f);
-        assertTrue(rightShift.leftX() < base.leftX());
-        assertTrue(rightShift.rightX() < base.rightX());
-        assertEquals(base.leftY(), rightShift.leftY(), 1e-5f);
+        assertEquals(base.leftX(), rightShift.leftX(), 1e-6f);
+        assertEquals(base.anchors(), rightShift.anchors());
+        assertEquals(0.0, HermesAlignment.residual(rightShift, base), 1e-6);
+        float[] rightEyes = PhotoEngine.effectiveEyes(rightShift);
+        assertTrue(rightEyes[0] < base.leftX());
+        assertTrue(rightEyes[2] < base.rightX());
+        assertEquals(base.leftY(), rightEyes[1], 1e-5f);
 
-        // Positive dy shifts rendered photo down -> source eye midpoint moves up (smaller Y).
+        // Positive dy shifts rendered photo down -> effective source eye midpoint moves up (smaller Y).
         PhotoEngine.Pose downShift = PhotoEngine.adjustPose(base, 0f, 0.10f, 1f, 0f);
-        assertTrue(downShift.leftY() < base.leftY());
-        assertTrue(downShift.rightY() < base.rightY());
-        assertEquals(base.leftX(), downShift.leftX(), 1e-5f);
+        float[] downEyes = PhotoEngine.effectiveEyes(downShift);
+        assertTrue(downEyes[1] < base.leftY());
+        assertTrue(downEyes[3] < base.rightY());
+        assertEquals(base.leftX(), downEyes[0], 1e-5f);
 
-        // Zoom in (> 1) shrinks source eye span by 1 / scale while keeping midpoint fixed.
+        // Zoom in (> 1) shrinks effective source eye span by 1 / scale while keeping midpoint fixed.
         PhotoEngine.Pose zoomedIn = PhotoEngine.adjustPose(base, 0f, 0f, 1.25f, 0f);
+        float[] zoomEyes = PhotoEngine.effectiveEyes(zoomedIn);
         double baseSpan = base.rightX() - base.leftX();
-        double zoomedSpan = zoomedIn.rightX() - zoomedIn.leftX();
+        double zoomedSpan = zoomEyes[2] - zoomEyes[0];
         assertEquals(baseSpan / 1.25, zoomedSpan, 1e-5);
-        assertEquals((base.leftX() + base.rightX()) / 2f, (zoomedIn.leftX() + zoomedIn.rightX()) / 2f, 1e-5f);
+        assertEquals((base.leftX() + base.rightX()) / 2f, (zoomEyes[0] + zoomEyes[2]) / 2f, 1e-5f);
 
-        // Positive tilt (+10 deg clockwise rendered rotation) rotates source eye vector CCW (right eye higher = smaller Y).
+        // Positive tilt (+10 deg clockwise rendered rotation) rotates effective eye vector CCW (right eye higher = smaller Y).
         PhotoEngine.Pose tilted = PhotoEngine.adjustPose(base, 0f, 0f, 1f, 10f);
-        assertTrue(tilted.rightY() < tilted.leftY());
+        float[] tiltEyes = PhotoEngine.effectiveEyes(tilted);
+        assertTrue(tiltEyes[3] < tiltEyes[1]);
         double angleDeg = Math.toDegrees(Math.atan2(
-                tilted.rightY() - tilted.leftY(),
-                (tilted.rightX() - tilted.leftX()) * base.widthOverHeight()));
+                tiltEyes[3] - tiltEyes[1],
+                (tiltEyes[2] - tiltEyes[0]) * base.widthOverHeight()));
         assertEquals(-10.0, angleDeg, 1e-3);
+
+        // JSON serialization round-trips CropAdjust and preserves anchors.
+        PhotoEngine.Pose combined = PhotoEngine.adjustPose(base, 0.05f, -0.04f, 1.12f, -6.5f);
+        PhotoEngine.Pose roundTripped = PhotoEngine.Pose.fromJson(combined.toJson());
+        assertEquals(combined, roundTripped);
+        assertEquals(base.anchors(), roundTripped.anchors());
+        assertEquals(0.05f, roundTripped.cropAdjust().dx(), 1e-5f);
+        assertEquals(-0.04f, roundTripped.cropAdjust().dy(), 1e-5f);
+        assertEquals(1.12f, roundTripped.cropAdjust().scale(), 1e-5f);
+        assertEquals(-6.5f, roundTripped.cropAdjust().tiltDeg(), 1e-4f);
     }
 
     private File writeBytes(String name, byte[] data) throws Exception {

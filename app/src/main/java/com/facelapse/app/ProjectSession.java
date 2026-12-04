@@ -146,7 +146,12 @@ final class ProjectSession {
         void start(ProjectStore.Frame target, String backTo) {
             frame = target;
             returnScreen = backTo;
-            resetAdjustments();
+            PhotoEngine.CropAdjust existing = target != null && target.pose() != null
+                    ? target.pose().cropAdjust() : PhotoEngine.CropAdjust.NONE;
+            dxSteps = Math.max(-30, Math.min(30, Math.round(existing.dx() / 0.005f)));
+            dySteps = Math.max(-30, Math.min(30, Math.round(existing.dy() / 0.005f)));
+            zoomPercent = Math.max(80, Math.min(125, Math.round(existing.scale() * 100f)));
+            tiltSteps = Math.max(-30, Math.min(30, Math.round(existing.tiltDeg() / 0.5f)));
         }
 
         void resetAdjustments() {
@@ -581,8 +586,8 @@ final class ProjectSession {
     }
 
     /**
-     * Lazily regenerates missing derived previews and backdrops outward from startIndex on the
-     * low-priority prefetch pool after an instant baseplate switch, stopping if the snapshot changes.
+     * Lazily regenerates missing derived previews and backdrops outward from startIndex in single-frame
+     * chunks on prefetchPool, yielding to playback prefetch requests and stopping if the snapshot changes.
      */
     void warmMissingPreviewsAsync(ProjectStore.Snapshot snapshot, int startIndex) {
         if (snapshot == null || snapshot.frames().isEmpty()) return;
@@ -590,21 +595,41 @@ final class ProjectSession {
         List<ProjectStore.Frame> frames = snapshot.frames();
         int total = frames.size();
         int center = Math.max(0, Math.min(startIndex, total - 1));
-        PhotoEngine.Pose alignment = snapshot.alignment();
+        List<ProjectStore.Frame> order = new ArrayList<>(total);
+        for (int radius = 0; radius < total; radius++) {
+            int right = center + radius;
+            if (right < total) order.add(frames.get(right));
+            if (radius > 0) {
+                int left = center - radius;
+                if (left >= 0) order.add(frames.get(left));
+            }
+        }
+        scheduleNextWarmChunk(snapshot, order, 0, myGen, snapshot.alignment());
+    }
+
+    private void scheduleNextWarmChunk(ProjectStore.Snapshot snapshot, List<ProjectStore.Frame> order,
+                                       int index, int myGen, PhotoEngine.Pose alignment) {
+        if (index >= order.size() || warmGeneration.get() != myGen || cachedSnapshot != snapshot) return;
         prefetchPool.execute(() -> {
-            for (int radius = 0; radius < total; radius++) {
+            if (warmGeneration.get() != myGen || cachedSnapshot != snapshot) return;
+            // Yield to active playback prefetch so scrubbing/playback never stalls behind baseplate rebuilds.
+            if (!inflightPrefetch.isEmpty()) {
+                main.postDelayed(() -> scheduleNextWarmChunk(snapshot, order, index, myGen, alignment), 25);
+                return;
+            }
+            int next = index;
+            while (next < order.size()) {
                 if (warmGeneration.get() != myGen || cachedSnapshot != snapshot) return;
-                int right = center + radius;
-                if (right < total) {
-                    warmOneFrameOnDisk(snapshot, frames.get(right), alignment);
+                ProjectStore.Frame frame = order.get(next++);
+                File previewFile = snapshot.previewFile(frame);
+                File backdropFile = snapshot.backdropFile(frame);
+                if (!previewFile.isFile() || !backdropFile.isFile()) {
+                    warmOneFrameOnDisk(snapshot, frame, alignment);
+                    break;
                 }
-                if (radius > 0) {
-                    if (warmGeneration.get() != myGen || cachedSnapshot != snapshot) return;
-                    int left = center - radius;
-                    if (left >= 0) {
-                        warmOneFrameOnDisk(snapshot, frames.get(left), alignment);
-                    }
-                }
+            }
+            if (next < order.size() && warmGeneration.get() == myGen && cachedSnapshot == snapshot) {
+                scheduleNextWarmChunk(snapshot, order, next, myGen, alignment);
             }
         });
     }

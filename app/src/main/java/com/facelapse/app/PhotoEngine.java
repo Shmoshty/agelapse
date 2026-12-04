@@ -37,13 +37,55 @@ final class PhotoEngine {
     static final float MIN_HERMES_SHARPNESS = 2.2f;
     private static final int SHARPNESS_ROI_WIDTH = 160;
 
+    /** User-controlled framing offset stored separately from detected landmarks so mesh ranking stays intact. */
+    record CropAdjust(float dx, float dy, float scale, float tiltDeg) {
+        static final CropAdjust NONE = new CropAdjust(0f, 0f, 1f, 0f);
+
+        CropAdjust {
+            dx = Float.isFinite(dx) ? Math.max(-0.5f, Math.min(0.5f, dx)) : 0f;
+            dy = Float.isFinite(dy) ? Math.max(-0.5f, Math.min(0.5f, dy)) : 0f;
+            scale = Float.isFinite(scale) ? Math.max(0.5f, Math.min(2.0f, scale)) : 1f;
+            tiltDeg = Float.isFinite(tiltDeg) ? Math.max(-45f, Math.min(45f, tiltDeg)) : 0f;
+        }
+
+        boolean isNone() {
+            return Math.abs(dx) < 1e-5f && Math.abs(dy) < 1e-5f
+                    && Math.abs(scale - 1f) < 1e-5f && Math.abs(tiltDeg) < 1e-4f;
+        }
+
+        JSONObject toJson() throws JSONException {
+            return new JSONObject().put("dx", dx).put("dy", dy).put("scale", scale).put("tilt", tiltDeg);
+        }
+
+        static CropAdjust fromJson(JSONObject json) {
+            if (json == null) return NONE;
+            CropAdjust parsed = new CropAdjust(
+                    (float) json.optDouble("dx", 0.0),
+                    (float) json.optDouble("dy", 0.0),
+                    (float) json.optDouble("scale", 1.0),
+                    (float) json.optDouble("tilt", 0.0));
+            return parsed.isNone() ? NONE : parsed;
+        }
+    }
+
     record Pose(float leftX, float leftY, float rightX, float rightY, float yaw, float pitch,
-                float openness, float sharpness, float widthOverHeight, List<Float> anchors) {
+                float openness, float sharpness, float widthOverHeight, List<Float> anchors,
+                CropAdjust cropAdjust) {
+        Pose {
+            cropAdjust = (cropAdjust == null || cropAdjust.isNone()) ? CropAdjust.NONE : cropAdjust;
+        }
+
+        Pose(float leftX, float leftY, float rightX, float rightY, float yaw, float pitch,
+             float openness, float sharpness, float widthOverHeight, List<Float> anchors) {
+            this(leftX, leftY, rightX, rightY, yaw, pitch, openness, sharpness, widthOverHeight, anchors, CropAdjust.NONE);
+        }
+
         JSONObject toJson() throws JSONException {
             JSONObject json = new JSONObject().put("lx", leftX).put("ly", leftY).put("rx", rightX)
                     .put("ry", rightY).put("yaw", yaw).put("pitch", pitch)
                     .put("open", openness).put("sharp", sharpness).put("aspect", widthOverHeight);
             if (anchors != null) json.put("anchors", new JSONArray(anchors));
+            if (cropAdjust != null && !cropAdjust.isNone()) json.put("adjust", cropAdjust.toJson());
             return json;
         }
 
@@ -78,11 +120,12 @@ final class PhotoEngine {
                 }
                 if (valid) anchors = List.copyOf(coordinates);
             }
+            CropAdjust adjust = CropAdjust.fromJson(json.optJSONObject("adjust"));
             return new Pose(lx, ly, rx, ry, Float.isFinite(yaw) ? yaw : 0f,
                     Float.isFinite(pitch) ? pitch : 0f,
                     Float.isFinite(open) ? open : 1f,
                     Float.isFinite(sharp) ? sharp : 0f,
-                    aspect, anchors);
+                    aspect, anchors, adjust);
         }
     }
 
@@ -612,7 +655,8 @@ final class PhotoEngine {
             matrix.postTranslate((width - sw * scale) / 2, (height - sh * scale) / 2);
             return matrix;
         }
-        float[] from = {pose.leftX * sw, pose.leftY * sh, pose.rightX * sw, pose.rightY * sh};
+        float[] eyes = effectiveEyes(pose);
+        float[] from = {eyes[0] * sw, eyes[1] * sh, eyes[2] * sw, eyes[3] * sh};
         matrix.setPolyToPoly(from, 0, targetEyes(target, width, height), 0, 2);
         return matrix;
     }
@@ -624,28 +668,44 @@ final class PhotoEngine {
     }
 
     /**
-     * Applies user-controlled shift, zoom, and tilt adjustments to a frame's eye coordinates.
-     * Positive dx shifts the rendered photo right, positive dy shifts it down, scaleFactor > 1 zooms in,
-     * and positive rotateDeg rotates the rendered photo clockwise.
+     * Attaches user-controlled framing adjustments to a pose without mutating detected eye landmarks
+     * or stripping Hermes mesh anchors used for expression/pose ranking.
      */
     static Pose adjustPose(Pose base, float dxNorm, float dyNorm, float scaleFactor, float rotateDeg) {
         if (base == null) return null;
-        float aspect = Float.isFinite(base.widthOverHeight) && base.widthOverHeight > 0 ? base.widthOverHeight : 0.75f;
-        float clampedScale = Math.max(0.5f, Math.min(2.0f, Float.isFinite(scaleFactor) ? scaleFactor : 1f));
-        float clampedDx = Math.max(-0.5f, Math.min(0.5f, Float.isFinite(dxNorm) ? dxNorm : 0f));
-        float clampedDy = Math.max(-0.5f, Math.min(0.5f, Float.isFinite(dyNorm) ? dyNorm : 0f));
-        double radians = Math.toRadians(Math.max(-45f, Math.min(45f, Float.isFinite(rotateDeg) ? rotateDeg : 0f)));
+        CropAdjust adjust = new CropAdjust(dxNorm, dyNorm, scaleFactor, rotateDeg);
+        if (adjust.isNone()) adjust = CropAdjust.NONE;
+        if (adjust.equals(base.cropAdjust())) return base;
+        return new Pose(base.leftX, base.leftY, base.rightX, base.rightY,
+                base.yaw, base.pitch, base.openness, base.sharpness,
+                base.widthOverHeight, base.anchors, adjust);
+    }
 
-        double lx = base.leftX * aspect;
-        double ly = base.leftY;
-        double rx = base.rightX * aspect;
-        double ry = base.rightY;
+    /**
+     * Computes effective rendering eye coordinates [lx, ly, rx, ry] by applying any stored CropAdjust
+     * to the pose's detected landmarks. Positive dx shifts the rendered photo right, positive dy shifts
+     * it down, scale > 1 zooms in, and positive tiltDeg rotates the rendered photo clockwise.
+     */
+    static float[] effectiveEyes(Pose pose) {
+        if (pose == null) return null;
+        CropAdjust adj = pose.cropAdjust();
+        if (adj == null || adj.isNone()) {
+            return new float[]{pose.leftX, pose.leftY, pose.rightX, pose.rightY};
+        }
+        float aspect = Float.isFinite(pose.widthOverHeight) && pose.widthOverHeight > 0
+                ? pose.widthOverHeight : 0.75f;
+        double lx = pose.leftX * aspect;
+        double ly = pose.leftY;
+        double rx = pose.rightX * aspect;
+        double ry = pose.rightY;
         double mx = (lx + rx) * 0.5;
         double my = (ly + ry) * 0.5;
         double vx = rx - lx;
         double vy = ry - ly;
         double span = Math.hypot(vx, vy);
-        if (span < 1e-5) return base;
+        if (span < 1e-5) {
+            return new float[]{pose.leftX, pose.leftY, pose.rightX, pose.rightY};
+        }
 
         // Eye-aligned orthonormal basis (u points right along eyes, w points down in output space).
         double ux = vx / span;
@@ -655,25 +715,25 @@ final class PhotoEngine {
 
         // One output-frame width corresponds to ~span / 0.31 in isotropic source coordinates.
         double frameUnit = span / 0.31;
-        double shiftX = clampedDx * frameUnit;
-        double shiftY = clampedDy * frameUnit;
+        double shiftX = adj.dx() * frameUnit;
+        double shiftY = adj.dy() * frameUnit;
         double newMx = mx - shiftX * ux - shiftY * wx;
         double newMy = my - shiftX * uy - shiftY * wy;
 
         // Zoom in -> smaller source eye span; rotate output clockwise (+rad) -> rotate source vector CCW (-rad).
+        double radians = Math.toRadians(adj.tiltDeg());
         double cos = Math.cos(radians);
         double sin = Math.sin(radians);
-        double scaledVx = vx / clampedScale;
-        double scaledVy = vy / clampedScale;
+        double scaledVx = vx / adj.scale();
+        double scaledVy = vy / adj.scale();
         double rotVx = scaledVx * cos + scaledVy * sin;
         double rotVy = -scaledVx * sin + scaledVy * cos;
 
-        float newLeftX = (float) ((newMx - rotVx * 0.5) / aspect);
-        float newLeftY = (float) (newMy - rotVy * 0.5);
-        float newRightX = (float) ((newMx + rotVx * 0.5) / aspect);
-        float newRightY = (float) (newMy + rotVy * 0.5);
-
-        return new Pose(newLeftX, newLeftY, newRightX, newRightY,
-                base.yaw, base.pitch, base.openness, base.sharpness, aspect, null);
+        return new float[]{
+                (float) ((newMx - rotVx * 0.5) / aspect),
+                (float) (newMy - rotVy * 0.5),
+                (float) ((newMx + rotVx * 0.5) / aspect),
+                (float) (newMy + rotVy * 0.5)
+        };
     }
 }

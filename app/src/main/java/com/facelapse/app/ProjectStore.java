@@ -143,6 +143,8 @@ final class ProjectStore {
     private int quarantinedOriginalsCount;
     // Durable inventory of unindexed originals that could not be moved into recovered-originals/.
     private final LinkedHashSet<String> protectedOriginals = new LinkedHashSet<>();
+    // Fails safe: if durable recovery bookkeeping ever fails or is unreadable, never delete originals.
+    private boolean originalCleanupBlocked;
 
     ProjectStore(File files) throws Exception {
         this(files, ProjectStore::renderAndWritePreview, true);
@@ -211,17 +213,23 @@ final class ProjectStore {
         if (files != null) {
             for (File file : files) file.delete();
         }
-        if (!protectedOriginals.isEmpty()) {
+        if (!protectedOriginals.isEmpty() || protectedInventoryFile.exists()) {
             protectedOriginals.clear();
-            if (protectedInventoryFile.exists()) protectedInventoryFile.delete();
-            removeUnusedFiles();
+            if (!protectedInventoryFile.exists() || protectedInventoryFile.delete()) {
+                originalCleanupBlocked = false;
+                removeUnusedFiles();
+            }
         }
         quarantinedOriginalsCount = 0;
         recoveredFromBackup = false;
     }
 
     private void loadProtectedOriginals() {
-        if (!protectedInventoryFile.isFile()) return;
+        if (!protectedInventoryFile.exists()) return;
+        if (!protectedInventoryFile.isFile()) {
+            originalCleanupBlocked = true;
+            return;
+        }
         boolean changed = false;
         try {
             JSONArray entries = new JSONArray(new String(Files.readAllBytes(protectedInventoryFile.toPath()),
@@ -244,25 +252,31 @@ final class ProjectStore {
                     protectedOriginals.add(name);
                 }
             }
-        } catch (Exception ignored) {
-            // Corrupt inventory file: ignore and leave originals untouched until next save.
+        } catch (Exception unreadable) {
+            // Corrupt or unreadable recovery inventory: block all original cleanup until resolved.
+            originalCleanupBlocked = true;
+            return;
         }
-        if (changed) saveProtectedOriginals();
+        if (changed) {
+            try {
+                saveProtectedOriginals();
+            } catch (IOException writeFailed) {
+                originalCleanupBlocked = true;
+            }
+        }
     }
 
-    private void saveProtectedOriginals() {
-        try {
-            if (protectedOriginals.isEmpty()) {
-                if (protectedInventoryFile.exists()) protectedInventoryFile.delete();
-                return;
+    private void saveProtectedOriginals() throws IOException {
+        if (protectedOriginals.isEmpty()) {
+            if (protectedInventoryFile.exists() && !protectedInventoryFile.delete()) {
+                throw new IOException("Couldn't clear recovery inventory.");
             }
-            JSONArray array = new JSONArray();
-            for (String name : protectedOriginals) array.put(name);
-            byte[] bytes = array.toString().getBytes(StandardCharsets.UTF_8);
-            writeAtomically(protectedInventoryFile, stream -> stream.write(bytes));
-        } catch (IOException ignored) {
-            // Best-effort durable inventory persistence; in-memory protection stays active.
+            return;
         }
+        JSONArray array = new JSONArray();
+        for (String name : protectedOriginals) array.put(name);
+        byte[] bytes = array.toString().getBytes(StandardCharsets.UTF_8);
+        writeAtomically(protectedInventoryFile, stream -> stream.write(bytes));
     }
 
     private boolean tryMoveToQuarantine(File file) {
@@ -348,14 +362,15 @@ final class ProjectStore {
         }
     }
 
-    private int quarantineUnreferencedOriginals(LoadedIndex loaded) {
+    private int quarantineUnreferencedOriginals(LoadedIndex loaded) throws IOException {
         LinkedHashSet<String> referenced = new LinkedHashSet<>();
         for (Frame frame : loaded.frames().values()) referenced.add(frame.id());
         if (loaded.reference() != null) referenced.add(loaded.reference().id());
         return quarantineUnreferencedOriginals(referenced, null);
     }
 
-    private int quarantineUnreferencedOriginals(Set<String> referencedIds, Set<String> restoredDigests) {
+    private int quarantineUnreferencedOriginals(Set<String> referencedIds, Set<String> restoredDigests)
+            throws IOException {
         File[] existing = originals.listFiles(File::isFile);
         if (existing == null || existing.length == 0) return 0;
         int preserved = 0;
@@ -377,12 +392,19 @@ final class ProjectStore {
                 if (protectedOriginals.remove(name)) protectedChanged = true;
                 preserved++;
             } else {
-                // Quarantine move failed: persist in durable inventory so restarts and saves never delete it.
+                // Quarantine move failed: require durable inventory persistence so restarts never lose it.
                 if (protectedOriginals.add(name)) protectedChanged = true;
                 preserved++;
             }
         }
-        if (protectedChanged) saveProtectedOriginals();
+        if (protectedChanged) {
+            try {
+                saveProtectedOriginals();
+            } catch (IOException writeFailed) {
+                originalCleanupBlocked = true;
+                throw new IOException("Couldn't record preserved originals durably during recovery.", writeFailed);
+            }
+        }
         return preserved;
     }
 
@@ -973,6 +995,44 @@ final class ProjectStore {
                 savePreview(restoredReference, restoredFramed ? restoredReference : null, created);
             }
             int clampedStart = Math.max(0, Math.min(1439, restoredDayStart));
+            // Identify and durably protect any pre-existing extra originals BEFORE overwriting timeline.json,
+            // so even if quarantine or inventory writes fail, existing originals are never lost across restart.
+            LinkedHashSet<String> restoredIds = new LinkedHashSet<>();
+            LinkedHashSet<String> restoredDigests = new LinkedHashSet<>();
+            for (Frame frame : updated.values()) {
+                restoredIds.add(frame.id());
+                restoredDigests.add(frame.digest());
+            }
+            if (restoredReference != null) {
+                restoredIds.add(restoredReference.id());
+                restoredDigests.add(restoredReference.digest());
+            }
+            List<String> newlyProtected = new ArrayList<>();
+            File[] preExisting = originals.listFiles(File::isFile);
+            if (preExisting != null) {
+                for (File file : preExisting) {
+                    String name = file.getName();
+                    if (restoredIds.contains(name) || protectedOriginals.contains(name)) continue;
+                    boolean inBackup = false;
+                    try {
+                        inBackup = restoredDigests.contains(sha256(file));
+                    } catch (Exception ignored) {
+                        // If hashing fails, err on the side of preserving the original.
+                    }
+                    if (!inBackup) newlyProtected.add(name);
+                }
+            }
+            if (!newlyProtected.isEmpty()) {
+                protectedOriginals.addAll(newlyProtected);
+                try {
+                    saveProtectedOriginals();
+                } catch (IOException writeFailed) {
+                    protectedOriginals.removeAll(newlyProtected);
+                    originalCleanupBlocked = true;
+                    throw new IOException("Couldn't record extra local originals durably before restore.", writeFailed);
+                }
+            }
+
             // Full-project restore invalidates any previous local index so .prev never references deleted files.
             writeIndex(updated, restoredReference, restoredFramed, clampedStart, restoredOrder, false);
             frames.clear();
@@ -984,18 +1044,24 @@ final class ProjectStore {
             undo = null;
             recoveredFromBackup = false;
 
-            // Preserve any pre-existing local originals that aren't in the restored backup (e.g., newer photos).
-            LinkedHashSet<String> restoredIds = new LinkedHashSet<>();
-            LinkedHashSet<String> restoredDigests = new LinkedHashSet<>();
-            for (Frame frame : updated.values()) {
-                restoredIds.add(frame.id());
-                restoredDigests.add(frame.digest());
+            // Best-effort move of durably protected extra originals into recovered-originals/.
+            int preserved = newlyProtected.size();
+            boolean movedAny = false;
+            for (String name : newlyProtected) {
+                File inPlace = new File(originals, name);
+                if (inPlace.isFile() && tryMoveToQuarantine(inPlace)) {
+                    protectedOriginals.remove(name);
+                    movedAny = true;
+                }
             }
-            if (restoredReference != null) {
-                restoredIds.add(restoredReference.id());
-                restoredDigests.add(restoredReference.digest());
+            if (movedAny) {
+                try {
+                    saveProtectedOriginals();
+                } catch (IOException ignored) {
+                    originalCleanupBlocked = true;
+                }
             }
-            quarantinedOriginalsCount = quarantineUnreferencedOriginals(restoredIds, restoredDigests);
+            quarantinedOriginalsCount = preserved;
             committed = true;
         } finally {
             // Never run orphan cleanup unless the new index committed (preserves existing originals on failed recovery).
@@ -1120,11 +1186,13 @@ final class ProjectStore {
                 // Corrupt .prev is ignored; startup won't load it anyway.
             }
         }
-        File[] rawFiles = originals.listFiles();
-        if (rawFiles != null) {
-            for (File file : rawFiles) {
-                if (!keep.containsKey(file.getName()) && !protectedOriginals.contains(file.getName())) {
-                    file.delete();
+        if (!originalCleanupBlocked) {
+            File[] rawFiles = originals.listFiles();
+            if (rawFiles != null) {
+                for (File file : rawFiles) {
+                    if (!keep.containsKey(file.getName()) && !protectedOriginals.contains(file.getName())) {
+                        file.delete();
+                    }
                 }
             }
         }
