@@ -3,6 +3,7 @@ package com.facelapse.app;
 import android.Manifest;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -10,6 +11,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -34,6 +36,7 @@ import android.widget.TextView;
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.PickVisualMediaRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.view.WindowCompat;
 
@@ -116,6 +119,25 @@ public final class MainActivity extends ComponentActivity {
                 if (uri == null) return;
                 if (snapshot == null) pendingBaseplate = uri;
                 else settingsController.loadBaseplate(uri);
+            });
+
+    private final ActivityResultLauncher<PickVisualMediaRequest> baseplatePhotoPicker =
+            registerForActivityResult(new ActivityResultContracts.PickVisualMedia(), uri -> {
+                if (uri == null) return;
+                if (snapshot == null) pendingBaseplate = uri;
+                else settingsController.loadBaseplate(uri);
+            });
+
+    private final ActivityResultLauncher<PickVisualMediaRequest> photoPicker =
+            registerForActivityResult(new ActivityResultContracts.PickMultipleVisualMedia(), uris -> {
+                if (uris == null || uris.isEmpty()) return;
+                LinkedHashSet<Uri> selectedUris = new LinkedHashSet<>();
+                for (Uri uri : uris) {
+                    if (uri != null) selectedUris.add(uri);
+                }
+                if (selectedUris.isEmpty()) return;
+                if (snapshot == null) pendingImport = List.copyOf(selectedUris);
+                else importController.scan(List.copyOf(selectedUris));
             });
 
     private final ActivityResultLauncher<String> backupExporter = registerForActivityResult(
@@ -251,14 +273,95 @@ public final class MainActivity extends ComponentActivity {
             }
         });
 
+        List<Uri> sharedImport = state == null ? consumeShareIntent(getIntent()) : List.of();
+
         // Reattach to an in-flight job if this Activity recreated across a configuration change.
         ProjectSession.ActiveJob<?> retainedJob = session.activeJob();
         if (retainedJob != null) {
             reattachActiveJob(retainedJob);
+            if (!sharedImport.isEmpty()) {
+                message("Wait for the current task to finish, then share those photos again.");
+            }
             return;
         }
 
+        if (!sharedImport.isEmpty()) {
+            pendingImport = sharedImport;
+        }
         openStoreAndResume();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        List<Uri> sharedImport = consumeShareIntent(intent);
+        if (sharedImport.isEmpty()) return;
+        if (busy || session.activeJob() != null) {
+            message("Wait for the current task to finish, then share those photos again.");
+            return;
+        }
+        if (snapshot == null) {
+            pendingImport = sharedImport;
+        } else {
+            stopPlayback();
+            importController.scan(sharedImport);
+        }
+    }
+
+    private List<Uri> consumeShareIntent(Intent intent) {
+        List<Uri> uris = extractSharedImageUris(intent);
+        if (!uris.isEmpty()) {
+            setIntent(new Intent(Intent.ACTION_MAIN));
+        }
+        return uris;
+    }
+
+    static List<Uri> extractSharedImageUris(Intent intent) {
+        if (intent == null) return List.of();
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return List.of();
+        String action = intent.getAction();
+        if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            return List.of();
+        }
+        LinkedHashSet<Uri> uris = new LinkedHashSet<>();
+        if (Intent.ACTION_SEND.equals(action)) {
+            Uri stream = getParcelableExtraCompat(intent, Intent.EXTRA_STREAM);
+            addContentUri(uris, stream);
+        } else {
+            ArrayList<Uri> streams = getParcelableArrayListExtraCompat(intent, Intent.EXTRA_STREAM);
+            if (streams != null) {
+                for (Uri stream : streams) addContentUri(uris, stream);
+            }
+        }
+        ClipData clip = intent.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                addContentUri(uris, clip.getItemAt(i).getUri());
+            }
+        }
+        return List.copyOf(uris);
+    }
+
+    private static void addContentUri(LinkedHashSet<Uri> out, Uri uri) {
+        if (uri != null && "content".equalsIgnoreCase(uri.getScheme())) {
+            out.add(uri);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Uri getParcelableExtraCompat(Intent intent, String key) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableExtra(key, Uri.class);
+        }
+        return intent.getParcelableExtra(key);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ArrayList<Uri> getParcelableArrayListExtraCompat(Intent intent, String key) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableArrayListExtra(key, Uri.class);
+        }
+        return intent.getParcelableArrayListExtra(key);
     }
 
     private void openStoreAndResume() {
@@ -429,7 +532,21 @@ public final class MainActivity extends ComponentActivity {
     }
 
     void requestCameraPermission() { cameraPermission.launch(Manifest.permission.CAMERA); }
-    void launchBaseplatePicker() { baseplatePicker.launch(new String[]{"image/*"}); }
+    void launchBaseplatePicker() {
+        new AlertDialog.Builder(this)
+                .setTitle("Import baseplate")
+                .setItems(new CharSequence[]{"Google Photos & gallery", "Files"}, (dialog, which) -> {
+                    if (which == 0) {
+                        baseplatePhotoPicker.launch(new PickVisualMediaRequest.Builder()
+                                .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly.INSTANCE)
+                                .build());
+                    } else {
+                        baseplatePicker.launch(new String[]{"image/*"});
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
     void launchBackupExport(String suggestedName) { backupExporter.launch(suggestedName); }
     void launchBackupRestore() { backupRestorer.launch(new String[]{"application/zip", "application/octet-stream", "*/*"}); }
     void launchVideoDestination(String suggestedName) { videoDestination.launch(suggestedName); }
@@ -667,7 +784,7 @@ public final class MainActivity extends ComponentActivity {
                 sidebar.addView(customization, new LinearLayout.LayoutParams(-1, 0, 1));
                 UiKit.addButton(this, sidebar, "Shoot batch", true, cameraController::startBatch, 10);
                 LinearLayout actions = UiKit.line(this);
-                UiKit.addAction(this, actions, "Import", this::pickDocuments);
+                UiKit.addAction(this, actions, "Import", this::showImportChooser);
                 UiKit.addAction(this, actions, "Edit", this::openEditor);
                 if (customization != null) {
                     UiKit.addAction(this, actions, "Adjust view", () -> setCustomizationVisible(!customizeOpen));
@@ -695,7 +812,7 @@ public final class MainActivity extends ComponentActivity {
 
         UiKit.addButton(this, root, "Shoot batch", true, cameraController::startBatch, 14);
         LinearLayout actions = UiKit.line(this);
-        UiKit.addAction(this, actions, "Import", this::pickDocuments);
+        UiKit.addAction(this, actions, "Import", this::showImportChooser);
         if (!frames.isEmpty()) UiKit.addAction(this, actions, "Edit", this::openEditor);
         if (!frames.isEmpty() && customization != null) {
             UiKit.addAction(this, actions, "Adjust view", () -> setCustomizationVisible(!customizeOpen));
@@ -1097,6 +1214,25 @@ public final class MainActivity extends ComponentActivity {
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton(existing == null ? "Move" : "Swap", (dialog, which) -> move.run()).show();
         });
+    }
+
+    private void showImportChooser() {
+        stopPlayback();
+        new AlertDialog.Builder(this)
+                .setTitle("Import photos")
+                .setItems(new CharSequence[]{"Google Photos & gallery", "Files & ZIP archives"}, (dialog, which) -> {
+                    if (which == 0) pickVisualMedia();
+                    else pickDocuments();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void pickVisualMedia() {
+        stopPlayback();
+        photoPicker.launch(new PickVisualMediaRequest.Builder()
+                .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly.INSTANCE)
+                .build());
     }
 
     private void pickDocuments() {
