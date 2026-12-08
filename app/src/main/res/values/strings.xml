@@ -1,48 +1,7 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="app_name">Facelapse</string>
-    <string name="compare_opacity">Opacity · %1$d%%</string>
-    <string name="timeline_zoom">Zoom · %1$d%%</string>
-    <plurals name="timeline_speed">
-        <item quantity="one">Speed · %1$d photo/s</item>
-        <item quantity="other">Speed · %1$d photos/s</item>
-    </plurals>
-    <string name="timeline_aspect">Aspect ratio · %1$s</string>
-    <string name="timeline_horizontal">Horizontal · %1$d%%</string>
-    <string name="timeline_vertical">Vertical · %1$d%%</string>
-    <string name="batch_shot_suggestion" tools:ignore="PluralsCandidate">%1$d taken · %2$d suggested</string>
-    <string name="frame_counter">%1$d / %2$d</string>
-    <string name="editor_frame_title">%1$s  ·  %2$d / %3$d</string>
-    <string name="compare_frame_label">%1$s · %2$s</string>
-    <string name="export_from">From  %1$s</string>
-    <string name="export_through">Through  %1$s</string>
-    <plurals name="export_summary">
-        <item quantity="one">%1$d photo · %2$.1fs at %3$d/s</item>
-        <item quantity="other">%1$d photos · %2$.1fs at %3$d/s</item>
-    </plurals>
-    <string name="export_range_empty">No photos in selected range</string>
-    <string name="export_settings_summary">%1$s · %2$s · %3$s · %4$s · %5$s</string>
-    <string name="compare_batch_photos">Compare batch photos (%1$d)</string>
-    <string name="backup_project_size">Project originals size: %1$s. Export all originals, dates, face choices, and settings to a local ZIP archive.</string>
-    <string name="cancelling">Cancelling…</string>
-    <string name="play_label">Play</string>
-    <string name="pause_label">Pause</string>
-    <string name="show_grid">Show grid</string>
-    <string name="hide_grid">Hide grid</string>
-    <string name="show_crop">Show crop</string>
-    <string name="show_faces">Show faces</string>
-    <string name="show_reference">Show reference</string>
-    <string name="hide_reference">Hide reference</string>
-    <string name="editor_hint_default">Swipe to browse. Touch and hold to reorder.</string>
-    <string name="editor_hint_checking">Checking for faces…</string>
-    <string name="editor_hint_no_face">Centered crop · No selectable face</string>
-    <string name="editor_hint_tap_face">Centered crop · Tap a face to align</string>
-    <string name="editor_hint_single_face">Face 1 is active · No alternatives</string>
-    <string name="editor_hint_multi_face">Face %1$d is active · Tap another face to switch</string>
-    <string name="review_frame_indexed">%1$s · %2$d / %3$d</string>
-    <string name="review_preview_unavailable">Preview unavailable</string>
-    <string name="choose_face_in_shot">Choose face in shot %1$d</string>
-    <string name="facelapse_icon_back_path" translatable="false">M29,13H46A5,5 0,0 1,51 18V43A5,5 0,0 1,46 48H29A5,5 0,0 1,24 43V18A5,5 0,0 1,29 13Z</string>
-    <string name="facelapse_icon_middle_path" translatable="false">M25,17H42A5,5 0,0 1,47 22V47A5,5 0,0 1,42 52H25A5,5 0,0 1,20 47V22A5,5 0,0 1,25 17Z</string>
-    <string name="facelapse_icon_front_path" translatable="false">M20,21H37A5,5 0,0 1,42 26V51A5,5 0,0 1,37 56H20A5,5 0,0 1,15 51V26A5,5 0,0 1,20 21Z</string>
-    <string name="facelapse_icon_face_path" translatable="false">M23,36h0.4m9.6,0h0.4M24,43q4,4 8,0</string>
+<resources>
+    <string name="app_name">Agelapse</string>
+    <string name="agelapse_icon_back_path" translatable="false">M29,13H46A5,5 0,0 1,51 18V43A5,5 0,0 1,46 48H29A5,5 0,0 1,24 43V18A5,5 0,0 1,29 13Z</string>
+    <string name="agelapse_icon_middle_path" translatable="false">M25,17H42A5,5 0,0 1,47 22V47A5,5 0,0 1,42 52H25A5,5 0,0 1,20 47V22A5,5 0,0 1,25 17Z</string>
+    <string name="agelapse_icon_front_path" translatable="false">M20,21H37A5,5 0,0 1,42 26V51A5,5 0,0 1,37 56H20A5,5 0,0 1,15 51V26A5,5 0,0 1,20 21Z</string>
+    <string name="agelapse_icon_face_path" translatable="false">M23,36h0.4m9.6,0h0.4M24,43q4,4 8,0</string>
 </resources>

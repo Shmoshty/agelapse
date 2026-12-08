@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <path
+        android:fillColor="#243C39"
+        android:pathData="M32,1A31,31 0,1 1,31.999 1Z" />
+    <group
+        android:translateX="-1"
+        android:translateY="-2.5"
+        android:pivotX="33"
+        android:pivotY="34.5"
+        android:scaleX="0.88"
+        android:scaleY="0.88">
+        <path
+            android:strokeColor="#B7EBD5"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeAlpha="0.46"
+            android:pathData="@string/agelapse_icon_back_path" />
+        <path
+            android:strokeColor="#B7EBD5"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeAlpha="0.8"
+            android:fillColor="#243C39"
+            android:fillAlpha="0.8"
+            android:pathData="@string/agelapse_icon_middle_path" />
+        <path
+            android:strokeColor="#B7EBD5"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:fillColor="#243C39"
+            android:pathData="@string/agelapse_icon_front_path" />
+        <path
+            android:strokeColor="#B7EBD5"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="@string/agelapse_icon_face_path" />
+    </group>
+</vector>
