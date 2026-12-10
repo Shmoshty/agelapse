@@ -182,17 +182,15 @@ private fun AgelapseRoot(viewModel: AgelapseViewModel) {
     val deleteDudsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val current = viewModel.pendingDeleteDuds.value
-        val count = current?.uris?.size ?: 0
-        if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.finishDeleteDuds(deletedCount = count)
-        } else {
-            // User declined system delete confirmation; keep fallback banner dismissible
-            current?.let { viewModel.markDeleteDudsPrompted(it.id) }
-        }
+        val current = viewModel.pendingDeleteDuds.value ?: return@rememberLauncherForActivityResult
+        viewModel.onDeleteDudsActivityResult(
+            requestId = current.id,
+            approved = result.resultCode == Activity.RESULT_OK,
+            fromAutoPrompt = true
+        )
     }
 
-    // Automatically invoke Android's native 1-tap delete dialog right after a Shoot Batch finishes!
+    // Automatically invoke Android's native 1-tap delete dialog right after a Shoot Batch or import finishes!
     LaunchedEffect(pendingDeleteDuds?.id) {
         val req = pendingDeleteDuds ?: return@LaunchedEffect
         if (req.autoPrompted || req.uris.isEmpty()) return@LaunchedEffect
@@ -204,7 +202,7 @@ private fun AgelapseRoot(viewModel: AgelapseViewModel) {
             }.onFailure { err ->
                 viewModel.finishDeleteDuds(
                     deletedCount = 0,
-                    errorMessage = "Could not delete batch duds: ${err.message ?: "permission required"}"
+                    errorMessage = "Could not delete rejected shots: ${err.message ?: "permission required"}"
                 )
             }
         }

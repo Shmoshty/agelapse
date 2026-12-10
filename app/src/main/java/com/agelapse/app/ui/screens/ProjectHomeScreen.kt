@@ -1,12 +1,16 @@
 package com.agelapse.app.ui.screens
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -86,6 +90,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -109,13 +114,16 @@ import com.agelapse.app.alignment.BatchAdvisor
 import com.agelapse.app.data.CameraRollScanner
 import com.agelapse.app.model.PhotoEntry
 import com.agelapse.app.model.Project
+import com.agelapse.app.model.ShootBatchCameraMode
 import com.agelapse.app.model.SortOrder
 import com.agelapse.app.ui.AppRoute
 import com.agelapse.app.ui.AgelapseViewModel
 import com.agelapse.app.ui.PendingDeleteDuds
+import com.agelapse.app.ui.PrivateBatchStepResult
 import com.agelapse.app.ui.components.PhotoGridThumbnail
 import com.agelapse.app.ui.theme.AmberNotice
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -142,8 +150,49 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
     var showDeleteProjectDialog by remember { mutableStateOf(false) }
     var selectedPhotoIds by remember { mutableStateOf(setOf<String>()) }
     var pendingCameraLaunchProjectId by remember { mutableStateOf<String?>(null) }
+    var pendingPrivateCapture by remember { mutableStateOf<Pair<File, String>?>(null) }
 
     val inSelectionMode = selectedPhotoIds.isNotEmpty()
+
+    val privateCameraLauncher = rememberLauncherForActivityResult(
+        contract = PrivateImageCaptureContract()
+    ) { saved ->
+        when (val step = viewModel.onPrivateCameraShotResult(saved)) {
+            is PrivateBatchStepResult.CaptureNext -> {
+                val targetProjectId = project?.id
+                if (targetProjectId != null) {
+                    pendingPrivateCapture = step.outputFile to targetProjectId
+                } else {
+                    viewModel.cancelPrivateCameraBatch()
+                }
+            }
+            is PrivateBatchStepResult.ReadyToCommit,
+            PrivateBatchStepResult.Cancelled -> Unit
+        }
+    }
+
+    LaunchedEffect(pendingPrivateCapture) {
+        val (file, fallbackProjectId) = pendingPrivateCapture ?: return@LaunchedEffect
+        pendingPrivateCapture = null
+        val launched = runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            privateCameraLauncher.launch(
+                PrivateCaptureRequest(
+                    outputUri = uri,
+                    preferFrontCamera = settings.cameraUseFront
+                )
+            )
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            viewModel.cancelPrivateCameraBatch()
+            viewModel.navigateTo(AppRoute.GuidedCamera(fallbackProjectId))
+        }
+    }
 
     fun launchNativeCameraApp(targetProjectId: String) {
         viewModel.beginExternalCameraSession(targetProjectId)
@@ -170,12 +219,12 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
     val deleteDudsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val count = pendingDeleteDuds?.uris?.size ?: 0
-        if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.finishDeleteDuds(deletedCount = count)
-        } else {
-            viewModel.finishDeleteDuds(deletedCount = 0)
-        }
+        val current = viewModel.pendingDeleteDuds.value ?: return@rememberLauncherForActivityResult
+        viewModel.onDeleteDudsActivityResult(
+            requestId = current.id,
+            approved = result.resultCode == Activity.RESULT_OK,
+            fromAutoPrompt = false
+        )
     }
 
     fun requestDeleteRejected(prompt: PendingDeleteDuds) {
@@ -184,7 +233,7 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
                 val pi = MediaStore.createDeleteRequest(context.contentResolver, prompt.uris)
                 deleteDudsLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
             }.onFailure { err ->
-                viewModel.finishDeleteDuds(0, "Could not delete batch duds: ${err.message ?: "error"}")
+                viewModel.finishDeleteDuds(0, "Could not delete rejected shots: ${err.message ?: "error"}")
             }
         } else {
             viewModel.finishDeleteDuds(0)
@@ -192,15 +241,23 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
     }
 
     fun triggerPrimaryCamera(targetProjectId: String) {
-        if (settings.useNativeCameraByDefault) {
-            if (CameraRollScanner.hasMediaReadPermission(context)) {
-                launchNativeCameraApp(targetProjectId)
-            } else {
-                pendingCameraLaunchProjectId = targetProjectId
-                mediaPermissionLauncher.launch(CameraRollScanner.mediaReadPermission())
+        when (settings.shootBatchCameraMode) {
+            ShootBatchCameraMode.NATIVE_PRIVATE -> {
+                val rec = BatchAdvisor.recommendBatchSize(settings.batchWinHistory)
+                val first = viewModel.startPrivateCameraBatch(targetProjectId, targetCount = rec)
+                pendingPrivateCapture = first.outputFile to targetProjectId
             }
-        } else {
-            viewModel.navigateTo(AppRoute.GuidedCamera(targetProjectId))
+            ShootBatchCameraMode.NATIVE_GALLERY -> {
+                if (CameraRollScanner.hasMediaReadPermission(context)) {
+                    launchNativeCameraApp(targetProjectId)
+                } else {
+                    pendingCameraLaunchProjectId = targetProjectId
+                    mediaPermissionLauncher.launch(CameraRollScanner.mediaReadPermission())
+                }
+            }
+            ShootBatchCameraMode.BUILT_IN -> {
+                viewModel.navigateTo(AppRoute.GuidedCamera(targetProjectId))
+            }
         }
     }
 
@@ -472,7 +529,8 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
                 ) {
                     pendingDeleteDuds?.let { prompt ->
                         DeleteDudsBanner(
-                            count = prompt.uris.size,
+                            count = prompt.totalPendingCount,
+                            fromImport = prompt.fromImport,
                             onDelete = { requestDeleteRejected(prompt) },
                             onDismiss = { viewModel.finishDeleteDuds(0) }
                         )
@@ -598,7 +656,7 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
                             val rec = BatchAdvisor.recommendBatchSize(settings.batchWinHistory)
                             Text("Shoot Batch ($rec)")
                         }
-                        if (settings.useNativeCameraByDefault) {
+                        if (settings.shootBatchCameraMode != ShootBatchCameraMode.BUILT_IN) {
                             IconButton(
                                 onClick = {
                                     viewModel.navigateTo(AppRoute.GuidedCamera(currentProject.id))
@@ -1222,9 +1280,11 @@ private fun ProjectNameDialog(
 @Composable
 private fun DeleteDudsBanner(
     count: Int,
+    fromImport: Boolean,
     onDelete: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val sourceWord = if (fromImport) "imported" else "batch"
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -1247,7 +1307,7 @@ private fun DeleteDudsBanner(
                 modifier = Modifier.size(20.dp)
             )
             Text(
-                text = "Delete $count rejected batch ${if (count == 1) "shot" else "shots"}?",
+                text = "Delete $count rejected $sourceWord ${if (count == 1) "shot" else "shots"} from device?",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.weight(1f)
@@ -1266,5 +1326,29 @@ private fun DeleteDudsBanner(
                 Icon(Icons.Outlined.Close, contentDescription = "Keep photos", modifier = Modifier.size(16.dp))
             }
         }
+    }
+}
+
+private data class PrivateCaptureRequest(
+    val outputUri: Uri,
+    val preferFrontCamera: Boolean
+)
+
+private class PrivateImageCaptureContract : ActivityResultContract<PrivateCaptureRequest, Boolean>() {
+    override fun createIntent(context: Context, input: PrivateCaptureRequest): Intent {
+        return Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            putExtra(MediaStore.EXTRA_OUTPUT, input.outputUri)
+            clipData = ClipData.newRawUri("", input.outputUri)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (input.preferFrontCamera) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+            }
+        }
+    }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Boolean {
+        return resultCode == Activity.RESULT_OK
     }
 }

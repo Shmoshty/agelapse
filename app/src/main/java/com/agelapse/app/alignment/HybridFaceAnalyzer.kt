@@ -10,6 +10,7 @@ import android.graphics.RectF
 import com.agelapse.app.model.DetectedFace
 import com.agelapse.app.model.FaceAlignment
 import com.agelapse.app.model.FaceBox
+import com.agelapse.app.model.FaceMetrics
 import com.agelapse.app.model.LightingStats
 import com.agelapse.app.model.Point2F
 import com.agelapse.app.model.Point3F
@@ -187,6 +188,11 @@ class HybridFaceAnalyzer {
                 val lighting = sampleFaceLighting(bitmap, alignment)
                 val descriptor = extractFaceDescriptor(bitmap, alignment, box)
                 val sharpness = measureFaceSharpness(bitmap, alignment)
+                val metrics = extractFaceMetrics(
+                    alignment = alignment,
+                    meshPoints = stage2.meshPoints,
+                    faceSharpness = sharpness
+                )
                 results.add(
                     DetectedFace(
                         index = idx,
@@ -198,7 +204,8 @@ class HybridFaceAnalyzer {
                         rightEyeOpenProb = rightOpen,
                         smilingProb = smiling,
                         sharpnessScore = sharpness,
-                        rawAlignment = alignment
+                        rawAlignment = alignment,
+                        metrics = metrics
                     )
                 )
             }
@@ -225,13 +232,21 @@ class HybridFaceAnalyzer {
                 right = b.right.toFloat().coerceIn(0f, bitmap.width.toFloat()),
                 bottom = b.bottom.toFloat().coerceIn(0f, bitmap.height.toFloat())
             )
+            val sharpness = measureFaceSharpness(bitmap, alignment)
+            val metrics = extractFaceMetrics(
+                alignment = alignment,
+                meshPoints = pts,
+                faceSharpness = sharpness
+            )
             DetectedFace(
                 index = idx,
                 box = box,
                 alignment = alignment,
                 lighting = sampleFaceLighting(bitmap, alignment),
                 descriptor = extractFaceDescriptor(bitmap, alignment, box),
-                rawAlignment = alignment
+                sharpnessScore = sharpness,
+                rawAlignment = alignment,
+                metrics = metrics
             )
         }
     }
@@ -245,6 +260,7 @@ class HybridFaceAnalyzer {
 
     private data class IsolatedStage2Result(
         val alignment: FaceAlignment?,
+        val meshPoints: List<Point3F>?,
         val yawDeg: Float,
         val pitchDeg: Float,
         val leftEyeOpenProb: Float,
@@ -450,6 +466,7 @@ class HybridFaceAnalyzer {
                             if (candidate != null && isAlignmentConsistentWithBox(candidate, box)) {
                                 return IsolatedStage2Result(
                                     alignment = candidate,
+                                    meshPoints = mapped3D,
                                     yawDeg = yaw,
                                     pitchDeg = pitch,
                                     leftEyeOpenProb = leftOpen,
@@ -468,6 +485,7 @@ class HybridFaceAnalyzer {
         val fallback = isolatedFallbackAlignment ?: buildStage1FallbackAlignment(fallbackFace, yaw, pitch)
         return IsolatedStage2Result(
             alignment = fallback,
+            meshPoints = null,
             yawDeg = yaw,
             pitchDeg = pitch,
             leftEyeOpenProb = leftOpen,
@@ -574,51 +592,12 @@ class HybridFaceAnalyzer {
     }
 
     /**
-     * Samples average luminance and RGB inside the aligned central face region (cheeks + forehead)
-     * so the compositor can gently normalize exposure & white balance across days.
+     * Samples robust skin-region luminance, RGB chromaticity, and contrast spread from the
+     * aligned forehead, cheek, and upper nasal bridge zones (excluding eyes, brows, mouth,
+     * and out-of-bounds pixels).
      */
-    fun sampleFaceLighting(bitmap: Bitmap, alignment: FaceAlignment): LightingStats {
-        val sampleSize = 32
-        val patch = renderAlignedFacePatch(bitmap, alignment, sampleSize, 0.36f)
-        try {
-            val pixels = IntArray(sampleSize * sampleSize)
-            patch.getPixels(pixels, 0, sampleSize, 0, 0, sampleSize, sampleSize)
-
-            var rSum = 0.0
-            var gSum = 0.0
-            var bSum = 0.0
-            var lSum = 0.0
-            var count = 0
-
-            // Sample central oval (x: 25%..75%, y: 20%..80%) to measure skin/face illumination
-            for (y in (sampleSize / 5) until (sampleSize * 4 / 5)) {
-                for (x in (sampleSize / 4) until (sampleSize * 3 / 4)) {
-                    val c = pixels[y * sampleSize + x]
-                    val r = Color.red(c) / 255.0
-                    val g = Color.green(c) / 255.0
-                    val b = Color.blue(c) / 255.0
-                    val luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                    // Skip clipped pure black/white outliers
-                    if (luma in 0.04..0.96) {
-                        rSum += r
-                        gSum += g
-                        bSum += b
-                        lSum += luma
-                        count++
-                    }
-                }
-            }
-            if (count < 16) return LightingStats()
-            return LightingStats(
-                meanLuma = (lSum / count).toFloat(),
-                meanR = (rSum / count).toFloat(),
-                meanG = (gSum / count).toFloat(),
-                meanB = (bSum / count).toFloat()
-            )
-        } finally {
-            patch.recycle()
-        }
-    }
+    fun sampleFaceLighting(bitmap: Bitmap, alignment: FaceAlignment): LightingStats =
+        sampleFaceLightingFromBitmap(bitmap, alignment)
 
     /**
      * Computes a compact 56-dim L2-normalized appearance + structural descriptor of the aligned face
@@ -712,12 +691,34 @@ class HybridFaceAnalyzer {
     }
 
     /**
-     * Measures focus sharpness inside the aligned face patch via normalized Laplacian variance.
-     * Helps batch ranking discard blurry selfies automatically.
+     * Extracts pure rigid bony face-structure metrics (eye corners, eye sockets, nose, cheekbones,
+     * 3D rigid pose, dead-blink EAR, and contrast-normalized inner-face focus).
+     */
+    private fun extractFaceMetrics(
+        alignment: FaceAlignment,
+        meshPoints: List<Point3F>?,
+        faceSharpness: Float
+    ): FaceMetrics {
+        if (meshPoints == null || meshPoints.size < 468) {
+            return FaceMetrics(
+                has3DMesh = false,
+                faceSharpness = faceSharpness
+            )
+        }
+        return FaceMetricsExtractor.extractFromMesh468(
+            meshPoints = meshPoints,
+            alignment = alignment,
+            faceSharpness = faceSharpness
+        )
+    }
+
+    /**
+     * Measures contrast-normalized, lighting-invariant optical focus sharpness strictly inside
+     * the inner face oval (eyes, brows, nose bridge; zero background/hair/body pixels).
      */
     private fun measureFaceSharpness(bitmap: Bitmap, alignment: FaceAlignment): Float {
-        val size = 64
-        val patch = renderAlignedFacePatch(bitmap, alignment, size, 0.36f)
+        val size = FaceMetricsExtractor.SHARPNESS_PATCH_SIZE
+        val patch = renderAlignedFacePatch(bitmap, alignment, size, FaceMetricsExtractor.SHARPNESS_EYE_FRACTION)
         try {
             val pixels = IntArray(size * size)
             patch.getPixels(pixels, 0, size, 0, 0, size, size)
@@ -725,23 +726,12 @@ class HybridFaceAnalyzer {
                 val c = pixels[i]
                 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
             }
-            var sum = 0.0
-            var sumSq = 0.0
-            var count = 0
-            for (y in 8 until size - 8) {
-                for (x in 8 until size - 8) {
-                    val idx = y * size + x
-                    val lap = (4f * luma[idx] - luma[idx - 1] - luma[idx + 1] - luma[idx - size] - luma[idx + size]).toDouble()
-                    sum += lap
-                    sumSq += lap * lap
-                    count++
-                }
-            }
-            if (count <= 0) return 0.7f
-            val mean = sum / count
-            val variance = (sumSq / count - mean * mean).coerceAtLeast(0.0)
-            // Soft-saturate typical face sharpness variance (50..900) into 0.1..1.0
-            return (variance / (variance + 260.0)).toFloat().coerceIn(0.05f, 1f)
+            return FaceMetricsExtractor.computeInnerFaceSharpnessFromGray(
+                gray = luma,
+                size = size,
+                eyeFraction = FaceMetricsExtractor.SHARPNESS_EYE_FRACTION,
+                eyeYFraction = FaceMetricsExtractor.SHARPNESS_EYE_Y
+            )
         } finally {
             patch.recycle()
         }
@@ -752,35 +742,181 @@ class HybridFaceAnalyzer {
         alignment: FaceAlignment,
         size: Int,
         eyeFraction: Float
-    ): Bitmap {
-        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val params = ProcrustesAligner.computeRenderTransform(
-            alignment = alignment,
-            outputWidth = size,
-            outputHeight = size,
-            faceSizeFraction = eyeFraction,
-            eyeVerticalAnchor = 0.42f,
-            srcWidth = src.width,
-            srcHeight = src.height,
-            autoFillFrame = false
-        )
-        val m = Matrix().apply {
-            postTranslate(-params.pivotSrcX, -params.pivotSrcY)
-            postRotate(params.rotationDeg)
-            postScale(params.scale, params.scale)
-            postTranslate(params.targetX, params.targetY)
-        }
-        val canvas = Canvas(out)
-        canvas.drawColor(Color.rgb(128, 128, 128))
-        canvas.drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG))
-        return out
-    }
+    ): Bitmap = renderAlignedFacePatchBitmap(src, alignment, size, eyeFraction, fillTransparent = false)
 
     fun close() {
         runCatching { faceDetector.close() }
     }
 
     companion object {
+        internal const val LIGHTING_PATCH_SIZE = 48
+        internal const val LIGHTING_EYE_FRACTION = 0.36f
+        internal const val LIGHTING_EYE_Y = 0.42f
+
+        internal fun renderAlignedFacePatchBitmap(
+            src: Bitmap,
+            alignment: FaceAlignment,
+            size: Int,
+            eyeFraction: Float,
+            fillTransparent: Boolean
+        ): Bitmap {
+            val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val params = ProcrustesAligner.computeRenderTransform(
+                alignment = alignment,
+                outputWidth = size,
+                outputHeight = size,
+                faceSizeFraction = eyeFraction,
+                eyeVerticalAnchor = LIGHTING_EYE_Y,
+                srcWidth = src.width,
+                srcHeight = src.height,
+                autoFillFrame = false
+            )
+            val m = Matrix().apply {
+                postTranslate(-params.pivotSrcX, -params.pivotSrcY)
+                postRotate(params.rotationDeg)
+                postScale(params.scale, params.scale)
+                postTranslate(params.targetX, params.targetY)
+            }
+            val canvas = Canvas(out)
+            if (fillTransparent) {
+                canvas.drawColor(Color.TRANSPARENT)
+            } else {
+                canvas.drawColor(Color.rgb(128, 128, 128))
+            }
+            canvas.drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG))
+            return out
+        }
+
+        fun sampleFaceLightingFromBitmap(bitmap: Bitmap, alignment: FaceAlignment): LightingStats {
+            val size = LIGHTING_PATCH_SIZE
+            val patch = renderAlignedFacePatchBitmap(
+                src = bitmap,
+                alignment = alignment,
+                size = size,
+                eyeFraction = LIGHTING_EYE_FRACTION,
+                fillTransparent = true
+            )
+            return try {
+                val pixels = IntArray(size * size)
+                patch.getPixels(pixels, 0, size, 0, 0, size, size)
+                sampleFaceLightingFromPixels(
+                    pixels = pixels,
+                    size = size,
+                    eyeFraction = LIGHTING_EYE_FRACTION,
+                    eyeYFraction = LIGHTING_EYE_Y
+                )
+            } finally {
+                patch.recycle()
+            }
+        }
+
+        internal fun isSkinSamplePoint(dx: Float, dy: Float): Boolean {
+            // Forehead ellipse (above eyebrows, below hairline)
+            val fhX = dx / 0.56f
+            val fhY = (dy + 0.43f) / 0.22f
+            if (fhX * fhX + fhY * fhY <= 1f) return true
+
+            // Left cheek ellipse (below left eye, above mouth)
+            val lcX = (dx + 0.46f) / 0.26f
+            val lcY = (dy - 0.44f) / 0.24f
+            if (lcX * lcX + lcY * lcY <= 1f) return true
+
+            // Right cheek ellipse (below right eye, above mouth)
+            val rcX = (dx - 0.46f) / 0.26f
+            val rcY = (dy - 0.44f) / 0.24f
+            if (rcX * rcX + rcY * rcY <= 1f) return true
+
+            // Upper nasal bridge between eyes and nose tip
+            val nbX = dx / 0.18f
+            val nbY = (dy - 0.26f) / 0.22f
+            return nbX * nbX + nbY * nbY <= 1f
+        }
+
+        internal fun sampleFaceLightingFromPixels(
+            pixels: IntArray,
+            size: Int,
+            eyeFraction: Float = LIGHTING_EYE_FRACTION,
+            eyeYFraction: Float = LIGHTING_EYE_Y
+        ): LightingStats {
+            if (size <= 0 || pixels.size < size * size || eyeFraction <= 0.01f) {
+                return LightingStats()
+            }
+            val maxSamples = size * size
+            val lumas = FloatArray(maxSamples)
+            val rs = FloatArray(maxSamples)
+            val gs = FloatArray(maxSamples)
+            val bs = FloatArray(maxSamples)
+            var count = 0
+
+            for (y in 0 until size) {
+                val v = (y + 0.5f) / size
+                val dy = (v - eyeYFraction) / eyeFraction
+                val rowOff = y * size
+                for (x in 0 until size) {
+                    val u = (x + 0.5f) / size
+                    val dx = (u - 0.5f) / eyeFraction
+                    if (!isSkinSamplePoint(dx, dy)) continue
+
+                    val c = pixels[rowOff + x]
+                    val alpha = (c ushr 24) and 0xFF
+                    if (alpha < 250) continue
+
+                    val r = ((c ushr 16) and 0xFF) / 255f
+                    val g = ((c ushr 8) and 0xFF) / 255f
+                    val b = (c and 0xFF) / 255f
+                    val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                    if (luma in 0.02f..0.98f) {
+                        lumas[count] = luma
+                        rs[count] = r
+                        gs[count] = g
+                        bs[count] = b
+                        count++
+                    }
+                }
+            }
+            if (count < 16) return LightingStats()
+
+            val order = Array(count) { it }
+            order.sortWith { a, b -> lumas[a].compareTo(lumas[b]) }
+
+            // Interquartile (p25..p75) mean rejects glare hotspots and dark shadow/brow outliers
+            // while keeping R, G, B and luma strictly self-consistent.
+            val lo = count / 4
+            val hi = max(lo + 1, (count * 3 + 3) / 4)
+            var lSum = 0.0
+            var rSum = 0.0
+            var gSum = 0.0
+            var bSum = 0.0
+            for (k in lo until hi) {
+                val idx = order[k]
+                lSum += lumas[idx]
+                rSum += rs[idx]
+                gSum += gs[idx]
+                bSum += bs[idx]
+            }
+            val iqCount = (hi - lo).coerceAtLeast(1)
+
+            fun lumaPercentile(p: Float): Float {
+                val pos = p.coerceIn(0f, 1f) * (count - 1)
+                val i0 = pos.toInt().coerceIn(0, count - 1)
+                val i1 = (i0 + 1).coerceAtMost(count - 1)
+                val frac = pos - i0
+                val v0 = lumas[order[i0]]
+                val v1 = lumas[order[i1]]
+                return v0 + frac * (v1 - v0)
+            }
+
+            val spread = (lumaPercentile(0.85f) - lumaPercentile(0.15f)).coerceAtLeast(0f)
+            return LightingStats(
+                meanLuma = (lSum / iqCount).toFloat(),
+                meanR = (rSum / iqCount).toFloat(),
+                meanG = (gSum / iqCount).toFloat(),
+                meanB = (bSum / iqCount).toFloat(),
+                lumaSpread = spread,
+                sampledV2 = true
+            )
+        }
+
         internal fun boxIoU(a: FaceBox, b: FaceBox): Float {
             val interW = (min(a.right, b.right) - max(a.left, b.left)).coerceAtLeast(0f)
             val interH = (min(a.bottom, b.bottom) - max(a.top, b.top)).coerceAtLeast(0f)

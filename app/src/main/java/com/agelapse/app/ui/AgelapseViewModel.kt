@@ -7,17 +7,21 @@ import androidx.lifecycle.viewModelScope
 import com.agelapse.app.AgelapseApp
 import com.agelapse.app.data.AgelapseRepository
 import com.agelapse.app.data.CameraRollScanner
+import com.agelapse.app.data.MediaDeleteResolver
 import com.agelapse.app.model.AppSettings
+import com.agelapse.app.model.BatchCandidateGroup
 import com.agelapse.app.model.CameraAspectRatio
 import com.agelapse.app.model.CameraFlashMode
 import com.agelapse.app.model.ExportedVideo
 import com.agelapse.app.model.FaceAlignment
 import com.agelapse.app.model.Project
 import com.agelapse.app.model.RenderConfig
+import com.agelapse.app.model.ShootBatchCameraMode
 import com.agelapse.app.model.SortOrder
 import com.agelapse.app.model.ThemeMode
 import com.agelapse.app.reminders.ReminderScheduler
 import com.agelapse.app.render.VideoExporter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +34,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -72,8 +77,14 @@ data class PendingDeleteDuds(
     val id: Long,
     val projectId: String,
     val uris: List<Uri>,
-    val autoPrompted: Boolean = false
-)
+    val remainingUris: List<Uri> = emptyList(),
+    val totalDeletedSoFar: Int = 0,
+    val skippedUnresolvableCount: Int = 0,
+    val autoPrompted: Boolean = false,
+    val fromImport: Boolean = false
+) {
+    val totalPendingCount: Int get() = uris.size + remainingUris.size
+}
 
 private data class ExternalCameraSession(
     val projectId: String,
@@ -135,8 +146,33 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
 
     private var pendingCameraSession: ExternalCameraSession? = null
 
+    private val privateCameraBatch = PrivateCameraBatchController(getApplication<Application>().cacheDir)
+
+    fun startPrivateCameraBatch(projectId: String, targetCount: Int): PrivateBatchStepResult.CaptureNext {
+        return privateCameraBatch.start(projectId, targetCount)
+    }
+
+    fun onPrivateCameraShotResult(saved: Boolean): PrivateBatchStepResult {
+        val step = privateCameraBatch.onShotResult(saved)
+        if (step is PrivateBatchStepResult.ReadyToCommit) {
+            commitCameraBatch(step.projectId, step.files) {
+                runCatching { step.batchDir.deleteRecursively() }
+            }
+        }
+        return step
+    }
+
+    fun cancelPrivateCameraBatch() {
+        privateCameraBatch.cancelAndCleanup()
+    }
+
     private val _pendingDeleteDuds = MutableStateFlow<PendingDeleteDuds?>(null)
     val pendingDeleteDuds: StateFlow<PendingDeleteDuds?> = _pendingDeleteDuds.asStateFlow()
+
+    private val _batchCandidateGroups = MutableStateFlow<Map<String, BatchCandidateGroup>>(emptyMap())
+    val batchCandidateGroups: StateFlow<Map<String, BatchCandidateGroup>> = _batchCandidateGroups.asStateFlow()
+
+    private var deferredBatchDelete: DeferredBatchDelete? = null
 
     fun beginExternalCameraSession(projectId: String) {
         val ctx = getApplication<Application>()
@@ -204,9 +240,13 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
             }
             _importBanner.value = null
 
+            val closeCount = result.candidateGroup?.candidates?.size ?: 0
             if (result.winner != null) {
                 val msg = if (result.totalShots > 1) {
-                    "Saved shot ${result.winningShotNumber} of ${result.totalShots} (${result.matchScorePercent}% match)"
+                    buildString {
+                        append("Saved shot ${result.winningShotNumber} of ${result.totalShots} (${result.matchScorePercent}% match)")
+                        if (closeCount > 1) append(" · $closeCount close")
+                    }
                 } else if (result.winner.activeAlignment != null) {
                     "Photo added from camera (${result.matchScorePercent}% match)"
                 } else {
@@ -216,22 +256,142 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
             }
 
             val winnerId = result.winner?.id
-            if (winnerId != null && settings.value.previewAddedPhotos) {
-                val updatedProject = repository.projects.value.find { it.id == session.projectId }
-                val bpId = updatedProject?.activeBaseplate?.id
-                if (bpId != null && bpId != winnerId) {
-                    navigateTo(AppRoute.PhotoPreview(session.projectId, listOf(winnerId)))
+            val updatedProject = repository.projects.value.find { it.id == session.projectId }
+            val bpId = updatedProject?.activeBaseplate?.id
+            val willOpenPreview = winnerId != null && settings.value.previewAddedPhotos && bpId != null && bpId != winnerId
+
+            val group = result.candidateGroup
+            if (willOpenPreview && winnerId != null) {
+                if (group != null && group.candidates.size > 1) {
+                    val groupsMap = mapOf(winnerId to group)
+                    replaceBatchCandidateGroups(groupsMap)
+                    deferredBatchDelete = if (result.rejectedSourceUris.isNotEmpty() && settings.value.offerTrashRejectedShots) {
+                        DeferredBatchDelete(
+                            projectId = session.projectId,
+                            previewPhotoIds = setOf(winnerId),
+                            fixedRejectedSourceUris = BatchDeletePlanner.extractFixedRejectedUris(
+                                result.rejectedSourceUris,
+                                groupsMap
+                            ),
+                            deferredGroupPhotoIds = setOf(winnerId),
+                            fromImport = false
+                        )
+                    } else null
+                } else {
+                    deferredBatchDelete = null
+                    repository.cleanupBatchStagingDir(group?.stagingDirPath)
                 }
+                navigateTo(AppRoute.PhotoPreview(session.projectId, listOf(winnerId)))
+            } else {
+                deferredBatchDelete = null
+                repository.cleanupBatchStagingDir(group?.stagingDirPath)
             }
 
-            if (result.rejectedSourceUris.isNotEmpty() && settings.value.offerTrashRejectedShots) {
-                _pendingDeleteDuds.value = PendingDeleteDuds(
-                    id = idCounter.getAndIncrement(),
+            if (deferredBatchDelete == null &&
+                result.rejectedSourceUris.isNotEmpty() &&
+                settings.value.offerTrashRejectedShots
+            ) {
+                queueDeleteDuds(
                     projectId = session.projectId,
-                    uris = result.rejectedSourceUris.map { Uri.parse(it) },
-                    autoPrompted = false
+                    rejectedSourceUris = result.rejectedSourceUris,
+                    fromImport = false
                 )
             }
+        }
+    }
+
+    private fun replaceBatchCandidateGroups(next: Map<String, BatchCandidateGroup>) {
+        val prev = _batchCandidateGroups.value
+        for (old in prev.values) {
+            if (next.values.none { it.stagingDirPath == old.stagingDirPath }) {
+                repository.cleanupBatchStagingDir(old.stagingDirPath)
+            }
+        }
+        _batchCandidateGroups.value = next
+    }
+
+    fun selectBatchCandidate(savedPhotoId: String, rankIndex: Int) {
+        val group = _batchCandidateGroups.value[savedPhotoId] ?: return
+        val chosen = group.candidates.getOrNull(rankIndex) ?: return
+        if (rankIndex == group.selectedRankIndex) return
+        viewModelScope.launch {
+            val swapped = repository.swapBatchCandidate(group.projectId, savedPhotoId, chosen)
+            if (swapped != null) {
+                _batchCandidateGroups.value = _batchCandidateGroups.value + (
+                    savedPhotoId to group.copy(selectedRankIndex = rankIndex)
+                    )
+                showToast(
+                    "Using #${chosen.rank} (${chosen.scorePercent}% match · Shot ${chosen.originalShotNumber})",
+                    durationMs = 2400L
+                )
+            }
+        }
+    }
+
+    fun finalizeBatchPreview(photoIds: List<String>) {
+        if (photoIds.isEmpty()) return
+        val photoIdSet = photoIds.toSet()
+        val current = _batchCandidateGroups.value
+        val toFinish = photoIds.mapNotNull { id -> current[id]?.let { id to it } }.toMap()
+        if (toFinish.isNotEmpty()) {
+            _batchCandidateGroups.value = current - photoIdSet
+        }
+
+        val deferred = deferredBatchDelete
+        if (deferred != null && deferred.previewPhotoIds.any { it in photoIdSet }) {
+            deferredBatchDelete = null
+            if (settings.value.offerTrashRejectedShots) {
+                val finalRejected = BatchDeletePlanner.resolveFinalRejectedUris(deferred, toFinish)
+                if (finalRejected.isNotEmpty()) {
+                    queueDeleteDuds(
+                        projectId = deferred.projectId,
+                        rejectedSourceUris = finalRejected,
+                        fromImport = deferred.fromImport
+                    )
+                }
+            }
+        }
+
+        for (group in toFinish.values) {
+            repository.cleanupBatchStagingDir(group.stagingDirPath)
+        }
+    }
+
+    private fun queueDeleteDuds(
+        projectId: String,
+        rejectedSourceUris: List<String>,
+        fromImport: Boolean
+    ) {
+        if (rejectedSourceUris.isEmpty() || !settings.value.offerTrashRejectedShots) return
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val resolved = withContext(Dispatchers.IO) {
+                MediaDeleteResolver.resolveLocalMediaStoreUris(ctx, rejectedSourceUris)
+            }
+            if (resolved.localMediaUris.isEmpty()) {
+                val msg = BatchDeletePlanner.formatDeleteResultMessage(
+                    deletedFromDevice = 0,
+                    skippedUnresolvable = resolved.skippedCount,
+                    fromImport = fromImport
+                )
+                if (!msg.isNullOrBlank()) {
+                    showToast(msg, durationMs = 4500L)
+                }
+                return@launch
+            }
+            val chunks = MediaDeleteResolver.chunkForDeletePrompt(resolved.localMediaUris)
+            val firstChunk = chunks.first()
+            val remaining = chunks.drop(1).flatten()
+            _pendingDeleteDuds.value = PendingDeleteDuds(
+                id = idCounter.getAndIncrement(),
+                projectId = projectId,
+                uris = firstChunk,
+                remainingUris = remaining,
+                totalDeletedSoFar = 0,
+                skippedUnresolvableCount = resolved.skippedCount,
+                autoPrompted = false,
+                fromImport = fromImport
+            )
         }
     }
 
@@ -242,14 +402,74 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun onDeleteDudsActivityResult(requestId: Long, approved: Boolean, fromAutoPrompt: Boolean) {
+        val current = _pendingDeleteDuds.value ?: return
+        if (current.id != requestId) return
+
+        if (!approved) {
+            if (fromAutoPrompt) {
+                markDeleteDudsPrompted(requestId)
+            } else {
+                finishDeleteDuds(deletedCount = 0)
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val stillPresent = withContext(Dispatchers.IO) {
+                MediaDeleteResolver.countExistingMediaUris(ctx, current.uris)
+            }
+            val deletedInChunk = (current.uris.size - stillPresent).coerceAtLeast(0)
+            val totalDeleted = current.totalDeletedSoFar + deletedInChunk
+
+            if (current.remainingUris.isNotEmpty()) {
+                val nextChunk = current.remainingUris.take(MediaDeleteResolver.MAX_URIS_PER_DELETE_REQUEST)
+                val nextRemaining = current.remainingUris.drop(nextChunk.size)
+                _pendingDeleteDuds.value = PendingDeleteDuds(
+                    id = idCounter.getAndIncrement(),
+                    projectId = current.projectId,
+                    uris = nextChunk,
+                    remainingUris = nextRemaining,
+                    totalDeletedSoFar = totalDeleted,
+                    skippedUnresolvableCount = current.skippedUnresolvableCount,
+                    autoPrompted = false,
+                    fromImport = current.fromImport
+                )
+            } else {
+                _pendingDeleteDuds.value = null
+                val msg = BatchDeletePlanner.formatDeleteResultMessage(
+                    deletedFromDevice = totalDeleted,
+                    skippedUnresolvable = current.skippedUnresolvableCount,
+                    fromImport = current.fromImport
+                ) ?: if (stillPresent > 0) {
+                    "Could not delete rejected shots from device storage"
+                } else null
+                if (!msg.isNullOrBlank()) {
+                    showToast(
+                        msg,
+                        durationMs = if (current.skippedUnresolvableCount > 0 || stillPresent > 0) 4500L else 3000L
+                    )
+                }
+            }
+        }
+    }
+
     fun finishDeleteDuds(deletedCount: Int = 0, errorMessage: String? = null) {
+        val prev = _pendingDeleteDuds.value
         _pendingDeleteDuds.value = null
         when {
             !errorMessage.isNullOrBlank() -> showToast(errorMessage, durationMs = 4000L)
-            deletedCount > 0 -> showToast(
-                "Deleted $deletedCount rejected batch ${if (deletedCount == 1) "shot" else "shots"}",
-                durationMs = 3000L
-            )
+            deletedCount > 0 -> {
+                val msg = BatchDeletePlanner.formatDeleteResultMessage(
+                    deletedFromDevice = deletedCount,
+                    skippedUnresolvable = prev?.skippedUnresolvableCount ?: 0,
+                    fromImport = prev?.fromImport ?: false
+                )
+                if (!msg.isNullOrBlank()) {
+                    showToast(msg, durationMs = 3000L)
+                }
+            }
         }
     }
 
@@ -450,13 +670,51 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
             }
             showToast(msg, durationMs = 4500L)
             // Open ignorable Photo Preview Mode comparing each added photo against the Baseplate
-            if (settings.value.previewAddedPhotos && summary.addedPhotoIds.isNotEmpty()) {
-                val updatedProject = repository.projects.value.find { it.id == projectId }
-                val bpId = updatedProject?.activeBaseplate?.id
-                val previewIds = summary.addedPhotoIds.filter { it != bpId }
-                if (bpId != null && previewIds.isNotEmpty()) {
-                    navigateTo(AppRoute.PhotoPreview(projectId, previewIds))
+            val updatedProject = repository.projects.value.find { it.id == projectId }
+            val bpId = updatedProject?.activeBaseplate?.id
+            val previewIds = summary.addedPhotoIds.filter { it != bpId }
+            val willOpenPreview = settings.value.previewAddedPhotos && bpId != null && previewIds.isNotEmpty()
+            val relevantGroups = if (willOpenPreview) {
+                summary.candidateGroups
+                    .filter { it.savedPhotoId in previewIds && it.candidates.size > 1 }
+                    .associateBy { it.savedPhotoId }
+            } else emptyMap()
+
+            if (willOpenPreview) {
+                val unusedGroups = summary.candidateGroups.filter { it.savedPhotoId !in relevantGroups }
+                unusedGroups.forEach { repository.cleanupBatchStagingDir(it.stagingDirPath) }
+                if (relevantGroups.isNotEmpty()) {
+                    replaceBatchCandidateGroups(relevantGroups)
+                    deferredBatchDelete = if (summary.rejectedSourceUris.isNotEmpty() && settings.value.offerTrashRejectedShots) {
+                        DeferredBatchDelete(
+                            projectId = projectId,
+                            previewPhotoIds = previewIds.toSet(),
+                            fixedRejectedSourceUris = BatchDeletePlanner.extractFixedRejectedUris(
+                                summary.rejectedSourceUris,
+                                relevantGroups
+                            ),
+                            deferredGroupPhotoIds = relevantGroups.keys,
+                            fromImport = true
+                        )
+                    } else null
+                } else {
+                    deferredBatchDelete = null
                 }
+                navigateTo(AppRoute.PhotoPreview(projectId, previewIds))
+            } else {
+                deferredBatchDelete = null
+                summary.candidateGroups.forEach { repository.cleanupBatchStagingDir(it.stagingDirPath) }
+            }
+
+            if (deferredBatchDelete == null &&
+                summary.rejectedSourceUris.isNotEmpty() &&
+                settings.value.offerTrashRejectedShots
+            ) {
+                queueDeleteDuds(
+                    projectId = projectId,
+                    rejectedSourceUris = summary.rejectedSourceUris,
+                    fromImport = true
+                )
             }
         }
     }
@@ -475,9 +733,13 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             _importBanner.value = null
+            val closeCount = result.candidateGroup?.candidates?.size ?: 0
             if (result.winner != null) {
                 val msg = if (result.totalShots > 1) {
-                    "Saved shot ${result.winningShotNumber} of ${result.totalShots} (${result.matchScorePercent}% match) · ${result.discardedCount} deleted"
+                    buildString {
+                        append("Saved shot ${result.winningShotNumber} of ${result.totalShots} (${result.matchScorePercent}% match)")
+                        if (closeCount > 1) append(" · $closeCount close")
+                    }
                 } else if (result.winner.activeAlignment != null) {
                     "Photo captured and aligned (${result.matchScorePercent}% match)"
                 } else {
@@ -487,12 +749,18 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
             }
             onComplete()
             val winnerId = result.winner?.id
-            if (winnerId != null && settings.value.previewAddedPhotos) {
-                val updatedProject = repository.projects.value.find { it.id == projectId }
-                val bpId = updatedProject?.activeBaseplate?.id
-                if (bpId != null && bpId != winnerId) {
-                    navigateTo(AppRoute.PhotoPreview(projectId, listOf(winnerId)))
+            val updatedProject = repository.projects.value.find { it.id == projectId }
+            val bpId = updatedProject?.activeBaseplate?.id
+            val group = result.candidateGroup
+            if (winnerId != null && settings.value.previewAddedPhotos && bpId != null && bpId != winnerId) {
+                if (group != null && group.candidates.size > 1) {
+                    replaceBatchCandidateGroups(mapOf(winnerId to group))
+                } else {
+                    repository.cleanupBatchStagingDir(group?.stagingDirPath)
                 }
+                navigateTo(AppRoute.PhotoPreview(projectId, listOf(winnerId)))
+            } else {
+                repository.cleanupBatchStagingDir(group?.stagingDirPath)
             }
         }
     }
@@ -826,15 +1094,29 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setUseNativeCameraByDefault(enabled: Boolean) {
+        setShootBatchCameraMode(
+            if (enabled) ShootBatchCameraMode.NATIVE_GALLERY else ShootBatchCameraMode.BUILT_IN
+        )
+    }
+
+    fun setShootBatchCameraMode(mode: ShootBatchCameraMode) {
         viewModelScope.launch {
-            repository.updateSettings { it.copy(useNativeCameraByDefault = enabled) }
+            repository.updateSettings {
+                it.copy(
+                    shootBatchCameraMode = mode,
+                    useNativeCameraByDefault = mode != ShootBatchCameraMode.BUILT_IN
+                )
+            }
         }
     }
 
     fun setOfferTrashRejectedShots(enabled: Boolean) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(offerTrashRejectedShots = enabled) }
-            if (!enabled) _pendingDeleteDuds.value = null
+            if (!enabled) {
+                _pendingDeleteDuds.value = null
+                deferredBatchDelete = null
+            }
         }
     }
 

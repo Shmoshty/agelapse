@@ -5,12 +5,16 @@ import android.graphics.Bitmap
 import android.net.Uri
 import com.agelapse.app.alignment.BaseplateRegistrationRefiner
 import com.agelapse.app.alignment.BaseplateScorer
+import com.agelapse.app.alignment.BaseplateVisualMatcher
 import com.agelapse.app.alignment.BatchAdvisor
+import com.agelapse.app.alignment.FaceMetricsExtractor
 import com.agelapse.app.alignment.HybridFaceAnalyzer
 import com.agelapse.app.alignment.ProcrustesAligner
 import com.agelapse.app.model.AppSettings
 import com.agelapse.app.model.AspectRatioPreset
+import com.agelapse.app.model.BatchCandidateGroup
 import com.agelapse.app.model.BatchImportSummary
+import com.agelapse.app.model.BatchRankedCandidate
 import com.agelapse.app.model.BlendPreset
 import com.agelapse.app.model.CameraAspectRatio
 import com.agelapse.app.model.CameraBatchResult
@@ -21,15 +25,21 @@ import com.agelapse.app.model.EdgeFillStyle
 import com.agelapse.app.model.ExportedVideo
 import com.agelapse.app.model.FaceAlignment
 import com.agelapse.app.model.FaceBox
+import com.agelapse.app.model.FaceMetrics
 import com.agelapse.app.model.LightingPreset
 import com.agelapse.app.model.LightingStats
 import com.agelapse.app.model.PhotoEntry
 import com.agelapse.app.model.Project
 import com.agelapse.app.model.RenderConfig
+import com.agelapse.app.model.ShootBatchCameraMode
 import com.agelapse.app.model.SortOrder
 import com.agelapse.app.model.ThemeMode
 import com.agelapse.app.model.TrackerCardLayout
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -125,6 +135,17 @@ class AgelapseRepository(
         val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
         trashDir.listFiles()?.forEach { entry ->
             if (entry.lastModified() < cutoff) {
+                runCatching { entry.deleteRecursively() }
+            }
+        }
+        val altsCutoff = System.currentTimeMillis() - 2L * 60L * 60L * 1000L
+        File(context.cacheDir, "batch_alts").listFiles()?.forEach { entry ->
+            if (entry.lastModified() < altsCutoff) {
+                runCatching { entry.deleteRecursively() }
+            }
+        }
+        File(context.cacheDir, "private_batch").listFiles()?.forEach { entry ->
+            if (entry.lastModified() < altsCutoff) {
                 runCatching { entry.deleteRecursively() }
             }
         }
@@ -288,18 +309,24 @@ class AgelapseRepository(
         val entryId = "baseplate_${UUID.randomUUID().toString().take(8)}"
         val fileName = "$entryId.jpg"
         val dest = photoFile(projectId, fileName)
-        val imported = ImageUtils.importUriToJpeg(context.contentResolver, uri, dest) ?: return@withContext (null to null)
+        val imported = ImageUtils.importUriToJpeg(
+            contentResolver = context.contentResolver,
+            uri = uri,
+            destFile = dest,
+            analysisMaxLongEdge = 1400
+        ) ?: return@withContext (null to null)
         val refs = before.activeBaseplate?.activeFace?.descriptor
             ?.takeIf { it.isNotEmpty() }?.let { listOf(it) } ?: emptyList()
 
         val entry = analyzeAndBuildEntry(
-            entryId,
-            fileName,
-            dest,
-            imported.width,
-            imported.height,
-            imported.capturedAtMillis,
-            refs
+            entryId = entryId,
+            fileName = fileName,
+            file = dest,
+            width = imported.width,
+            height = imported.height,
+            capturedAt = imported.capturedAtMillis,
+            referenceDescriptors = refs,
+            preloadedBitmap = imported.analysisBitmap
         )
         if (entry.activeAlignment == null) {
             dest.delete()
@@ -427,7 +454,12 @@ class AgelapseRepository(
                 val entryId = UUID.randomUUID().toString()
                 val tempFile = File(stageDir, "$entryId.jpg")
                 val imported = runCatching {
-                    ImageUtils.importUriToJpeg(context.contentResolver, uri, tempFile)
+                    ImageUtils.importUriToJpeg(
+                        contentResolver = context.contentResolver,
+                        uri = uri,
+                        destFile = tempFile,
+                        analysisMaxLongEdge = 1400
+                    )
                 }.getOrNull()
                 if (imported != null) {
                     val entry = analyzeAndBuildEntry(
@@ -437,7 +469,8 @@ class AgelapseRepository(
                         width = imported.width,
                         height = imported.height,
                         capturedAt = imported.capturedAtMillis,
-                        referenceDescriptors = existingRefs
+                        referenceDescriptors = existingRefs,
+                        preloadedBitmap = imported.analysisBitmap
                     )
                     entry.activeFace?.descriptor?.takeIf { it.isNotEmpty() }?.let { existingRefs.add(it) }
                     staged.add(StagedCandidate(tempFile, entry, imported.hasReliableDate, uri))
@@ -459,58 +492,112 @@ class AgelapseRepository(
             }
 
             val winners = mutableListOf<StagedCandidate>()
+            val winnerCloseMatchesByPhotoId = mutableMapOf<String, Pair<List<StagedCandidate>, List<BaseplateScorer.ScoredCandidate>>>()
+            val preRefinedById = mutableMapOf<String, PhotoEntry>()
             val rejectedUris = mutableListOf<String>()
             var mergedCount = 0
             var undatedKeptCount = 0
             val dayGroupsCount: Int
 
-            if (smartBatching && staged.size > 1) {
-                val dated = staged.filter { it.hasReliableDate }
-                val undated = staged.filterNot { it.hasReliableDate }
+            var scoringBaseplateBmp: Bitmap? = currentBaseplate?.takeIf { it.activeAlignment != null }?.let { bp ->
+                ImageUtils.decodeSampledBitmap(photoFile(projectId, bp.fileName), 1200)
+            }
+            var preparedScoringVisual: BaseplateVisualMatcher.PreparedVisualBaseplate? =
+                if (currentBaseplate != null && scoringBaseplateBmp != null) {
+                    prepareVisualBaseplateFor(currentBaseplate!!, scoringBaseplateBmp!!)
+                } else null
+            try {
+                if (smartBatching && staged.size > 1) {
+                    val dated = staged.filter { it.hasReliableDate }
+                    val undated = staged.filterNot { it.hasReliableDate }
 
-                val dayGroups = BaseplateScorer.groupByCalendarDay(
-                    items = dated,
-                    dayStartHour = dayStartHour
-                ) { it.entry.capturedAtMillis }
-                dayGroupsCount = dayGroups.size
+                    val dayGroups = BaseplateScorer.groupByCalendarDay(
+                        items = dated,
+                        dayStartHour = dayStartHour
+                    ) { it.entry.capturedAtMillis }
+                    dayGroupsCount = dayGroups.size
 
-                for ((_, group) in dayGroups) {
-                    if (group.size == 1) {
-                        val only = group.first()
-                        winners.add(only)
-                        if (currentBaseplate == null && only.entry.activeAlignment != null) {
-                            currentBaseplate = only.entry
-                        }
-                    } else {
-                        val scored = BaseplateScorer.pickBest(group.map { it.entry }, currentBaseplate)
-                        val winIdx = scored?.originalIndex ?: 0
-                        val winner = group[winIdx]
-                        winners.add(winner)
-                        group.forEachIndexed { i, cand ->
-                            if (i != winIdx) rejectedUris.add(cand.sourceUri.toString())
-                        }
-                        mergedCount += (group.size - 1)
-                        if (currentBaseplate == null && winner.entry.activeAlignment != null) {
-                            currentBaseplate = winner.entry
-                        }
-                        val shotNum = winIdx + 1
-                        updateSettings { s ->
-                            s.copy(batchWinHistory = BatchAdvisor.recordWin(s.batchWinHistory, shotNum))
+                    if (dayGroups.any { it.second.size > 1 }) {
+                        currentBaseplate = ensureBaseplateFaceMetrics(projectId, currentBaseplate)
+                    }
+
+                    for ((_, group) in dayGroups) {
+                        if (group.size == 1) {
+                            val only = group.first()
+                            winners.add(only)
+                            if (currentBaseplate == null && only.entry.activeAlignment != null) {
+                                currentBaseplate = only.entry
+                                scoringBaseplateBmp?.recycle()
+                                scoringBaseplateBmp = ImageUtils.decodeSampledBitmap(only.tempFile, 1200)
+                                preparedScoringVisual = scoringBaseplateBmp?.let {
+                                    prepareVisualBaseplateFor(only.entry, it)
+                                }
+                            }
+                        } else {
+                            val preparedBp = preparedScoringVisual
+                            val visualScores: List<Float?>? = if (preparedBp != null) {
+                                val scoredPairs = matchAndRefineBatchInParallel(
+                                    items = group,
+                                    entryOf = { it.entry },
+                                    fileOf = { it.tempFile },
+                                    preparedVisual = preparedBp
+                                )
+                                group.forEachIndexed { idx, cand ->
+                                    preRefinedById[cand.entry.id] = scoredPairs[idx].first
+                                }
+                                scoredPairs.map { it.second }
+                            } else null
+
+                            val closeMatches = BaseplateScorer.selectCloseMatches(
+                                candidates = group.map { preRefinedById[it.entry.id] ?: it.entry },
+                                baseplate = currentBaseplate,
+                                visualMatchScores = visualScores
+                            )
+                            val scored = closeMatches.firstOrNull()
+                            val winIdx = scored?.originalIndex ?: 0
+                            val winner = group[winIdx]
+                            winners.add(winner)
+                            if (closeMatches.size > 1) {
+                                winnerCloseMatchesByPhotoId[winner.entry.id] = group to closeMatches
+                            }
+                            group.forEachIndexed { i, cand ->
+                                if (i != winIdx) rejectedUris.add(cand.sourceUri.toString())
+                            }
+                            mergedCount += (group.size - 1)
+                            if (currentBaseplate == null && winner.entry.activeAlignment != null) {
+                                currentBaseplate = winner.entry
+                                scoringBaseplateBmp?.recycle()
+                                scoringBaseplateBmp = ImageUtils.decodeSampledBitmap(winner.tempFile, 1200)
+                                preparedScoringVisual = scoringBaseplateBmp?.let {
+                                    prepareVisualBaseplateFor(winner.entry, it)
+                                }
+                            }
+                            val shotNum = winIdx + 1
+                            updateSettings { s ->
+                                s.copy(batchWinHistory = BatchAdvisor.recordWin(s.batchWinHistory, shotNum))
+                            }
                         }
                     }
-                }
 
-                // Undated photos are never collapsed into "today" — keep each one separately
-                for (u in undated) {
-                    winners.add(u)
-                    undatedKeptCount++
-                    if (currentBaseplate == null && u.entry.activeAlignment != null) {
-                        currentBaseplate = u.entry
+                    // Undated photos are never collapsed into "today" — keep each one separately
+                    for (u in undated) {
+                        winners.add(u)
+                        undatedKeptCount++
+                        if (currentBaseplate == null && u.entry.activeAlignment != null) {
+                            currentBaseplate = u.entry
+                            scoringBaseplateBmp?.recycle()
+                            scoringBaseplateBmp = ImageUtils.decodeSampledBitmap(u.tempFile, 1200)
+                            preparedScoringVisual = scoringBaseplateBmp?.let {
+                                prepareVisualBaseplateFor(u.entry, it)
+                            }
+                        }
                     }
+                } else {
+                    dayGroupsCount = staged.size
+                    winners.addAll(staged)
                 }
-            } else {
-                dayGroupsCount = staged.size
-                winners.addAll(staged)
+            } finally {
+                scoringBaseplateBmp?.recycle()
             }
 
             // Persist ONLY winners into permanent project storage, refining each sub-pixel to Baseplate
@@ -519,26 +606,52 @@ class AgelapseRepository(
             var baseplateBmp: Bitmap? = existingBaseplate?.let { bp ->
                 ImageUtils.decodeSampledBitmap(photoFile(projectId, bp.fileName), 1200)
             }
+            var preparedWinnerRefiner: BaseplateRegistrationRefiner.PreparedBaseplate? =
+                if (existingBaseplate != null && existingBaseplate.id == currentBaseplate?.id && preparedScoringVisual != null) {
+                    preparedScoringVisual!!.preparedRefiner
+                } else if (baseplateEntry != null && baseplateBmp != null) {
+                    prepareRefinerBaseplateFor(baseplateEntry!!, baseplateBmp!!)
+                } else null
 
             val savedEntries = mutableListOf<PhotoEntry>()
+            val candidateGroups = mutableListOf<BatchCandidateGroup>()
             try {
                 for (win in winners) {
                     val dest = photoFile(projectId, win.entry.fileName)
                     dest.parentFile?.mkdirs()
                     win.tempFile.copyTo(dest, overwrite = true)
 
-                    val refinedEntry = if (baseplateEntry != null && baseplateBmp != null &&
+                    val refinedEntry = preRefinedById[win.entry.id] ?: if (baseplateEntry != null && preparedWinnerRefiner != null &&
                         win.entry.id != baseplateEntry!!.id
                     ) {
-                        refineEntryWithLoadedBaseplate(win.entry, dest, baseplateEntry!!, baseplateBmp!!)
+                        refineEntryWithPreparedBaseplate(win.entry, dest, preparedWinnerRefiner!!)
                     } else {
                         win.entry
                     }
                     if (baseplateEntry == null && refinedEntry.activeAlignment != null) {
                         baseplateEntry = refinedEntry
                         baseplateBmp = ImageUtils.decodeSampledBitmap(dest, 1200)
+                        preparedWinnerRefiner = baseplateBmp?.let { prepareRefinerBaseplateFor(refinedEntry, it) }
                     }
                     savedEntries.add(refinedEntry)
+
+                    val closeInfo = winnerCloseMatchesByPhotoId[win.entry.id]
+                    if (closeInfo != null) {
+                        val (dayGroup, closeMatches) = closeInfo
+                        stageCloseMatchGroup(
+                            projectId = projectId,
+                            savedWinner = refinedEntry,
+                            winnerFile = dest,
+                            closeMatches = closeMatches,
+                            itemFile = { idx -> dayGroup[idx].tempFile },
+                            itemEntry = { idx -> preRefinedById[dayGroup[idx].entry.id] ?: dayGroup[idx].entry },
+                            itemSourceUri = { idx -> dayGroup[idx].sourceUri.toString() },
+                            allSessionSourceUris = dayGroup.map { it.sourceUri.toString() },
+                            baseplate = baseplateEntry,
+                            baseplateBmp = baseplateBmp,
+                            alreadyRefined = preRefinedById.isNotEmpty()
+                        )?.let { candidateGroups.add(it) }
+                    }
                 }
             } finally {
                 baseplateBmp?.recycle()
@@ -563,7 +676,8 @@ class AgelapseRepository(
                 failedCount = failedCount,
                 undatedKeptCount = undatedKeptCount,
                 addedPhotoIds = savedEntries.map { it.id },
-                rejectedSourceUris = rejectedUris
+                rejectedSourceUris = rejectedUris,
+                candidateGroups = candidateGroups
             )
         } finally {
             stageDir.deleteRecursively()
@@ -611,7 +725,12 @@ class AgelapseRepository(
                 val entryId = UUID.randomUUID().toString()
                 val tempFile = File(stageDir, "$entryId.jpg")
                 val imported = runCatching {
-                    ImageUtils.importUriToJpeg(context.contentResolver, camPhoto.uri, tempFile)
+                    ImageUtils.importUriToJpeg(
+                        contentResolver = context.contentResolver,
+                        uri = camPhoto.uri,
+                        destFile = tempFile,
+                        analysisMaxLongEdge = 1400
+                    )
                 }.getOrNull()
                 if (imported != null) {
                     val effectiveTime = if (imported.hasReliableDate) imported.capturedAtMillis else camPhoto.takenMillis
@@ -622,7 +741,8 @@ class AgelapseRepository(
                         width = imported.width,
                         height = imported.height,
                         capturedAt = effectiveTime,
-                        referenceDescriptors = refs
+                        referenceDescriptors = refs,
+                        preloadedBitmap = imported.analysisBitmap
                     )
                     analyzed.add(AnalyzedExternalShot(tempFile, entry, camPhoto))
                 } else {
@@ -637,25 +757,61 @@ class AgelapseRepository(
                 return@withContext CameraBatchResult(null, 0, sessionPhotos.size, 0, sessionPhotos.size)
             }
 
-            val scored = BaseplateScorer.pickBest(analyzed.map { it.entry }, baseplate)!!
-            val winnerShot = analyzed[scored.originalIndex]
-            val winningShotNumber = scored.originalIndex + 1
+            val scoringBaseplate = ensureBaseplateFaceMetrics(projectId, baseplate)
+            val bpBmp = if (scoringBaseplate != null && scoringBaseplate.activeAlignment != null) {
+                ImageUtils.decodeSampledBitmap(photoFile(projectId, scoringBaseplate.fileName), 1200)
+            } else null
 
-            val dest = photoFile(projectId, winnerShot.entry.fileName)
-            dest.parentFile?.mkdirs()
-            winnerShot.tempFile.copyTo(dest, overwrite = true)
+            val finalWinner: PhotoEntry
+            val winnerShot: AnalyzedExternalShot
+            val winningShotNumber: Int
+            val scored: BaseplateScorer.ScoredCandidate
+            val candidateGroup: BatchCandidateGroup?
+            try {
+                val refinedEntries: List<PhotoEntry>
+                val visualScores: List<Float?>?
+                val preparedVisual = if (scoringBaseplate != null && bpBmp != null) {
+                    prepareVisualBaseplateFor(scoringBaseplate, bpBmp)
+                } else null
+                if (preparedVisual != null) {
+                    val pairs = matchAndRefineBatchInParallel(
+                        items = analyzed,
+                        entryOf = { it.entry },
+                        fileOf = { it.tempFile },
+                        preparedVisual = preparedVisual
+                    )
+                    refinedEntries = pairs.map { it.first }
+                    visualScores = pairs.map { it.second }
+                } else {
+                    refinedEntries = analyzed.map { it.entry }
+                    visualScores = null
+                }
 
-            val finalWinner = if (baseplate != null && baseplate.activeAlignment != null) {
-                val bpBmp = ImageUtils.decodeSampledBitmap(photoFile(projectId, baseplate.fileName), 1200)
-                if (bpBmp != null) {
-                    try {
-                        refineEntryWithLoadedBaseplate(winnerShot.entry, dest, baseplate, bpBmp)
-                    } finally {
-                        bpBmp.recycle()
-                    }
-                } else winnerShot.entry
-            } else {
-                winnerShot.entry
+                val closeMatches = BaseplateScorer.selectCloseMatches(refinedEntries, scoringBaseplate, visualScores)
+                scored = closeMatches.first()
+                winnerShot = analyzed[scored.originalIndex]
+                winningShotNumber = scored.originalIndex + 1
+                finalWinner = refinedEntries[scored.originalIndex]
+
+                val dest = photoFile(projectId, finalWinner.fileName)
+                dest.parentFile?.mkdirs()
+                winnerShot.tempFile.copyTo(dest, overwrite = true)
+
+                candidateGroup = stageCloseMatchGroup(
+                    projectId = projectId,
+                    savedWinner = finalWinner,
+                    winnerFile = dest,
+                    closeMatches = closeMatches,
+                    itemFile = { idx -> analyzed[idx].tempFile },
+                    itemEntry = { idx -> refinedEntries[idx] },
+                    itemSourceUri = { idx -> analyzed[idx].source.uri.toString() },
+                    allSessionSourceUris = sessionPhotos.map { it.uri.toString() },
+                    baseplate = scoringBaseplate,
+                    baseplateBmp = bpBmp,
+                    alreadyRefined = bpBmp != null
+                )
+            } finally {
+                bpBmp?.recycle()
             }
 
             updateProjectLocked(projectId) { p ->
@@ -686,7 +842,8 @@ class AgelapseRepository(
                 totalShots = analyzed.size,
                 matchScorePercent = (scored.score * 100f).roundToInt().coerceIn(1, 100),
                 discardedCount = rejectedUris.size,
-                rejectedSourceUris = rejectedUris
+                rejectedSourceUris = rejectedUris,
+                candidateGroup = candidateGroup
             )
         } finally {
             stageDir.deleteRecursively()
@@ -764,11 +921,19 @@ class AgelapseRepository(
             tempFiles.forEachIndexed { idx, file ->
                 onProgress(idx, tempFiles.size)
                 if (file.exists()) {
-                    val normalized = ImageUtils.normalizeFileInPlace(file)
+                    val normalized = ImageUtils.normalizeFileInPlaceWithBitmap(file, analysisMaxLongEdge = 1400)
                     if (normalized != null) {
-                        val (w, h, capturedAt) = normalized
                         val entryId = UUID.randomUUID().toString()
-                        val entry = analyzeAndBuildEntry(entryId, "$entryId.jpg", file, w, h, capturedAt, refs)
+                        val entry = analyzeAndBuildEntry(
+                            entryId = entryId,
+                            fileName = "$entryId.jpg",
+                            file = file,
+                            width = normalized.width,
+                            height = normalized.height,
+                            capturedAt = normalized.capturedAtMillis,
+                            referenceDescriptors = refs,
+                            preloadedBitmap = normalized.analysisBitmap
+                        )
                         analyzed.add(AnalyzedShot(file, entry))
                     }
                 }
@@ -779,26 +944,60 @@ class AgelapseRepository(
                 return@withContext CameraBatchResult(null, 0, tempFiles.size, 0, tempFiles.size)
             }
 
-            val scored = BaseplateScorer.pickBest(analyzed.map { it.entry }, baseplate)!!
-            val winnerShot = analyzed[scored.originalIndex]
-            val winningShotNumber = scored.originalIndex + 1
+            val scoringBaseplate = ensureBaseplateFaceMetrics(projectId, baseplate)
+            val bpBmp = if (scoringBaseplate != null && scoringBaseplate.activeAlignment != null) {
+                ImageUtils.decodeSampledBitmap(photoFile(projectId, scoringBaseplate.fileName), 1200)
+            } else null
 
-            // Persist winner permanently and refine sub-pixel against active Baseplate
-            val dest = photoFile(projectId, winnerShot.entry.fileName)
-            dest.parentFile?.mkdirs()
-            winnerShot.tempFile.copyTo(dest, overwrite = true)
+            val finalWinner: PhotoEntry
+            val winningShotNumber: Int
+            val scored: BaseplateScorer.ScoredCandidate
+            val candidateGroup: BatchCandidateGroup?
+            try {
+                val refinedEntries: List<PhotoEntry>
+                val visualScores: List<Float?>?
+                val preparedVisual = if (scoringBaseplate != null && bpBmp != null) {
+                    prepareVisualBaseplateFor(scoringBaseplate, bpBmp)
+                } else null
+                if (preparedVisual != null) {
+                    val pairs = matchAndRefineBatchInParallel(
+                        items = analyzed,
+                        entryOf = { it.entry },
+                        fileOf = { it.tempFile },
+                        preparedVisual = preparedVisual
+                    )
+                    refinedEntries = pairs.map { it.first }
+                    visualScores = pairs.map { it.second }
+                } else {
+                    refinedEntries = analyzed.map { it.entry }
+                    visualScores = null
+                }
 
-            val finalWinner = if (baseplate != null && baseplate.activeAlignment != null) {
-                val bpBmp = ImageUtils.decodeSampledBitmap(photoFile(projectId, baseplate.fileName), 1200)
-                if (bpBmp != null) {
-                    try {
-                        refineEntryWithLoadedBaseplate(winnerShot.entry, dest, baseplate, bpBmp)
-                    } finally {
-                        bpBmp.recycle()
-                    }
-                } else winnerShot.entry
-            } else {
-                winnerShot.entry
+                val closeMatches = BaseplateScorer.selectCloseMatches(refinedEntries, scoringBaseplate, visualScores)
+                scored = closeMatches.first()
+                val winnerShot = analyzed[scored.originalIndex]
+                winningShotNumber = scored.originalIndex + 1
+                finalWinner = refinedEntries[scored.originalIndex]
+
+                val dest = photoFile(projectId, finalWinner.fileName)
+                dest.parentFile?.mkdirs()
+                winnerShot.tempFile.copyTo(dest, overwrite = true)
+
+                candidateGroup = stageCloseMatchGroup(
+                    projectId = projectId,
+                    savedWinner = finalWinner,
+                    winnerFile = dest,
+                    closeMatches = closeMatches,
+                    itemFile = { idx -> analyzed[idx].tempFile },
+                    itemEntry = { idx -> refinedEntries[idx] },
+                    itemSourceUri = { null },
+                    allSessionSourceUris = emptyList(),
+                    baseplate = scoringBaseplate,
+                    baseplateBmp = bpBmp,
+                    alreadyRefined = bpBmp != null
+                )
+            } finally {
+                bpBmp?.recycle()
             }
 
             updateProjectLocked(projectId) { p ->
@@ -825,7 +1024,8 @@ class AgelapseRepository(
                 winningShotNumber = winningShotNumber,
                 totalShots = analyzed.size,
                 matchScorePercent = (scored.score * 100f).roundToInt().coerceIn(1, 100),
-                discardedCount = (analyzed.size - 1).coerceAtLeast(0)
+                discardedCount = (analyzed.size - 1).coerceAtLeast(0),
+                candidateGroup = candidateGroup
             )
         } finally {
             // Delete EVERY temporary batch photo cleanly (winner was copied to project storage)
@@ -840,9 +1040,10 @@ class AgelapseRepository(
         width: Int,
         height: Int,
         capturedAt: Long,
-        referenceDescriptors: List<FloatArray>
+        referenceDescriptors: List<FloatArray>,
+        preloadedBitmap: Bitmap? = null
     ): PhotoEntry {
-        val bmp = ImageUtils.decodeSampledBitmap(file, 1400)
+        val bmp = preloadedBitmap ?: ImageUtils.decodeSampledBitmap(file, 1400)
         val faces = if (bmp != null) {
             try {
                 val scaleBackX = width.toFloat() / bmp.width.toFloat()
@@ -872,6 +1073,187 @@ class AgelapseRepository(
             faces = faces,
             selectedFaceIndex = picked
         )
+    }
+
+    /**
+     * Stages close-match alternatives (rank 1..K) into a short-lived cache directory so the user
+     * can cycle through them in ranked order inside PhotoPreviewScreen and swap freely.
+     */
+    private fun stageCloseMatchGroup(
+        projectId: String,
+        savedWinner: PhotoEntry,
+        winnerFile: File,
+        closeMatches: List<BaseplateScorer.ScoredCandidate>,
+        itemFile: (Int) -> File,
+        itemEntry: (Int) -> PhotoEntry,
+        itemSourceUri: (Int) -> String?,
+        allSessionSourceUris: List<String>,
+        baseplate: PhotoEntry?,
+        baseplateBmp: Bitmap?,
+        alreadyRefined: Boolean = false
+    ): BatchCandidateGroup? {
+        if (closeMatches.size <= 1) return null
+        val altsDir = File(context.cacheDir, "batch_alts/${UUID.randomUUID()}").apply { mkdirs() }
+        val rankedList = ArrayList<BatchRankedCandidate>(closeMatches.size)
+
+        closeMatches.forEachIndexed { rankIdx, scored ->
+            val rank = rankIdx + 1
+            val origIdx = scored.originalIndex
+            val stagedFile = File(altsDir, "rank_${rank}_${itemEntry(origIdx).fileName}")
+            val sourceFile = if (rankIdx == 0) winnerFile else itemFile(origIdx)
+            if (!sourceFile.exists()) return@forEachIndexed
+            runCatching { sourceFile.copyTo(stagedFile, overwrite = true) }.getOrElse { return@forEachIndexed }
+
+            val entryForRank = if (rankIdx == 0) {
+                savedWinner
+            } else {
+                val rawEntry = itemEntry(origIdx)
+                if (!alreadyRefined && baseplate != null && baseplateBmp != null && rawEntry.id != baseplate.id) {
+                    refineEntryWithLoadedBaseplate(rawEntry, stagedFile, baseplate, baseplateBmp)
+                } else {
+                    rawEntry
+                }
+            }
+
+            rankedList.add(
+                BatchRankedCandidate(
+                    rank = rank,
+                    originalShotNumber = origIdx + 1,
+                    scorePercent = (scored.score * 100f).roundToInt().coerceIn(1, 100),
+                    entry = entryForRank,
+                    filePath = stagedFile.absolutePath,
+                    sourceUri = itemSourceUri(origIdx)
+                )
+            )
+        }
+
+        if (rankedList.size <= 1) {
+            runCatching { altsDir.deleteRecursively() }
+            return null
+        }
+
+        return BatchCandidateGroup(
+            projectId = projectId,
+            savedPhotoId = savedWinner.id,
+            candidates = rankedList,
+            selectedRankIndex = 0,
+            stagingDirPath = altsDir.absolutePath,
+            allSessionSourceUris = allSessionSourceUris
+        )
+    }
+
+    /**
+     * Replaces an already-saved batch winner in [projectId] with another close-match candidate
+     * from the same batch while keeping the same PhotoEntry ID in the timeline and preview list.
+     */
+    suspend fun swapBatchCandidate(
+        projectId: String,
+        savedPhotoId: String,
+        chosen: BatchRankedCandidate
+    ): PhotoEntry? = withContext(Dispatchers.IO) {
+        val srcFile = File(chosen.filePath)
+        if (!srcFile.exists()) return@withContext null
+
+        val project = _projects.value.find { it.id == projectId } ?: return@withContext null
+        val existing = project.photos.find { it.id == savedPhotoId } ?: return@withContext null
+
+        val destFile = photoFile(projectId, existing.fileName)
+        destFile.parentFile?.mkdirs()
+        srcFile.copyTo(destFile, overwrite = true)
+
+        val updatedEntry = chosen.entry.copy(
+            id = existing.id,
+            fileName = existing.fileName,
+            addedAtMillis = existing.addedAtMillis
+        )
+
+        updateProjectLocked(projectId) { p ->
+            p.copy(
+                photos = p.photos.map { photo ->
+                    if (photo.id == savedPhotoId) updatedEntry else photo
+                }
+            )
+        }
+        ImageUtils.evictCachePrefix("$projectId:$savedPhotoId")
+        updatedEntry
+    }
+
+    fun cleanupBatchStagingDir(stagingDirPath: String?) {
+        if (stagingDirPath.isNullOrBlank()) return
+        runCatching { File(stagingDirPath).deleteRecursively() }
+    }
+
+    /**
+     * Lazily extracts and caches rigid bony [FaceMetrics] for an existing project's baseplate
+     * saved before this upgrade, preserving its exact selected face and existing alignment.
+     */
+    private suspend fun ensureBaseplateFaceMetrics(
+        projectId: String,
+        baseplate: PhotoEntry?
+    ): PhotoEntry? {
+        if (baseplate == null) return null
+        val activeIdx = baseplate.selectedFaceIndex
+        val activeFace = baseplate.faces.getOrNull(activeIdx) ?: return baseplate
+        val existingMetrics = activeFace.metrics
+        if (existingMetrics != null &&
+            (!existingMetrics.has3DMesh || existingMetrics.bonyLandmarks.size >= FaceMetricsExtractor.BONY_FLOAT_COUNT)
+        ) {
+            return baseplate
+        }
+
+        val file = photoFile(projectId, baseplate.fileName)
+        if (!file.exists()) return baseplate
+        val bmp = ImageUtils.decodeSampledBitmap(file, 1400) ?: return baseplate
+        val reanalyzed = try {
+            val sx = baseplate.width.toFloat() / bmp.width.coerceAtLeast(1)
+            val sy = baseplate.height.toFloat() / bmp.height.coerceAtLeast(1)
+            faceAnalyzer.analyze(bmp).map { f -> scaleDetectedFace(f, sx, sy) }
+        } finally {
+            bmp.recycle()
+        }
+        if (reanalyzed.isEmpty()) return baseplate
+
+        val matched = if (reanalyzed.size == 1) {
+            reanalyzed.first()
+        } else {
+            reanalyzed
+                .map { f -> f to HybridFaceAnalyzer.boxIoU(activeFace.box, f.box) }
+                .maxByOrNull { it.second }
+                ?.takeIf { it.second >= 0.25f }
+                ?.first
+        }
+        val newMetrics = matched?.metrics ?: return baseplate
+
+        val updatedFaces = baseplate.faces.mapIndexed { idx, f ->
+            if (idx == activeIdx) f.copy(metrics = newMetrics) else f
+        }
+        val updatedBaseplate = baseplate.copy(faces = updatedFaces)
+
+        updateProjectLocked(projectId) { p ->
+            when {
+                p.standaloneBaseplate?.id == baseplate.id -> {
+                    val sb = p.standaloneBaseplate
+                    val sbFaces = sb.faces.mapIndexed { idx, f ->
+                        if (idx == sb.selectedFaceIndex) f.copy(metrics = newMetrics) else f
+                    }
+                    p.copy(standaloneBaseplate = sb.copy(faces = sbFaces))
+                }
+                p.photos.any { it.id == baseplate.id } -> {
+                    p.copy(
+                        photos = p.photos.map { photo ->
+                            if (photo.id == baseplate.id) {
+                                val pFaces = photo.faces.mapIndexed { idx, f ->
+                                    if (idx == photo.selectedFaceIndex) f.copy(metrics = newMetrics) else f
+                                }
+                                photo.copy(faces = pFaces)
+                            } else photo
+                        }
+                    )
+                }
+                else -> p
+            }
+        }
+        return updatedBaseplate
     }
 
     private fun scaleDetectedFace(face: DetectedFace, sx: Float, sy: Float): DetectedFace {
@@ -908,7 +1290,11 @@ class AgelapseRepository(
                     if (photo.id == photoId && faceIndex in photo.faces.indices) {
                         changed = true
                         resetSelectedFaceToUnrefined(
-                            photo.copy(selectedFaceIndex = faceIndex, manualAlignment = null)
+                            photo.copy(
+                                selectedFaceIndex = faceIndex,
+                                manualAlignment = null,
+                                manualLighting = null
+                            )
                         )
                     } else photo
                 }
@@ -992,6 +1378,56 @@ class AgelapseRepository(
         }
     }
 
+    private fun sampleLightingForPhoto(
+        projectId: String,
+        photo: PhotoEntry,
+        alignment: FaceAlignment
+    ): LightingStats? {
+        val file = photoFile(projectId, photo.fileName)
+        if (!file.exists()) return null
+        val bmp = ImageUtils.decodeSampledBitmap(file, 640) ?: return null
+        return try {
+            val sx = bmp.width.toFloat() / photo.width.coerceAtLeast(1)
+            val sy = bmp.height.toFloat() / photo.height.coerceAtLeast(1)
+            val scaledAlign = alignment.copy(
+                leftEyeX = alignment.leftEyeX * sx,
+                leftEyeY = alignment.leftEyeY * sy,
+                rightEyeX = alignment.rightEyeX * sx,
+                rightEyeY = alignment.rightEyeY * sy,
+                eyeCenterX = alignment.eyeCenterX * sx,
+                eyeCenterY = alignment.eyeCenterY * sy,
+                effectiveEyeDist = alignment.effectiveEyeDist * ((sx + sy) * 0.5f)
+            )
+            faceAnalyzer.sampleFaceLighting(bmp, scaledAlign).takeIf { it.sampledV2 }
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    suspend fun updatePhotoLightingStats(
+        projectId: String,
+        updates: Map<String, LightingStats>
+    ) = withContext(Dispatchers.IO) {
+        if (updates.isEmpty()) return@withContext
+        updateProjectLocked(projectId) { p ->
+            p.copy(
+                photos = p.photos.map { photo ->
+                    val stats = updates[photo.id] ?: return@map photo
+                    if (photo.manualAlignment != null) {
+                        photo.copy(manualLighting = stats)
+                    } else if (photo.selectedFaceIndex in photo.faces.indices) {
+                        val updatedFaces = photo.faces.mapIndexed { idx, face ->
+                            if (idx == photo.selectedFaceIndex) face.copy(lighting = stats) else face
+                        }
+                        photo.copy(faces = updatedFaces)
+                    } else {
+                        photo
+                    }
+                }
+            )
+        }
+    }
+
     suspend fun setManualAlignment(
         projectId: String,
         photoId: String,
@@ -1000,11 +1436,19 @@ class AgelapseRepository(
         val project = _projects.value.find { it.id == projectId } ?: return@withContext (false to null)
         val existing = project.photos.find { it.id == photoId } ?: return@withContext (false to null)
         val previous = existing.manualAlignment
+        val sampledManualLighting = if (alignment != null) {
+            sampleLightingForPhoto(projectId, existing, alignment)
+        } else {
+            null
+        }
         updateProjectLocked(projectId) { p ->
             p.copy(
                 photos = p.photos.map { photo ->
                     if (photo.id == photoId) {
-                        val updated = photo.copy(manualAlignment = alignment)
+                        val updated = photo.copy(
+                            manualAlignment = alignment,
+                            manualLighting = sampledManualLighting
+                        )
                         if (alignment == null) resetSelectedFaceToUnrefined(updated) else updated
                     } else photo
                 }
@@ -1133,11 +1577,15 @@ class AgelapseRepository(
                     newFaces = analyzed.faces,
                     fallbackIndex = analyzed.selectedFaceIndex
                 )
+                val manualLighting = photo.manualAlignment?.let { align ->
+                    sampleLightingForPhoto(projectId, photo, align) ?: photo.manualLighting
+                }
                 val rebuilt = analyzed.copy(
                     selectedFaceIndex = preservedFaceIndex,
                     addedAtMillis = photo.addedAtMillis,
                     excluded = photo.excluded,
-                    manualAlignment = photo.manualAlignment
+                    manualAlignment = photo.manualAlignment,
+                    manualLighting = manualLighting
                 )
                 rebuilt.activeFace?.descriptor?.takeIf { it.isNotEmpty() }?.let { refs.add(it) }
                 updated.add(rebuilt)
@@ -1152,6 +1600,7 @@ class AgelapseRepository(
     /**
      * Sub-pixel refines every non-manual photo in [projectId] directly against its active Baseplate.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun refineAllAgainstActiveBaseplate(projectId: String) = withContext(Dispatchers.IO) {
         val project = _projects.value.find { it.id == projectId } ?: return@withContext
         val baseplate = project.activeBaseplate ?: return@withContext
@@ -1163,43 +1612,63 @@ class AgelapseRepository(
         }
         val bpFile = photoFile(projectId, cleanBaseplate.fileName)
         val bpBmp = ImageUtils.decodeSampledBitmap(bpFile, 1200) ?: return@withContext
-        try {
-            val refinedById = HashMap<String, PhotoEntry>(project.photos.size)
-            for (photo in project.photos) {
-                if (photo.id == cleanBaseplate.id) {
-                    if (photo != cleanBaseplate) refinedById[photo.id] = cleanBaseplate
-                } else if (photo.manualAlignment == null && photo.activeAlignment != null) {
-                    val file = photoFile(projectId, photo.fileName)
-                    if (file.exists()) {
-                        refinedById[photo.id] = refineEntryWithLoadedBaseplate(photo, file, cleanBaseplate, bpBmp)
-                    }
-                }
-            }
-            if (refinedById.isNotEmpty()) {
-                updateProjectLocked(projectId) { p ->
-                    p.copy(
-                        photos = p.photos.map { current ->
-                            val refined = refinedById[current.id]
-                            if (refined != null &&
-                                current.selectedFaceIndex == refined.selectedFaceIndex &&
-                                current.manualAlignment == refined.manualAlignment
-                            ) {
-                                refined
-                            } else current
-                        }
-                    )
-                }
-            }
-            ImageUtils.evictCachePrefix(projectId)
+        val prepared = try {
+            prepareRefinerBaseplateFor(cleanBaseplate, bpBmp)
         } finally {
             bpBmp.recycle()
+        } ?: return@withContext
+
+        val refinedById = HashMap<String, PhotoEntry>(project.photos.size)
+        val toRefine = ArrayList<Pair<PhotoEntry, File>>(project.photos.size)
+        for (photo in project.photos) {
+            if (photo.id == cleanBaseplate.id) {
+                if (photo != cleanBaseplate) refinedById[photo.id] = cleanBaseplate
+            } else if (photo.manualAlignment == null && photo.activeAlignment != null) {
+                val file = photoFile(projectId, photo.fileName)
+                if (file.exists()) {
+                    toRefine.add(photo to file)
+                }
+            }
         }
+
+        if (toRefine.isNotEmpty()) {
+            val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val dispatcher = Dispatchers.Default.limitedParallelism(workerCount)
+            val results = coroutineScope {
+                toRefine.map { (photo, file) ->
+                    async(dispatcher) {
+                        photo.id to refineEntryWithPreparedBaseplate(photo, file, prepared)
+                    }
+                }.awaitAll()
+            }
+            for ((id, refined) in results) {
+                refinedById[id] = refined
+            }
+        }
+
+        if (refinedById.isNotEmpty()) {
+            updateProjectLocked(projectId) { p ->
+                p.copy(
+                    photos = p.photos.map { current ->
+                        val refined = refinedById[current.id]
+                        if (refined != null &&
+                            current.selectedFaceIndex == refined.selectedFaceIndex &&
+                            current.manualAlignment == refined.manualAlignment
+                        ) {
+                            refined
+                        } else current
+                    }
+                )
+            }
+        }
+        ImageUtils.evictCachePrefix(projectId)
     }
 
     /**
      * Sub-pixel refines a specific subset of photos (e.g. after switching selected face)
      * against the project's active Baseplate.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun refinePhotosAgainstActiveBaseplate(
         projectId: String,
         targetPhotoIds: Set<String>
@@ -1223,58 +1692,129 @@ class AgelapseRepository(
 
         val bpFile = photoFile(projectId, cleanBaseplate.fileName)
         val bpBmp = ImageUtils.decodeSampledBitmap(bpFile, 1200) ?: return@withContext
-        try {
-            val refinedById = HashMap<String, PhotoEntry>(targets.size)
-            for (photo in targets) {
-                val file = photoFile(projectId, photo.fileName)
-                if (file.exists()) {
-                    refinedById[photo.id] = refineEntryWithLoadedBaseplate(photo, file, cleanBaseplate, bpBmp)
-                }
-            }
-            if (refinedById.isNotEmpty()) {
-                updateProjectLocked(projectId) { p ->
-                    p.copy(
-                        photos = p.photos.map { current ->
-                            val refined = refinedById[current.id]
-                            if (refined != null &&
-                                current.selectedFaceIndex == refined.selectedFaceIndex &&
-                                current.manualAlignment == null
-                            ) {
-                                refined
-                            } else current
-                        }
-                    )
-                }
-                refinedById.keys.forEach { id -> ImageUtils.evictCachePrefix("$projectId:$id") }
-            }
+        val prepared = try {
+            prepareRefinerBaseplateFor(cleanBaseplate, bpBmp)
         } finally {
             bpBmp.recycle()
+        } ?: return@withContext
+
+        val existingTargets = targets.mapNotNull { photo ->
+            val file = photoFile(projectId, photo.fileName)
+            if (file.exists()) photo to file else null
+        }
+        val refinedById = HashMap<String, PhotoEntry>(existingTargets.size)
+        if (existingTargets.size == 1) {
+            val (photo, file) = existingTargets.first()
+            refinedById[photo.id] = refineEntryWithPreparedBaseplate(photo, file, prepared)
+        } else if (existingTargets.size > 1) {
+            val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val dispatcher = Dispatchers.Default.limitedParallelism(workerCount)
+            val results = coroutineScope {
+                existingTargets.map { (photo, file) ->
+                    async(dispatcher) {
+                        photo.id to refineEntryWithPreparedBaseplate(photo, file, prepared)
+                    }
+                }.awaitAll()
+            }
+            for ((id, refined) in results) {
+                refinedById[id] = refined
+            }
+        }
+
+        if (refinedById.isNotEmpty()) {
+            updateProjectLocked(projectId) { p ->
+                p.copy(
+                    photos = p.photos.map { current ->
+                        val refined = refinedById[current.id]
+                        if (refined != null &&
+                            current.selectedFaceIndex == refined.selectedFaceIndex &&
+                            current.manualAlignment == null
+                        ) {
+                            refined
+                        } else current
+                    }
+                )
+            }
+            refinedById.keys.forEach { id -> ImageUtils.evictCachePrefix("$projectId:$id") }
         }
     }
 
-    private fun refineEntryWithLoadedBaseplate(
-        entry: PhotoEntry,
-        entryFile: File,
+    private fun prepareVisualBaseplateFor(
         baseplate: PhotoEntry,
         baseplateBmp: Bitmap
-    ): PhotoEntry {
+    ): BaseplateVisualMatcher.PreparedVisualBaseplate? {
         val baseAlignFull = baseplate.manualAlignment
             ?: baseplate.activeFace?.unrefinedAlignment
             ?: baseplate.activeAlignment
-            ?: return entry
-        val candFace = entry.activeFace ?: return entry
-        if (entry.manualAlignment != null) return entry
+            ?: return null
+        val baseSx = baseplateBmp.width.toFloat() / baseplate.width.coerceAtLeast(1)
+        val baseSy = baseplateBmp.height.toFloat() / baseplate.height.coerceAtLeast(1)
+        val baseAlignBmp = scaleAlignment(baseAlignFull, baseSx, baseSy)
+        val baseOtherBoxesBmp = extractOtherFaceBoxes(baseplate).map { b ->
+            FaceBox(b.left * baseSx, b.top * baseSy, b.right * baseSx, b.bottom * baseSy)
+        }
+        return BaseplateVisualMatcher.prepareVisualBaseplate(
+            baseplateBitmap = baseplateBmp,
+            baseplateAlignment = baseAlignBmp,
+            baseOtherBoxes = baseOtherBoxesBmp
+        )
+    }
+
+    private fun prepareRefinerBaseplateFor(
+        baseplate: PhotoEntry,
+        baseplateBmp: Bitmap
+    ): BaseplateRegistrationRefiner.PreparedBaseplate? {
+        val baseAlignFull = baseplate.manualAlignment
+            ?: baseplate.activeFace?.unrefinedAlignment
+            ?: baseplate.activeAlignment
+            ?: return null
+        val baseSx = baseplateBmp.width.toFloat() / baseplate.width.coerceAtLeast(1)
+        val baseSy = baseplateBmp.height.toFloat() / baseplate.height.coerceAtLeast(1)
+        val baseAlignBmp = scaleAlignment(baseAlignFull, baseSx, baseSy)
+        val baseOtherBoxesBmp = extractOtherFaceBoxes(baseplate).map { b ->
+            FaceBox(b.left * baseSx, b.top * baseSy, b.right * baseSx, b.bottom * baseSy)
+        }
+        return BaseplateRegistrationRefiner.prepareBaseplate(
+            baseplateBitmap = baseplateBmp,
+            baseplateAlignment = baseAlignBmp,
+            baseOtherBoxes = baseOtherBoxesBmp
+        )
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun <T> matchAndRefineBatchInParallel(
+        items: List<T>,
+        entryOf: (T) -> PhotoEntry,
+        fileOf: (T) -> File,
+        preparedVisual: BaseplateVisualMatcher.PreparedVisualBaseplate
+    ): List<Pair<PhotoEntry, Float?>> {
+        if (items.size <= 1) {
+            return items.map { item ->
+                matchAndRefineEntryWithPreparedBaseplate(entryOf(item), fileOf(item), preparedVisual)
+            }
+        }
+        val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val dispatcher = Dispatchers.Default.limitedParallelism(workerCount)
+        return coroutineScope {
+            items.map { item ->
+                async(dispatcher) {
+                    matchAndRefineEntryWithPreparedBaseplate(entryOf(item), fileOf(item), preparedVisual)
+                }
+            }.awaitAll()
+        }
+    }
+
+    private fun matchAndRefineEntryWithPreparedBaseplate(
+        entry: PhotoEntry,
+        entryFile: File,
+        preparedVisual: BaseplateVisualMatcher.PreparedVisualBaseplate
+    ): Pair<PhotoEntry, Float?> {
+        val candFace = entry.activeFace ?: return entry to null
+        if (entry.manualAlignment != null) return entry to null
 
         val rawCandAlign = candFace.unrefinedAlignment
-        val candBmp = ImageUtils.decodeSampledBitmap(entryFile, 1200) ?: return entry
+        val candBmp = ImageUtils.decodeSampledBitmap(entryFile, 1200) ?: return entry to null
         return try {
-            val baseSx = baseplateBmp.width.toFloat() / baseplate.width.coerceAtLeast(1)
-            val baseSy = baseplateBmp.height.toFloat() / baseplate.height.coerceAtLeast(1)
-            val baseAlignBmp = scaleAlignment(baseAlignFull, baseSx, baseSy)
-            val baseOtherBoxesBmp = extractOtherFaceBoxes(baseplate).map { b ->
-                FaceBox(b.left * baseSx, b.top * baseSy, b.right * baseSx, b.bottom * baseSy)
-            }
-
             val candSx = candBmp.width.toFloat() / entry.width.coerceAtLeast(1)
             val candSy = candBmp.height.toFloat() / entry.height.coerceAtLeast(1)
             val candAlignBmp = scaleAlignment(rawCandAlign, candSx, candSy)
@@ -1282,12 +1822,46 @@ class AgelapseRepository(
                 FaceBox(b.left * candSx, b.top * candSy, b.right * candSx, b.bottom * candSy)
             }
 
-            val refinedBmp = BaseplateRegistrationRefiner.refineToBaseplate(
-                baseplateBitmap = baseplateBmp,
-                baseplateAlignment = baseAlignBmp,
+            val match = BaseplateVisualMatcher.matchToPreparedBaseplate(
+                preparedBaseplate = preparedVisual,
                 candidateBitmap = candBmp,
                 candidateAlignment = candAlignBmp,
-                baseOtherBoxes = baseOtherBoxesBmp,
+                candOtherBoxes = candOtherBoxesBmp
+            )
+            val refinedFull = scaleAlignment(match.refinedAlignment, 1f / candSx, 1f / candSy)
+            val updatedFaces = entry.faces.mapIndexed { idx, f ->
+                if (idx == entry.selectedFaceIndex) {
+                    f.copy(alignment = refinedFull, rawAlignment = rawCandAlign)
+                } else f
+            }
+            entry.copy(faces = updatedFaces) to match.visualScore
+        } finally {
+            candBmp.recycle()
+        }
+    }
+
+    private fun refineEntryWithPreparedBaseplate(
+        entry: PhotoEntry,
+        entryFile: File,
+        preparedBaseplate: BaseplateRegistrationRefiner.PreparedBaseplate
+    ): PhotoEntry {
+        val candFace = entry.activeFace ?: return entry
+        if (entry.manualAlignment != null) return entry
+
+        val rawCandAlign = candFace.unrefinedAlignment
+        val candBmp = ImageUtils.decodeSampledBitmap(entryFile, 1200) ?: return entry
+        return try {
+            val candSx = candBmp.width.toFloat() / entry.width.coerceAtLeast(1)
+            val candSy = candBmp.height.toFloat() / entry.height.coerceAtLeast(1)
+            val candAlignBmp = scaleAlignment(rawCandAlign, candSx, candSy)
+            val candOtherBoxesBmp = extractOtherFaceBoxes(entry).map { b ->
+                FaceBox(b.left * candSx, b.top * candSy, b.right * candSx, b.bottom * candSy)
+            }
+
+            val refinedBmp = BaseplateRegistrationRefiner.refineToPreparedBaseplate(
+                preparedBaseplate = preparedBaseplate,
+                candidateBitmap = candBmp,
+                candidateAlignment = candAlignBmp,
                 candOtherBoxes = candOtherBoxesBmp
             )
             val refinedFull = scaleAlignment(refinedBmp, 1f / candSx, 1f / candSy)
@@ -1300,6 +1874,31 @@ class AgelapseRepository(
         } finally {
             candBmp.recycle()
         }
+    }
+
+    /**
+     * Sub-pixel aligns [entry] against [baseplateBmp] AND computes direct face-interior visual
+     * similarity (aligned edge orientation + multi-zone flicker wobble + local-contrast NCC)
+     * in a single pass.
+     */
+    private fun matchAndRefineEntryWithLoadedBaseplate(
+        entry: PhotoEntry,
+        entryFile: File,
+        baseplate: PhotoEntry,
+        baseplateBmp: Bitmap
+    ): Pair<PhotoEntry, Float?> {
+        val prepared = prepareVisualBaseplateFor(baseplate, baseplateBmp) ?: return entry to null
+        return matchAndRefineEntryWithPreparedBaseplate(entry, entryFile, prepared)
+    }
+
+    private fun refineEntryWithLoadedBaseplate(
+        entry: PhotoEntry,
+        entryFile: File,
+        baseplate: PhotoEntry,
+        baseplateBmp: Bitmap
+    ): PhotoEntry {
+        val prepared = prepareRefinerBaseplateFor(baseplate, baseplateBmp) ?: return entry
+        return refineEntryWithPreparedBaseplate(entry, entryFile, prepared)
     }
 
     private fun scaleAlignment(a: FaceAlignment, sx: Float, sy: Float): FaceAlignment {
@@ -1573,6 +2172,13 @@ class AgelapseRepository(
                     cameraPreferHdr = s.optBoolean("cameraPreferHdr", true),
                     cameraGhostScale = s.optDouble("cameraGhostScale", 1.0).toFloat().coerceIn(0.7f, 1.4f),
                     useNativeCameraByDefault = s.optBoolean("useNativeCameraByDefault", true),
+                    shootBatchCameraMode = if (s.has("shootBatchCameraMode")) {
+                        enumOrDefault(s.optString("shootBatchCameraMode"), ShootBatchCameraMode.NATIVE_GALLERY)
+                    } else if (s.optBoolean("useNativeCameraByDefault", true)) {
+                        ShootBatchCameraMode.NATIVE_GALLERY
+                    } else {
+                        ShootBatchCameraMode.BUILT_IN
+                    },
                     autoDetectCameraRoll = s.optBoolean("autoDetectCameraRoll", true),
                     offerTrashRejectedShots = s.optBoolean("offerTrashRejectedShots", true)
                 )
@@ -1612,6 +2218,7 @@ class AgelapseRepository(
                 put("cameraPreferHdr", s.cameraPreferHdr)
                 put("cameraGhostScale", s.cameraGhostScale.toDouble())
                 put("useNativeCameraByDefault", s.useNativeCameraByDefault)
+                put("shootBatchCameraMode", s.shootBatchCameraMode.name)
                 put("autoDetectCameraRoll", s.autoDetectCameraRoll)
                 put("offerTrashRejectedShots", s.offerTrashRejectedShots)
             })
@@ -1751,6 +2358,7 @@ class AgelapseRepository(
         put("excluded", p.excluded)
         put("extraRotationDeg", p.extraRotationDeg)
         p.manualAlignment?.let { put("manualAlignment", serializeAlignment(it)) }
+        p.manualLighting?.let { put("manualLighting", serializeLighting(it)) }
         put("faces", JSONArray().apply {
             p.faces.forEach { put(serializeFace(it)) }
         })
@@ -1772,10 +2380,29 @@ class AgelapseRepository(
             faces = faces,
             selectedFaceIndex = obj.optInt("selectedFaceIndex", -1),
             manualAlignment = obj.optJSONObject("manualAlignment")?.let { deserializeAlignment(it) },
+            manualLighting = obj.optJSONObject("manualLighting")?.let { deserializeLighting(it) },
             excluded = obj.optBoolean("excluded", false),
             extraRotationDeg = obj.optInt("extraRotationDeg", 0)
         )
     }
+
+    private fun serializeLighting(l: LightingStats): JSONObject = JSONObject().apply {
+        put("luma", l.meanLuma.toDouble())
+        put("r", l.meanR.toDouble())
+        put("g", l.meanG.toDouble())
+        put("b", l.meanB.toDouble())
+        if (l.lumaSpread > 0f) put("spread", l.lumaSpread.toDouble())
+        if (l.sampledV2) put("v2", true)
+    }
+
+    private fun deserializeLighting(l: JSONObject): LightingStats = LightingStats(
+        meanLuma = l.optDouble("luma", 0.5).toFloat(),
+        meanR = l.optDouble("r", 0.5).toFloat(),
+        meanG = l.optDouble("g", 0.5).toFloat(),
+        meanB = l.optDouble("b", 0.5).toFloat(),
+        lumaSpread = l.optDouble("spread", 0.0).toFloat().coerceAtLeast(0f),
+        sampledV2 = l.optBoolean("v2", false)
+    )
 
     private fun serializeFace(f: DetectedFace): JSONObject = JSONObject().apply {
         put("index", f.index)
@@ -1787,17 +2414,13 @@ class AgelapseRepository(
         })
         put("alignment", serializeAlignment(f.alignment))
         f.rawAlignment?.let { put("rawAlignment", serializeAlignment(it)) }
-        put("lighting", JSONObject().apply {
-            put("luma", f.lighting.meanLuma.toDouble())
-            put("r", f.lighting.meanR.toDouble())
-            put("g", f.lighting.meanG.toDouble())
-            put("b", f.lighting.meanB.toDouble())
-        })
+        put("lighting", serializeLighting(f.lighting))
         put("descriptor", JSONArray().apply { f.descriptor.forEach { put(it.toDouble()) } })
         put("leftOpen", f.leftEyeOpenProb.toDouble())
         put("rightOpen", f.rightEyeOpenProb.toDouble())
         put("smiling", f.smilingProb.toDouble())
         put("sharpness", f.sharpnessScore.toDouble())
+        f.metrics?.let { put("metrics", serializeFaceMetrics(it)) }
     }
 
     private fun deserializeFace(obj: JSONObject): DetectedFace {
@@ -1814,20 +2437,46 @@ class AgelapseRepository(
                 bottom = b.getDouble("b").toFloat()
             ),
             alignment = deserializeAlignment(obj.getJSONObject("alignment")),
-            lighting = if (l != null) {
-                LightingStats(
-                    meanLuma = l.optDouble("luma", 0.5).toFloat(),
-                    meanR = l.optDouble("r", 0.5).toFloat(),
-                    meanG = l.optDouble("g", 0.5).toFloat(),
-                    meanB = l.optDouble("b", 0.5).toFloat()
-                )
-            } else LightingStats(),
+            lighting = l?.let { deserializeLighting(it) } ?: LightingStats(),
             descriptor = desc,
             leftEyeOpenProb = obj.optDouble("leftOpen", 1.0).toFloat(),
             rightEyeOpenProb = obj.optDouble("rightOpen", 1.0).toFloat(),
             smilingProb = obj.optDouble("smiling", 0.2).toFloat(),
             sharpnessScore = obj.optDouble("sharpness", 0.8).toFloat(),
-            rawAlignment = obj.optJSONObject("rawAlignment")?.let { deserializeAlignment(it) }
+            rawAlignment = obj.optJSONObject("rawAlignment")?.let { deserializeAlignment(it) },
+            metrics = obj.optJSONObject("metrics")?.let { deserializeFaceMetrics(it) }
+        )
+    }
+
+    private fun serializeFaceMetrics(m: FaceMetrics): JSONObject = JSONObject().apply {
+        fun safeDouble(v: Float, fallback: Double = 0.0): Double =
+            if (v.isFinite()) v.toDouble() else fallback
+
+        put("mesh", m.has3DMesh)
+        put("bonyPts", JSONArray().apply {
+            m.bonyLandmarks.forEach { put(safeDouble(it)) }
+        })
+        put("myaw", safeDouble(m.meshYawDeg))
+        put("mpitch", safeDouble(m.meshPitchDeg))
+        put("nd", safeDouble(m.noseDepthRatio, 0.35))
+        put("lEar", safeDouble(m.leftEyeAspectRatio, 0.28))
+        put("rEar", safeDouble(m.rightEyeAspectRatio, 0.28))
+        put("fSharp", safeDouble(m.faceSharpness, 0.75))
+    }
+
+    private fun deserializeFaceMetrics(obj: JSONObject): FaceMetrics? {
+        val ptsArr = obj.optJSONArray("bonyPts") ?: return null
+        val pts = FloatArray(ptsArr.length()) { i -> ptsArr.optDouble(i, 0.0).toFloat() }
+        val hasMesh = obj.optBoolean("mesh", false) && pts.size >= FaceMetricsExtractor.BONY_FLOAT_COUNT
+        return FaceMetrics(
+            has3DMesh = hasMesh,
+            bonyLandmarks = pts,
+            meshYawDeg = obj.optDouble("myaw", 0.0).toFloat(),
+            meshPitchDeg = obj.optDouble("mpitch", 0.0).toFloat(),
+            noseDepthRatio = obj.optDouble("nd", 0.35).toFloat(),
+            leftEyeAspectRatio = obj.optDouble("lEar", 0.28).toFloat(),
+            rightEyeAspectRatio = obj.optDouble("rEar", 0.28).toFloat(),
+            faceSharpness = obj.optDouble("fSharp", 0.75).toFloat()
         )
     }
 

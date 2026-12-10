@@ -39,12 +39,17 @@ fun PhotoGridThumbnail(
     sizePx: Int = 340,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val cacheDir = context.cacheDir
     val alignment = photo.activeAlignment
-    val cacheKey = remember(projectId, photo.id, aligned, alignment, sizePx) {
+    val lastMod = remember(file.absolutePath, photo.fileName, photo.extraRotationDeg) {
+        file.lastModified()
+    }
+    val cacheKey = remember(projectId, photo.id, aligned, alignment, sizePx, lastMod) {
         if (aligned && alignment != null) {
-            "$projectId:${photo.id}:aligned:${alignment.eyeCenterX.toInt()}:${alignment.eyeCenterY.toInt()}:${alignment.rollDeg.toInt()}:$sizePx"
+            "$projectId:${photo.id}:aligned:${alignment.eyeCenterX.toInt()}:${alignment.eyeCenterY.toInt()}:${alignment.effectiveEyeDist.toInt()}:${alignment.rollDeg.toInt()}:$sizePx:$lastMod"
         } else {
-            "$projectId:${photo.id}:orig:$sizePx"
+            "$projectId:${photo.id}:orig:$sizePx:$lastMod"
         }
     }
 
@@ -54,6 +59,8 @@ fun PhotoGridThumbnail(
         if (bitmap != null) return@LaunchedEffect
         val loaded = withContext(Dispatchers.Default) {
             ImageUtils.getCachedBitmap(cacheKey)?.let { return@withContext it }
+            ImageUtils.getDiskCachedThumbnail(cacheDir, cacheKey)?.let { return@withContext it }
+
             val src = ImageUtils.decodeSampledBitmap(file, if (aligned) sizePx * 2 else sizePx)
                 ?: return@withContext null
             val result = if (aligned && alignment != null) {
@@ -90,6 +97,7 @@ fun PhotoGridThumbnail(
                 src
             }
             ImageUtils.putCachedBitmap(cacheKey, result)
+            ImageUtils.putDiskCachedThumbnail(cacheDir, cacheKey, result)
             result
         }
         bitmap = loaded

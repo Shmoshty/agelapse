@@ -10,6 +10,7 @@ import android.util.LruCache
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -18,6 +19,10 @@ import kotlin.math.max
 object ImageUtils {
 
     private const val MAX_STORED_LONG_EDGE = 2048
+    private const val MAX_DISK_THUMB_CACHE_BYTES = 32L * 1024L * 1024L
+    private const val DISK_THUMB_CACHE_DIR = "thumb_cache_v1"
+    private val FILENAME_TIMESTAMP_REGEX = Regex("""(20\d{2})(\d{2})(\d{2})[_T-](\d{2})(\d{2})(\d{2})""")
+    private val diskCacheWriteCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     private val memoryCache: LruCache<String, Bitmap> by lazy {
         val maxKb = (Runtime.getRuntime().maxMemory() / 1024).toInt()
@@ -51,24 +56,110 @@ object ImageUtils {
         memoryCache.evictAll()
     }
 
+    private fun diskThumbFile(cacheDir: File, cacheKey: String): File {
+        val dir = File(cacheDir, DISK_THUMB_CACHE_DIR)
+        val digest = MessageDigest.getInstance("SHA-256").digest(cacheKey.toByteArray(Charsets.UTF_8))
+        val hex = buildString(32) {
+            for (i in 0 until 16) {
+                val b = digest[i].toInt() and 0xFF
+                append("0123456789abcdef"[b ushr 4])
+                append("0123456789abcdef"[b and 0x0F])
+            }
+        }
+        return File(dir, "$hex.jpg")
+    }
+
+    fun getDiskCachedThumbnail(cacheDir: File, cacheKey: String): Bitmap? {
+        val file = diskThumbFile(cacheDir, cacheKey)
+        if (!file.exists()) return null
+        val bmp = runCatching {
+            BitmapFactory.decodeFile(
+                file.absolutePath,
+                BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+            )
+        }.getOrNull()
+        if (bmp != null) {
+            runCatching { file.setLastModified(System.currentTimeMillis()) }
+            putCachedBitmap(cacheKey, bmp)
+        } else {
+            runCatching { file.delete() }
+        }
+        return bmp
+    }
+
+    fun putDiskCachedThumbnail(cacheDir: File, cacheKey: String, bitmap: Bitmap) {
+        if (bitmap.isRecycled) return
+        val file = diskThumbFile(cacheDir, cacheKey)
+        runCatching {
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            FileOutputStream(tmp).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+            if (diskCacheWriteCount.incrementAndGet() % 32 == 0) {
+                pruneDiskThumbCache(file.parentFile)
+            }
+        }
+    }
+
+    fun clearDiskThumbnailCache(cacheDir: File) {
+        runCatching { File(cacheDir, DISK_THUMB_CACHE_DIR).deleteRecursively() }
+    }
+
+    private fun pruneDiskThumbCache(dir: File?) {
+        if (dir == null || !dir.isDirectory) return
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        var totalBytes = files.sumOf { it.length() }
+        if (totalBytes <= MAX_DISK_THUMB_CACHE_BYTES) return
+        val targetBytes = (MAX_DISK_THUMB_CACHE_BYTES * 3L) / 4L
+        for (f in files.sortedBy { it.lastModified() }) {
+            if (totalBytes <= targetBytes) break
+            val len = f.length()
+            if (f.delete()) {
+                totalBytes -= len
+            }
+        }
+    }
+
     data class ImportedImageResult(
         val width: Int,
         val height: Int,
         val capturedAtMillis: Long,
-        val hasReliableDate: Boolean
+        val hasReliableDate: Boolean,
+        val analysisBitmap: Bitmap? = null
+    )
+
+    data class NormalizedFileResult(
+        val width: Int,
+        val height: Int,
+        val capturedAtMillis: Long,
+        val analysisBitmap: Bitmap? = null
+    )
+
+    private data class ExifMetadata(
+        val orientation: Int,
+        val capturedAtMillis: Long?
     )
 
     /**
      * Decodes a source URI into an upright, high-resolution JPEG stored at [destFile],
      * returning dimensions, capture timestamp, and whether a real capture date was found.
+     * When [analysisMaxLongEdge] > 0, also returns an in-memory downscaled bitmap so callers
+     * can run face analysis immediately without re-decoding the JPEG from disk.
      */
     fun importUriToJpeg(
         contentResolver: ContentResolver,
         uri: Uri,
-        destFile: File
+        destFile: File,
+        analysisMaxLongEdge: Int = 0
     ): ImportedImageResult? {
-        val orientation = readExifOrientation(contentResolver, uri)
-        val parsedDate = readExifDateMillis(contentResolver, uri)
+        val meta = readExifMetadata(contentResolver, uri)
+        val orientation = meta.orientation
+        val parsedDate = meta.capturedAtMillis
         val hasReliableDate = parsedDate != null
         val capturedAt = parsedDate ?: System.currentTimeMillis()
 
@@ -89,19 +180,30 @@ object ImageUtils {
         val upright = applyExifOrientationAndCap(raw, orientation, MAX_STORED_LONG_EDGE)
         if (upright !== raw) raw.recycle()
 
+        var transferOwnership = false
         return try {
             destFile.parentFile?.mkdirs()
             FileOutputStream(destFile).use { out ->
                 upright.compress(Bitmap.CompressFormat.JPEG, 95, out)
             }
+            val analysisBmp = if (analysisMaxLongEdge > 0) {
+                val scaled = scaleDownIfExceeds(upright, analysisMaxLongEdge)
+                if (scaled === upright) transferOwnership = true
+                scaled
+            } else {
+                null
+            }
             ImportedImageResult(
                 width = upright.width,
                 height = upright.height,
                 capturedAtMillis = capturedAt,
-                hasReliableDate = hasReliableDate
+                hasReliableDate = hasReliableDate,
+                analysisBitmap = analysisBmp
             )
         } finally {
-            upright.recycle()
+            if (!transferOwnership) {
+                upright.recycle()
+            }
         }
     }
 
@@ -109,6 +211,14 @@ object ImageUtils {
      * Normalizes an already-saved file (e.g. from CameraX capture) to upright orientation and max edge.
      */
     fun normalizeFileInPlace(file: File): Triple<Int, Int, Long>? {
+        val res = normalizeFileInPlaceWithBitmap(file, analysisMaxLongEdge = 0) ?: return null
+        return Triple(res.width, res.height, res.capturedAtMillis)
+    }
+
+    fun normalizeFileInPlaceWithBitmap(
+        file: File,
+        analysisMaxLongEdge: Int = 1400
+    ): NormalizedFileResult? {
         val exif = runCatching { ExifInterface(file.absolutePath) }.getOrNull()
         val orientation = exif?.getAttributeInt(
             ExifInterface.TAG_ORIENTATION,
@@ -132,6 +242,7 @@ object ImageUtils {
         val upright = applyExifOrientationAndCap(raw, orientation, MAX_STORED_LONG_EDGE)
         if (upright !== raw) raw.recycle()
 
+        var transferOwnership = false
         return try {
             val tmp = File(file.parentFile, "${file.name}.tmp")
             FileOutputStream(tmp).use { out ->
@@ -141,10 +252,33 @@ object ImageUtils {
                 tmp.copyTo(file, overwrite = true)
                 tmp.delete()
             }
-            Triple(upright.width, upright.height, capturedAt)
+            val analysisBmp = if (analysisMaxLongEdge > 0) {
+                val scaled = scaleDownIfExceeds(upright, analysisMaxLongEdge)
+                if (scaled === upright) transferOwnership = true
+                scaled
+            } else {
+                null
+            }
+            NormalizedFileResult(
+                width = upright.width,
+                height = upright.height,
+                capturedAtMillis = capturedAt,
+                analysisBitmap = analysisBmp
+            )
         } finally {
-            upright.recycle()
+            if (!transferOwnership) {
+                upright.recycle()
+            }
         }
+    }
+
+    private fun scaleDownIfExceeds(src: Bitmap, maxEdge: Int): Bitmap {
+        val longEdge = max(src.width, src.height)
+        if (longEdge <= maxEdge) return src
+        val scale = maxEdge.toFloat() / longEdge.toFloat()
+        val w = (src.width * scale).toInt().coerceAtLeast(1)
+        val h = (src.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, w, h, true)
     }
 
     /**
@@ -170,7 +304,11 @@ object ImageUtils {
         }
     }
 
-    fun decodeSampledBitmap(file: File, maxLongEdge: Int): Bitmap? {
+    fun decodeSampledBitmap(
+        file: File,
+        maxLongEdge: Int,
+        preferredConfig: Bitmap.Config = Bitmap.Config.ARGB_8888
+    ): Bitmap? {
         if (!file.exists()) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
@@ -181,7 +319,7 @@ object ImageUtils {
             file.absolutePath,
             BitmapFactory.Options().apply {
                 inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredConfig = preferredConfig
             }
         )
     }
@@ -268,16 +406,25 @@ object ImageUtils {
         }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
     }
 
-    private fun readExifDateMillis(cr: ContentResolver, uri: Uri): Long? {
-        val exifDate = runCatching {
+    private fun readExifMetadata(cr: ContentResolver, uri: Uri): ExifMetadata {
+        var orientation = ExifInterface.ORIENTATION_NORMAL
+        var exifDate: Long? = null
+        runCatching {
             cr.openInputStream(uri)?.use { stream ->
-                parseExifDate(ExifInterface(stream))
+                val exif = ExifInterface(stream)
+                orientation = exif.getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+                exifDate = parseExifDate(exif)
             }
-        }.getOrNull()
-        if (exifDate != null) return exifDate
+        }
+        if (exifDate != null) {
+            return ExifMetadata(orientation = orientation, capturedAtMillis = exifDate)
+        }
 
         // Fallback to MediaStore DATE_TAKEN, DISPLAY_NAME timestamp, then DATE_MODIFIED
-        return runCatching {
+        val fallbackDate = runCatching {
             cr.query(
                 uri,
                 arrayOf(
@@ -300,6 +447,8 @@ object ImageUtils {
                 null
             }
         }.getOrNull() ?: parseTimestampFromFileName(uri.lastPathSegment)
+
+        return ExifMetadata(orientation = orientation, capturedAtMillis = fallbackDate)
     }
 
     /**
@@ -308,7 +457,7 @@ object ImageUtils {
      */
     internal fun parseTimestampFromFileName(name: String?): Long? {
         if (name.isNullOrBlank()) return null
-        val match = Regex("""(20\d{2})(\d{2})(\d{2})[_T-](\d{2})(\d{2})(\d{2})""").find(name)
+        val match = FILENAME_TIMESTAMP_REGEX.find(name)
             ?: return null
         val (y, mo, d, h, mi, s) = match.destructured
         val sdf = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply {

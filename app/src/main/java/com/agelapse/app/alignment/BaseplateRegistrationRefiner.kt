@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import com.agelapse.app.model.FaceAlignment
 import com.agelapse.app.model.FaceBox
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -33,6 +34,8 @@ object BaseplateRegistrationRefiner {
     private const val CANONICAL_FACE_SIZE = 0.26f
     private const val CANONICAL_EYE_Y = 0.43f
 
+    private val defaultMaskCache = ConcurrentHashMap<Int, FloatArray>()
+
     data class RegistrationDelta(
         val tx: Float,       // shift in 192x192 aligned space
         val ty: Float,
@@ -42,6 +45,157 @@ object BaseplateRegistrationRefiner {
         val nccAfter: Float,
         val accepted: Boolean
     )
+
+    internal class PreparedLevel(
+        val size: Int,
+        val scaleRatio: Double,
+        val px: Double,
+        val py: Double,
+        val maxIters: Int,
+        val activeCount: Int,
+        val activeDx: DoubleArray,
+        val activeDy: DoubleArray,
+        val activeW: DoubleArray,
+        val activeT: DoubleArray,
+        val activeJ0: DoubleArray,
+        val activeJ1: DoubleArray,
+        val activeJ2: DoubleArray,
+        val activeJ3: DoubleArray
+    )
+
+    internal class PreparedNccData(
+        val size: Int,
+        val px: Double,
+        val py: Double,
+        val count: Int,
+        val dx: DoubleArray,
+        val dy: DoubleArray,
+        val w: DoubleArray,
+        val baseDiff: DoubleArray,
+        val sumW: Double,
+        val denA: Double
+    )
+
+    /**
+     * Immutable, thread-safe precomputed Baseplate pyramid + Jacobians so batch scoring and
+     * whole-project refinement never re-render, re-blur, or re-differentiate the Baseplate.
+     */
+    class PreparedBaseplate internal constructor(
+        internal val fullSize: Int,
+        internal val baseFullGray: FloatArray,
+        internal val baseMatrix: Matrix?,
+        internal val baseOtherBoxes: List<FaceBox>,
+        internal val maskFull: FloatArray,
+        internal val maskHalf: FloatArray,
+        internal val baseFullNorm: FloatArray,
+        internal val baseHalfNorm: FloatArray,
+        internal val levelHalf: PreparedLevel,
+        internal val levelFull: PreparedLevel,
+        internal val nccData: PreparedNccData
+    )
+
+    fun prepareBaseplate(
+        baseplateBitmap: Bitmap,
+        baseplateAlignment: FaceAlignment,
+        baseOtherBoxes: List<FaceBox> = emptyList(),
+        fullSize: Int = FULL_SIZE
+    ): PreparedBaseplate {
+        val baseMatrix = buildCanonicalMatrix(baseplateBitmap.width, baseplateBitmap.height, baseplateAlignment, fullSize)
+        val basePatch = renderCanonicalPatch(baseplateBitmap, baseMatrix, fullSize)
+        val baseGray = try {
+            bitmapToGrayFloat(basePatch)
+        } finally {
+            basePatch.recycle()
+        }
+        val excludedBase = if (baseOtherBoxes.isNotEmpty()) {
+            buildExcludedMask(
+                size = fullSize,
+                baseMatrix = baseMatrix,
+                baseOtherBoxes = baseOtherBoxes,
+                candMatrix = baseMatrix,
+                candOtherBoxes = emptyList()
+            )
+        } else null
+        return prepareBaseplateFromGray(
+            baseFullGray = baseGray,
+            fullSize = fullSize,
+            excludedMaskFull = excludedBase,
+            baseMatrix = baseMatrix,
+            baseOtherBoxes = baseOtherBoxes
+        )
+    }
+
+    internal fun prepareBaseplateFromGray(
+        baseFullGray: FloatArray,
+        fullSize: Int = FULL_SIZE,
+        excludedMaskFull: BooleanArray? = null,
+        baseMatrix: Matrix? = null,
+        baseOtherBoxes: List<FaceBox> = emptyList()
+    ): PreparedBaseplate {
+        val halfSize = fullSize / 2
+        val baseHalf = downsample2x(baseFullGray, fullSize)
+        val excludedHalf = excludedMaskFull?.let { downsampleExcludedMask2x(it, fullSize) }
+
+        val maskFull = getOrBuildRigidFaceMask(fullSize, excludedMaskFull)
+        val maskHalf = getOrBuildRigidFaceMask(halfSize, excludedHalf)
+
+        val baseFullNorm = localContrastNorm(baseFullGray, fullSize, radius = 5, mask = maskFull)
+        val baseHalfNorm = localContrastNorm(baseHalf, halfSize, radius = 3, mask = maskHalf)
+
+        val levelHalf = buildPreparedLevel(halfSize, fullSize, baseHalfNorm, maskHalf, maxIters = 12)
+        val levelFull = buildPreparedLevel(fullSize, fullSize, baseFullNorm, maskFull, maxIters = 12)
+        val nccData = buildPreparedNccData(baseFullNorm, maskFull, fullSize)
+
+        return PreparedBaseplate(
+            fullSize = fullSize,
+            baseFullGray = baseFullGray,
+            baseMatrix = baseMatrix,
+            baseOtherBoxes = baseOtherBoxes,
+            maskFull = maskFull,
+            maskHalf = maskHalf,
+            baseFullNorm = baseFullNorm,
+            baseHalfNorm = baseHalfNorm,
+            levelHalf = levelHalf,
+            levelFull = levelFull,
+            nccData = nccData
+        )
+    }
+
+    /**
+     * Fast path: refines [candidateBitmap] against a precomputed [preparedBaseplate].
+     */
+    fun refineToPreparedBaseplate(
+        preparedBaseplate: PreparedBaseplate,
+        candidateBitmap: Bitmap,
+        candidateAlignment: FaceAlignment,
+        candOtherBoxes: List<FaceBox> = emptyList()
+    ): FaceAlignment {
+        val size = preparedBaseplate.fullSize
+        val candMatrix = buildCanonicalMatrix(candidateBitmap.width, candidateBitmap.height, candidateAlignment, size)
+        val candPatch = renderCanonicalPatch(candidateBitmap, candMatrix, size)
+        return try {
+            val candGray = bitmapToGrayFloat(candPatch)
+            val delta = if (candOtherBoxes.isEmpty()) {
+                solveWithPreparedBaseplate(preparedBaseplate, candGray)
+            } else {
+                val excludedMask = buildExcludedMask(
+                    size = size,
+                    baseMatrix = preparedBaseplate.baseMatrix ?: candMatrix,
+                    baseOtherBoxes = preparedBaseplate.baseOtherBoxes,
+                    candMatrix = candMatrix,
+                    candOtherBoxes = candOtherBoxes
+                )
+                solveMultiScaleSimilarity(preparedBaseplate.baseFullGray, candGray, size, excludedMask)
+            }
+            if (!delta.accepted) {
+                candidateAlignment
+            } else {
+                applyDeltaToAlignment(candidateAlignment, delta)
+            }
+        } finally {
+            candPatch.recycle()
+        }
+    }
 
     /**
      * Refines [candidateAlignment] directly against [baseplateBitmap] + [baseplateAlignment].
@@ -85,6 +239,18 @@ object BaseplateRegistrationRefiner {
         }
     }
 
+    fun solveWithPreparedBaseplate(
+        prepared: PreparedBaseplate,
+        candFullGray: FloatArray
+    ): RegistrationDelta {
+        val fullSize = prepared.fullSize
+        val halfSize = fullSize / 2
+        val candHalf = downsample2x(candFullGray, fullSize)
+        val candFullNorm = localContrastNorm(candFullGray, fullSize, radius = 5, mask = prepared.maskFull)
+        val candHalfNorm = localContrastNorm(candHalf, halfSize, radius = 3, mask = prepared.maskHalf)
+        return solvePreparedInternal(prepared, candHalfNorm, candFullNorm)
+    }
+
     /**
      * Pure-JVM entry point for unit testing and direct float-gray registration.
      */
@@ -94,125 +260,98 @@ object BaseplateRegistrationRefiner {
         fullSize: Int = FULL_SIZE,
         excludedMaskFull: BooleanArray? = null
     ): RegistrationDelta {
-        val halfSize = fullSize / 2
-        val baseHalf = downsample2x(baseFullGray, fullSize)
-        val candHalf = downsample2x(candFullGray, fullSize)
-        val excludedHalf = excludedMaskFull?.let { downsampleExcludedMask2x(it, fullSize) }
+        val prepared = prepareBaseplateFromGray(baseFullGray, fullSize, excludedMaskFull)
+        return solveWithPreparedBaseplate(prepared, candFullGray)
+    }
 
-        val maskFull = buildRigidFaceMask(fullSize, excludedMaskFull)
-        val maskHalf = buildRigidFaceMask(halfSize, excludedHalf)
-
-        val baseFullNorm = localContrastNorm(baseFullGray, fullSize, radius = 5, mask = maskFull)
-        val candFullNorm = localContrastNorm(candFullGray, fullSize, radius = 5, mask = maskFull)
-        val baseHalfNorm = localContrastNorm(baseHalf, halfSize, radius = 3, mask = maskHalf)
-        val candHalfNorm = localContrastNorm(candHalf, halfSize, radius = 3, mask = maskHalf)
-
-        val nccBefore = computeWeightedNcc(baseFullNorm, candFullNorm, maskFull, fullSize, 0f, 0f, 0f, 0f)
+    private fun solvePreparedInternal(
+        prepared: PreparedBaseplate,
+        candHalfNorm: FloatArray,
+        candFullNorm: FloatArray
+    ): RegistrationDelta {
+        val nccScratch = DoubleArray(prepared.nccData.count)
+        val nccBefore = computePreparedWeightedNcc(prepared.nccData, candFullNorm, 0f, 0f, 0f, 0f, nccScratch)
 
         var tx = 0.0
         var ty = 0.0
         var ds = 0.0
         var th = 0.0
 
-        val levels = arrayOf(
-            Triple(halfSize, baseHalfNorm, candHalfNorm) to Pair(maskHalf, 12),
-            Triple(fullSize, baseFullNorm, candFullNorm) to Pair(maskFull, 12)
-        )
+        val hMat = DoubleArray(16)
+        val bVec = DoubleArray(4)
 
-        for ((triple, meta) in levels) {
-            val size = triple.first
-            val tImg = triple.second
-            val iImg = triple.third
-            val mask = meta.first
-            val maxIters = meta.second
-            val scaleRatio = size.toDouble() / fullSize.toDouble()
-            val px = size * 0.5
-            val py = size * CANONICAL_EYE_Y.toDouble()
+        for (levelIdx in 0 until 2) {
+            val level = if (levelIdx == 0) prepared.levelHalf else prepared.levelFull
+            val iImg = if (levelIdx == 0) candHalfNorm else candFullNorm
+            val size = level.size
+            val scaleRatio = level.scaleRatio
+            val px = level.px
+            val py = level.py
+            val count = level.activeCount
+            val aDx = level.activeDx
+            val aDy = level.activeDy
+            val aW = level.activeW
+            val aT = level.activeT
+            val aJ0 = level.activeJ0
+            val aJ1 = level.activeJ1
+            val aJ2 = level.activeJ2
+            val aJ3 = level.activeJ3
 
-            val txGrad = FloatArray(size * size)
-            val tyGrad = FloatArray(size * size)
-            computeGradients(tImg, size, txGrad, tyGrad)
-
-            // Precompute steepest-descent Jacobian columns [J0, J1, J2, J3]
-            val n = size * size
-            val j0 = txGrad
-            val j1 = tyGrad
-            val j2 = FloatArray(n)
-            val j3 = FloatArray(n)
-            for (y in 0 until size) {
-                val dyP = (y - py).toFloat()
-                val row = y * size
-                for (x in 0 until size) {
-                    val dxP = (x - px).toFloat()
-                    val idx = row + x
-                    val gx = j0[idx]
-                    val gy = j1[idx]
-                    j2[idx] = gx * dxP + gy * dyP
-                    j3[idx] = -gx * dyP + gy * dxP
-                }
-            }
-
-            val hMat = DoubleArray(16)
-            val bVec = DoubleArray(4)
-
-            for (iter in 0 until maxIters) {
+            for (iter in 0 until level.maxIters) {
                 val s = 1.0 + ds
                 val c = cos(th)
                 val sn = sin(th)
                 val sC = s * c
                 val sSn = s * sn
-                val txLoc = tx * scaleRatio
-                val tyLoc = ty * scaleRatio
+                val txLoc = px + tx * scaleRatio
+                val tyLoc = py + ty * scaleRatio
 
-                hMat.fill(0.0)
-                bVec.fill(0.0)
+                var h00 = 0.0; var h01 = 0.0; var h02 = 0.0; var h03 = 0.0
+                var h11 = 0.0; var h12 = 0.0; var h13 = 0.0
+                var h22 = 0.0; var h23 = 0.0
+                var h33 = 0.0
+                var b0 = 0.0; var b1 = 0.0; var b2 = 0.0; var b3 = 0.0
 
-                for (y in 1 until size - 1) {
-                    val dyP = y - py
-                    val row = y * size
-                    for (x in 1 until size - 1) {
-                        val idx = row + x
-                        val wBase = mask[idx]
-                        if (wBase <= 1e-5f) continue
+                for (k in 0 until count) {
+                    val dxP = aDx[k]
+                    val dyP = aDy[k]
+                    val u = txLoc + (sC * dxP - sSn * dyP)
+                    val v = tyLoc + (sSn * dxP + sC * dyP)
 
-                        val dxP = x - px
-                        val u = px + (sC * dxP - sSn * dyP) + txLoc
-                        val v = py + (sSn * dxP + sC * dyP) + tyLoc
+                    val sampled = sampleBilinear(iImg, size, u, v)
+                    val err = sampled - aT[k]
+                    val absE = abs(err)
+                    // Robust Huber weight ignores acne, lighting reflections, and expression edges
+                    val huber = if (absE < 1.2) 1.0 else 1.2 / (absE + 1e-6)
+                    val w = aW[k] * huber
 
-                        val sampled = sampleBilinear(iImg, size, u, v)
-                        val err = sampled - tImg[idx].toDouble()
-                        val absE = abs(err)
-                        // Robust Huber weight ignores acne, lighting reflections, and expression edges
-                        val huber = if (absE < 1.2) 1.0 else 1.2 / (absE + 1e-6)
-                        val w = wBase.toDouble() * huber
+                    val j0 = aJ0[k]
+                    val j1 = aJ1[k]
+                    val j2 = aJ2[k]
+                    val j3 = aJ3[k]
 
-                        val a0 = j0[idx].toDouble()
-                        val a1 = j1[idx].toDouble()
-                        val a2 = j2[idx].toDouble()
-                        val a3 = j3[idx].toDouble()
+                    val wj0 = w * j0
+                    val wj1 = w * j1
+                    val wj2 = w * j2
+                    val wj3 = w * j3
 
-                        val wa0 = w * a0
-                        val wa1 = w * a1
-                        val wa2 = w * a2
-                        val wa3 = w * a3
+                    h00 += wj0 * j0; h01 += wj0 * j1; h02 += wj0 * j2; h03 += wj0 * j3
+                    h11 += wj1 * j1; h12 += wj1 * j2; h13 += wj1 * j3
+                    h22 += wj2 * j2; h23 += wj2 * j3
+                    h33 += wj3 * j3
 
-                        hMat[0] += wa0 * a0; hMat[1] += wa0 * a1; hMat[2] += wa0 * a2; hMat[3] += wa0 * a3
-                        hMat[4] += wa1 * a0; hMat[5] += wa1 * a1; hMat[6] += wa1 * a2; hMat[7] += wa1 * a3
-                        hMat[8] += wa2 * a0; hMat[9] += wa2 * a1; hMat[10] += wa2 * a2; hMat[11] += wa2 * a3
-                        hMat[12] += wa3 * a0; hMat[13] += wa3 * a1; hMat[14] += wa3 * a2; hMat[15] += wa3 * a3
-
-                        bVec[0] += wa0 * err
-                        bVec[1] += wa1 * err
-                        bVec[2] += wa2 * err
-                        bVec[3] += wa3 * err
-                    }
+                    b0 += wj0 * err
+                    b1 += wj1 * err
+                    b2 += wj2 * err
+                    b3 += wj3 * err
                 }
 
-                // Regularize Hessian cleanly
-                hMat[0] += 1e-3
-                hMat[5] += 1e-3
-                hMat[10] += 1e-2
-                hMat[15] += 1e-2
+                // Regularize Hessian cleanly (symmetric 4x4)
+                hMat[0] = h00 + 1e-3; hMat[1] = h01; hMat[2] = h02; hMat[3] = h03
+                hMat[4] = h01; hMat[5] = h11 + 1e-3; hMat[6] = h12; hMat[7] = h13
+                hMat[8] = h02; hMat[9] = h12; hMat[10] = h22 + 1e-2; hMat[11] = h23
+                hMat[12] = h03; hMat[13] = h13; hMat[14] = h23; hMat[15] = h33 + 1e-2
+                bVec[0] = b0; bVec[1] = b1; bVec[2] = b2; bVec[3] = b3
 
                 val dp = solve4x4(hMat, bVec) ?: break
                 val stepTx = -dp[0] / scaleRatio
@@ -231,15 +370,14 @@ object BaseplateRegistrationRefiner {
             }
         }
 
-        val nccAfter = computeWeightedNcc(
-            baseFullNorm,
+        val nccAfter = computePreparedWeightedNcc(
+            prepared.nccData,
             candFullNorm,
-            maskFull,
-            fullSize,
             tx.toFloat(),
             ty.toFloat(),
             ds.toFloat(),
-            th.toFloat()
+            th.toFloat(),
+            nccScratch
         )
         val accepted = nccAfter.isFinite() && nccAfter > 0.15f && nccAfter >= (nccBefore - 0.005f)
 
@@ -252,6 +390,194 @@ object BaseplateRegistrationRefiner {
             nccAfter = nccAfter,
             accepted = accepted
         )
+    }
+
+    private fun buildPreparedLevel(
+        size: Int,
+        fullSize: Int,
+        tImg: FloatArray,
+        mask: FloatArray,
+        maxIters: Int
+    ): PreparedLevel {
+        val scaleRatio = size.toDouble() / fullSize.toDouble()
+        val px = size * 0.5
+        val py = size * CANONICAL_EYE_Y.toDouble()
+
+        val txGrad = FloatArray(size * size)
+        val tyGrad = FloatArray(size * size)
+        computeGradients(tImg, size, txGrad, tyGrad)
+
+        var activeCount = 0
+        for (y in 1 until size - 1) {
+            val row = y * size
+            for (x in 1 until size - 1) {
+                if (mask[row + x] > 1e-5f) activeCount++
+            }
+        }
+
+        val activeDx = DoubleArray(activeCount)
+        val activeDy = DoubleArray(activeCount)
+        val activeW = DoubleArray(activeCount)
+        val activeT = DoubleArray(activeCount)
+        val activeJ0 = DoubleArray(activeCount)
+        val activeJ1 = DoubleArray(activeCount)
+        val activeJ2 = DoubleArray(activeCount)
+        val activeJ3 = DoubleArray(activeCount)
+
+        var k = 0
+        for (y in 1 until size - 1) {
+            val dyP = y - py
+            val dyPf = dyP.toFloat()
+            val row = y * size
+            for (x in 1 until size - 1) {
+                val idx = row + x
+                val wBase = mask[idx]
+                if (wBase <= 1e-5f) continue
+                val dxP = x - px
+                val dxPf = dxP.toFloat()
+                val gx = txGrad[idx]
+                val gy = tyGrad[idx]
+
+                activeDx[k] = dxP
+                activeDy[k] = dyP
+                activeW[k] = wBase.toDouble()
+                activeT[k] = tImg[idx].toDouble()
+                activeJ0[k] = gx.toDouble()
+                activeJ1[k] = gy.toDouble()
+                activeJ2[k] = (gx * dxPf + gy * dyPf).toDouble()
+                activeJ3[k] = (-gx * dyPf + gy * dxPf).toDouble()
+                k++
+            }
+        }
+
+        return PreparedLevel(
+            size = size,
+            scaleRatio = scaleRatio,
+            px = px,
+            py = py,
+            maxIters = maxIters,
+            activeCount = activeCount,
+            activeDx = activeDx,
+            activeDy = activeDy,
+            activeW = activeW,
+            activeT = activeT,
+            activeJ0 = activeJ0,
+            activeJ1 = activeJ1,
+            activeJ2 = activeJ2,
+            activeJ3 = activeJ3
+        )
+    }
+
+    private fun buildPreparedNccData(
+        base: FloatArray,
+        mask: FloatArray,
+        size: Int
+    ): PreparedNccData {
+        val px = size * 0.5
+        val py = size * CANONICAL_EYE_Y.toDouble()
+        var count = 0
+        var sumW = 0.0
+        var meanA = 0.0
+        for (y in 1 until size - 1) {
+            val row = y * size
+            for (x in 1 until size - 1) {
+                val idx = row + x
+                val w = mask[idx].toDouble()
+                if (w <= 1e-4) continue
+                count++
+                sumW += w
+                meanA += w * base[idx]
+            }
+        }
+        if (sumW > 1e-6) meanA /= sumW
+
+        val dxArr = DoubleArray(count)
+        val dyArr = DoubleArray(count)
+        val wArr = DoubleArray(count)
+        val baseDiffArr = DoubleArray(count)
+        var denA = 0.0
+        var k = 0
+        for (y in 1 until size - 1) {
+            val dyP = y - py
+            val row = y * size
+            for (x in 1 until size - 1) {
+                val idx = row + x
+                val w = mask[idx].toDouble()
+                if (w <= 1e-4) continue
+                val da = base[idx] - meanA
+                dxArr[k] = x - px
+                dyArr[k] = dyP
+                wArr[k] = w
+                baseDiffArr[k] = da
+                denA += w * da * da
+                k++
+            }
+        }
+        return PreparedNccData(
+            size = size,
+            px = px,
+            py = py,
+            count = count,
+            dx = dxArr,
+            dy = dyArr,
+            w = wArr,
+            baseDiff = baseDiffArr,
+            sumW = sumW,
+            denA = denA
+        )
+    }
+
+    private fun computePreparedWeightedNcc(
+        data: PreparedNccData,
+        cand: FloatArray,
+        tx: Float,
+        ty: Float,
+        ds: Float,
+        th: Float,
+        sampledScratch: DoubleArray
+    ): Float {
+        if (data.sumW <= 1e-6) return 0f
+        val size = data.size
+        val px = data.px
+        val py = data.py
+        val s = 1.0 + ds
+        val sC = s * cos(th.toDouble())
+        val sSn = s * sin(th.toDouble())
+        val ox = px + tx
+        val oy = py + ty
+        val count = data.count
+        val dxArr = data.dx
+        val dyArr = data.dy
+        val wArr = data.w
+        val baseDiffArr = data.baseDiff
+
+        var meanB = 0.0
+        for (k in 0 until count) {
+            val dxP = dxArr[k]
+            val dyP = dyArr[k]
+            val u = ox + (sC * dxP - sSn * dyP)
+            val v = oy + (sSn * dxP + sC * dyP)
+            val sample = sampleBilinear(cand, size, u, v)
+            sampledScratch[k] = sample
+            meanB += wArr[k] * sample
+        }
+        meanB /= data.sumW
+
+        var num = 0.0
+        var denB = 0.0
+        for (k in 0 until count) {
+            val w = wArr[k]
+            val db = sampledScratch[k] - meanB
+            num += w * baseDiffArr[k] * db
+            denB += w * db * db
+        }
+        val denom = sqrt(data.denA * denB)
+        return if (denom > 1e-9) (num / denom).toFloat() else 0f
+    }
+
+    private fun getOrBuildRigidFaceMask(size: Int, excluded: BooleanArray? = null): FloatArray {
+        if (excluded != null) return buildRigidFaceMask(size, excluded)
+        return defaultMaskCache.getOrPut(size) { buildRigidFaceMask(size, null) }
     }
 
     /**
@@ -561,68 +887,6 @@ object BaseplateRegistrationRefiner {
         val top = img[r0] * (1.0 - dx) + img[r0 + 1] * dx
         val bot = img[r1] * (1.0 - dx) + img[r1 + 1] * dx
         return top * (1.0 - dy) + bot * dy
-    }
-
-    private fun computeWeightedNcc(
-        base: FloatArray,
-        cand: FloatArray,
-        mask: FloatArray,
-        size: Int,
-        tx: Float,
-        ty: Float,
-        ds: Float,
-        th: Float
-    ): Float {
-        val px = size * 0.5
-        val py = size * CANONICAL_EYE_Y.toDouble()
-        val s = 1.0 + ds
-        val sC = s * cos(th.toDouble())
-        val sSn = s * sin(th.toDouble())
-
-        var sumW = 0.0
-        var meanA = 0.0
-        var meanB = 0.0
-        for (y in 1 until size - 1) {
-            val dyP = y - py
-            val row = y * size
-            for (x in 1 until size - 1) {
-                val idx = row + x
-                val w = mask[idx].toDouble()
-                if (w <= 1e-4) continue
-                val dxP = x - px
-                val u = px + (sC * dxP - sSn * dyP) + tx
-                val v = py + (sSn * dxP + sC * dyP) + ty
-                sumW += w
-                meanA += w * base[idx]
-                meanB += w * sampleBilinear(cand, size, u, v)
-            }
-        }
-        if (sumW <= 1e-6) return 0f
-        meanA /= sumW
-        meanB /= sumW
-
-        var num = 0.0
-        var denA = 0.0
-        var denB = 0.0
-        for (y in 1 until size - 1) {
-            val dyP = y - py
-            val row = y * size
-            for (x in 1 until size - 1) {
-                val idx = row + x
-                val w = mask[idx].toDouble()
-                if (w <= 1e-4) continue
-                val dxP = x - px
-                val u = px + (sC * dxP - sSn * dyP) + tx
-                val v = py + (sSn * dxP + sC * dyP) + ty
-                val da = base[idx] - meanA
-                val db = sampleBilinear(cand, size, u, v) - meanB
-                num += w * da * db
-                denA += w * da * da
-                denB += w * db * db
-            }
-        }
-        val denom = sqrt(denA * denB)
-        return if (denom > 1e-9) (num / denom).toFloat() else 0f
     }
 
     private fun solve4x4(aIn: DoubleArray, bIn: DoubleArray): DoubleArray? {

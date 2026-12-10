@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.agelapse.app.alignment.BatchAdvisor
+import com.agelapse.app.model.ShootBatchCameraMode
 import com.agelapse.app.model.ThemeMode
 import com.agelapse.app.ui.AgelapseViewModel
 
@@ -123,9 +124,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
             SettingsCard(title = "Baseplate & Photo Batches") {
                 activeProject?.let { proj ->
                     val bpStatus = when {
-                        proj.standaloneBaseplate != null -> "Standalone reference baseplate active"
-                        proj.activeBaseplate != null -> "Using timeline photo as baseplate (tap any photo to change)"
-                        else -> "Add a photo to establish your baseplate"
+                        proj.standaloneBaseplate != null -> "Using a separate reference photo as your baseplate."
+                        proj.activeBaseplate != null -> "Using a timeline photo as your baseplate. Tap any photo in your project to change it."
+                        else -> "Add your first photo to set a baseplate."
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Outlined.Star, null, tint = MaterialTheme.colorScheme.primary)
@@ -169,7 +170,7 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Updates automatically from which shot wins each batch",
+                            text = "Learns how many shots to recommend based on which take usually wins.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -191,9 +192,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Smart daily import batching", style = MaterialTheme.typography.titleMedium)
+                        Text("Group imported photos by day", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Splits multi-day imports by date and keeps the best match to your baseplate per day",
+                            "When you import multiple photos from the same day, keep only the closest match to your baseplate.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -208,7 +209,7 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                 if (settings.smartDailyImportBatching) {
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Day cutoff (keeps after-midnight selfies on previous day)",
+                        text = "Day starts at (keeps late-night selfies on the previous day)",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -238,9 +239,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Photo preview mode", style = MaterialTheme.typography.titleMedium)
+                        Text("Preview added photos", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Compare newly added photos against your baseplate right away (always skippable)",
+                            "Compare each new photo against your baseplate right after adding it. You can skip anytime.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -255,22 +256,28 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
 
             // Camera & Shoot Batch
             SettingsCard(title = "Camera & Shoot Batch") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Use phone's camera app", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Shoot Batch opens your normal Android camera app and picks the best shot when you return",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text("Camera for Shoot Batch", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        ShootBatchCameraMode.entries.forEachIndexed { idx, mode ->
+                            SegmentedButton(
+                                selected = settings.shootBatchCameraMode == mode,
+                                onClick = { viewModel.setShootBatchCameraMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = idx,
+                                    count = ShootBatchCameraMode.entries.size
+                                )
+                            ) {
+                                Text(mode.shortLabel)
+                            }
+                        }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Switch(
-                        checked = settings.useNativeCameraByDefault,
-                        onCheckedChange = { viewModel.setUseNativeCameraByDefault(it) }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        settings.shootBatchCameraMode.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Spacer(Modifier.height(10.dp))
@@ -279,9 +286,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Delete rejected batch shots", style = MaterialTheme.typography.titleMedium)
+                        Text("Offer to delete extra shots", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Prompts Android to delete the dud shots from your camera roll right after Shoot Batch picks the best one",
+                            "After picking the best shot from a batch or import, ask Android to delete the leftover copies from your device. Photos already backed up to Google Photos stay in the cloud until deleted there.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -298,9 +305,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Baseplate ghost overlay", style = MaterialTheme.typography.titleMedium)
+                        Text("Built-in camera ghost overlay", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Shows a faint overlay of your baseplate while shooting a batch",
+                            "Shows a faint copy of your baseplate over the viewfinder in the built-in camera.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -317,9 +324,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Oval & eye-line guide", style = MaterialTheme.typography.titleMedium)
+                        Text("Built-in camera face guide", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Shows the face framing reticle that lights up when lined up",
+                            "Shows an alignment outline that highlights when your face lines up in the built-in camera.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -336,9 +343,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("HDR / Auto quality", style = MaterialTheme.typography.titleMedium)
+                        Text("Built-in camera HDR", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Uses your device's native HDR and multi-frame camera pipeline when supported",
+                            "Uses your device's HDR processing in the built-in camera when supported.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -355,9 +362,9 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Save selfie as previewed", style = MaterialTheme.typography.titleMedium)
+                        Text("Mirror built-in selfies", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Mirrors front-camera captures to match the viewfinder",
+                            "Flips front-camera photos in the built-in camera to match the preview.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -442,7 +449,7 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
             // Project Transfer & Backup
             SettingsCard(title = "Project Backup & Transfer") {
                 Text(
-                    "Export a project archive to transfer photos, baseplate, and alignments to another Android phone.",
+                    "Export a .zip backup of this project's photos, baseplate, and alignments to move or restore it on another Android phone.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -494,7 +501,7 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        "100% on-device processing. Zero ads, zero watermarks, zero uploads. Uses two-stage face detection and 468-point 3D mesh Procrustes alignment with yaw stabilization.",
+                        "Everything runs on your phone with no ads, watermarks, or uploads. Face detection and 3D alignment stay completely offline.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

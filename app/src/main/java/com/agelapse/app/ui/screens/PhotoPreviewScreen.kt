@@ -9,6 +9,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,16 +17,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteSweep
@@ -57,11 +60,12 @@ import com.agelapse.app.model.EdgeFillStyle
 import com.agelapse.app.model.PhotoEntry
 import com.agelapse.app.model.RenderConfig
 import com.agelapse.app.render.FrameCompositor
-import com.agelapse.app.ui.AppRoute
 import com.agelapse.app.ui.AgelapseViewModel
+import com.agelapse.app.ui.AppRoute
 import com.agelapse.app.ui.components.BaseplateComparisonView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -70,7 +74,8 @@ import kotlin.math.roundToInt
 /**
  * Ignorable Photo Preview Mode shown after adding new photos so you can compare each one
  * against your project Baseplate via Overlay, Split-Wipe, or Flicker.
- * Photos are already saved; tap Skip, Done, or Back at any time to ignore.
+ * When a batch produces multiple close structural matches, lets you cycle through them in
+ * ranked order and swap the saved pick in one tap.
  */
 @Composable
 fun PhotoPreviewScreen(
@@ -81,16 +86,19 @@ fun PhotoPreviewScreen(
     val context = LocalContext.current
     val projects by viewModel.projects.collectAsState()
     val pendingDeleteDuds by viewModel.pendingDeleteDuds.collectAsState()
+    val batchGroups by viewModel.batchCandidateGroups.collectAsState()
+
     val deleteDudsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val count = pendingDeleteDuds?.uris?.size ?: 0
-        if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.finishDeleteDuds(deletedCount = count)
-        } else {
-            viewModel.finishDeleteDuds(deletedCount = 0)
-        }
+        val current = viewModel.pendingDeleteDuds.value ?: return@rememberLauncherForActivityResult
+        viewModel.onDeleteDudsActivityResult(
+            requestId = current.id,
+            approved = result.resultCode == Activity.RESULT_OK,
+            fromAutoPrompt = false
+        )
     }
+
     val project = projects.find { it.id == projectId } ?: run {
         LaunchedEffect(Unit) { viewModel.navigateBack() }
         return
@@ -109,15 +117,34 @@ fun PhotoPreviewScreen(
     val clampedIndex = currentIndex.coerceIn(0, entries.lastIndex)
     val currentPhoto = entries[clampedIndex]
 
-    val matchPct = remember(currentPhoto, baseplate) {
-        (BaseplateScorer.scoreCandidate(currentPhoto, baseplate) * 100f).roundToInt().coerceIn(1, 100)
+    val candidateGroup = batchGroups[currentPhoto.id]?.takeIf { it.candidates.size > 1 }
+    var viewingRankIndex by remember(currentPhoto.id) {
+        mutableIntStateOf(candidateGroup?.selectedRankIndex ?: 0)
     }
-    val dateText = remember(currentPhoto.capturedAtMillis) {
-        SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(currentPhoto.capturedAtMillis))
+    val clampedRankIndex = if (candidateGroup != null) {
+        viewingRankIndex.coerceIn(0, candidateGroup.candidates.lastIndex)
+    } else 0
+    val activeCandidate = candidateGroup?.candidates?.getOrNull(clampedRankIndex)
+    val isViewingSavedPick = candidateGroup == null || clampedRankIndex == candidateGroup.selectedRankIndex
+
+    val displayedEntry = activeCandidate?.entry ?: currentPhoto
+    val displayedFile = remember(activeCandidate?.filePath, currentPhoto.fileName, projectId) {
+        if (activeCandidate != null) File(activeCandidate.filePath)
+        else viewModel.repository.photoFile(projectId, currentPhoto.fileName)
+    }
+
+    val matchPct = remember(activeCandidate, currentPhoto, baseplate) {
+        activeCandidate?.scorePercent
+            ?: (BaseplateScorer.scoreCandidate(currentPhoto, baseplate) * 100f).roundToInt().coerceIn(1, 100)
+    }
+    val dateText = remember(displayedEntry.capturedAtMillis) {
+        SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(displayedEntry.capturedAtMillis))
     }
 
     var baseBitmap by remember(baseplate.id) { mutableStateOf<Bitmap?>(null) }
-    var candBitmap by remember(currentPhoto.id, currentPhoto.activeAlignment) { mutableStateOf<Bitmap?>(null) }
+    var candBitmap by remember(displayedFile.absolutePath, displayedEntry.activeAlignment) {
+        mutableStateOf<Bitmap?>(null)
+    }
 
     val previewConfig = remember(project.renderConfig) {
         RenderConfig(
@@ -131,17 +158,18 @@ fun PhotoPreviewScreen(
     }
 
     LaunchedEffect(baseplate.id, previewConfig) {
+        val baseFile = viewModel.repository.photoFile(projectId, baseplate.fileName)
         val rendered = withContext(Dispatchers.Default) {
-            renderAlignedForCompare(viewModel, projectId, baseplate, previewConfig)
+            renderAlignedForCompare(baseFile, baseplate, previewConfig)
         }
         val old = baseBitmap
         baseBitmap = rendered
         old?.recycle()
     }
 
-    LaunchedEffect(currentPhoto.id, currentPhoto.activeAlignment, previewConfig) {
+    LaunchedEffect(displayedFile.absolutePath, displayedEntry.activeAlignment, previewConfig) {
         val rendered = withContext(Dispatchers.Default) {
-            renderAlignedForCompare(viewModel, projectId, currentPhoto, previewConfig)
+            renderAlignedForCompare(displayedFile, displayedEntry, previewConfig)
         }
         val old = candBitmap
         candBitmap = rendered
@@ -152,6 +180,7 @@ fun PhotoPreviewScreen(
         onDispose {
             baseBitmap?.recycle()
             candBitmap?.recycle()
+            viewModel.finalizeBatchPreview(photoIds)
         }
     }
 
@@ -175,13 +204,23 @@ fun PhotoPreviewScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (entries.size == 1) "Baseplate Match Preview" else "Preview ${clampedIndex + 1} of ${entries.size}",
+                    text = when {
+                        entries.size > 1 -> "Preview ${clampedIndex + 1} of ${entries.size}"
+                        candidateGroup != null -> "Close Matches (${candidateGroup.candidates.size})"
+                        else -> "Baseplate Match Preview"
+                    },
                     style = MaterialTheme.typography.titleLarge
                 )
                 Text(
                     text = buildString {
-                        append("$dateText · $matchPct% match")
-                        if (currentPhoto.activeAlignment?.refinedToBaseplate == true) append(" · Sub-pixel locked")
+                        if (activeCandidate != null && candidateGroup != null) {
+                            append("#${activeCandidate.rank} of ${candidateGroup.candidates.size}")
+                            append(" · $matchPct% match · Shot ${activeCandidate.originalShotNumber}")
+                            if (isViewingSavedPick) append(" · Saved")
+                        } else {
+                            append("$dateText · $matchPct% match")
+                            if (currentPhoto.activeAlignment?.refinedToBaseplate == true) append(" · Sub-pixel locked")
+                        }
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
@@ -196,13 +235,113 @@ fun PhotoPreviewScreen(
         BaseplateComparisonView(
             baseplateBitmap = baseBitmap,
             candidateBitmap = candBitmap,
-            candidateLabel = dateText,
+            candidateLabel = if (activeCandidate != null) "#${activeCandidate.rank} · Shot ${activeCandidate.originalShotNumber}" else dateText,
             aspectRatio = previewConfig.aspectRatio.aspectFloat,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(vertical = 6.dp)
         )
+
+        // Ranked Close-Match Switcher Bar (shown only when >= 2 close matches exist)
+        if (candidateGroup != null) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = {
+                            viewingRankIndex = if (clampedRankIndex > 0) {
+                                clampedRankIndex - 1
+                            } else {
+                                candidateGroup.candidates.lastIndex
+                            }
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Outlined.ChevronLeft, contentDescription = "Previous close match")
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        candidateGroup.candidates.forEachIndexed { idx, cand ->
+                            val isViewing = idx == clampedRankIndex
+                            val isSaved = idx == candidateGroup.selectedRankIndex
+                            Surface(
+                                onClick = { viewingRankIndex = idx },
+                                shape = CircleShape,
+                                color = if (isViewing) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                },
+                                border = if (!isViewing && isSaved) {
+                                    BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                                } else if (!isViewing) {
+                                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                } else null
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (isSaved) {
+                                        Icon(
+                                            Icons.Outlined.Check,
+                                            contentDescription = "Saved pick",
+                                            modifier = Modifier.size(13.dp),
+                                            tint = if (isViewing) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.primary
+                                            }
+                                        )
+                                    }
+                                    Text(
+                                        text = "#${cand.rank} · ${cand.scorePercent}%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isViewing) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            viewingRankIndex = if (clampedRankIndex < candidateGroup.candidates.lastIndex) {
+                                clampedRankIndex + 1
+                            } else {
+                                0
+                            }
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Outlined.ChevronRight, contentDescription = "Next close match")
+                    }
+                }
+            }
+        }
 
         // Fallback Delete Banner if user dismissed the automatic system delete prompt
         val activeDelete = pendingDeleteDuds?.takeIf {
@@ -230,8 +369,10 @@ fun PhotoPreviewScreen(
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(18.dp)
                     )
+                    val sourceWord = if (activeDelete.fromImport) "imported" else "batch"
+                    val pendingCount = activeDelete.totalPendingCount
                     Text(
-                        text = "Delete ${activeDelete.uris.size} rejected batch ${if (activeDelete.uris.size == 1) "shot" else "shots"}?",
+                        text = "Delete $pendingCount rejected $sourceWord ${if (pendingCount == 1) "shot" else "shots"} from device?",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.weight(1f)
@@ -243,7 +384,7 @@ fun PhotoPreviewScreen(
                                     val pi = MediaStore.createDeleteRequest(context.contentResolver, activeDelete.uris)
                                     deleteDudsLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
                                 }.onFailure { err ->
-                                    viewModel.finishDeleteDuds(0, "Could not delete batch duds: ${err.message ?: "error"}")
+                                    viewModel.finishDeleteDuds(0, "Could not delete rejected shots: ${err.message ?: "error"}")
                                 }
                             }
                         }
@@ -295,7 +436,9 @@ fun PhotoPreviewScreen(
             }
             Button(
                 onClick = {
-                    if (clampedIndex < entries.lastIndex) {
+                    if (!isViewingSavedPick && candidateGroup != null) {
+                        viewModel.selectBatchCandidate(currentPhoto.id, clampedRankIndex)
+                    } else if (clampedIndex < entries.lastIndex) {
                         currentIndex = clampedIndex + 1
                     } else {
                         viewModel.navigateBack()
@@ -307,7 +450,13 @@ fun PhotoPreviewScreen(
             ) {
                 Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(if (clampedIndex < entries.lastIndex) "Next Photo" else "Done")
+                Text(
+                    when {
+                        !isViewingSavedPick && activeCandidate != null -> "Use #${activeCandidate.rank}"
+                        clampedIndex < entries.lastIndex -> "Next Photo"
+                        else -> "Done"
+                    }
+                )
             }
         }
 
@@ -335,13 +484,11 @@ fun PhotoPreviewScreen(
 }
 
 private fun renderAlignedForCompare(
-    viewModel: AgelapseViewModel,
-    projectId: String,
+    file: File,
     entry: PhotoEntry,
     config: RenderConfig
 ): Bitmap? {
     val align = entry.activeAlignment ?: return null
-    val file = viewModel.repository.photoFile(projectId, entry.fileName)
     val src = ImageUtils.decodeSampledBitmap(file, 900) ?: return null
     return try {
         val sx = src.width.toFloat() / entry.width.coerceAtLeast(1)

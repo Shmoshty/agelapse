@@ -79,12 +79,14 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.agelapse.app.alignment.HybridFaceAnalyzer
 import com.agelapse.app.data.ImageUtils
 import com.agelapse.app.model.AspectRatioPreset
 import com.agelapse.app.model.BlendPreset
 import com.agelapse.app.model.EdgeFillStyle
 import com.agelapse.app.model.FaceAlignment
 import com.agelapse.app.model.LightingPreset
+import com.agelapse.app.model.LightingStats
 import com.agelapse.app.model.PhotoEntry
 import com.agelapse.app.model.TrackerCardLayout
 import com.agelapse.app.render.FrameCompositor
@@ -92,19 +94,130 @@ import com.agelapse.app.ui.AgelapseViewModel
 import com.agelapse.app.ui.AppRoute
 import com.agelapse.app.ui.theme.EmeraldPrimaryDark
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+private const val STUDIO_HIRES_EDGE_PX = 960
+private const val STUDIO_SCRUB_EDGE_PX = 384
+private const val STUDIO_HIRES_MAX_BYTES = 140 * 1024 * 1024
+private const val STUDIO_SCRUB_MAX_BYTES = 32 * 1024 * 1024
+private const val STUDIO_PREFETCH_AHEAD = 64
+private const val STUDIO_PREFETCH_BEHIND = 12
+
 private data class PreloadedLiveFrame(
     val photo: PhotoEntry,
     val srcBitmap: Bitmap,
     val blurredBackdrop: Bitmap,
-    val scaledAlignment: FaceAlignment
-)
+    val scaledAlignment: FaceAlignment,
+    val lighting: LightingStats
+) {
+    val approxBytes: Int
+        get() = srcBitmap.byteCount + blurredBackdrop.byteCount
+}
+
+/**
+ * Returns sequence indices to prefetch in priority order: center first, then immediate neighbors
+ * and lookahead frames ahead of playback, wrapping cleanly modulo [totalCount].
+ */
+internal fun computeStudioPrefetchOrder(
+    centerIndex: Int,
+    totalCount: Int,
+    ahead: Int = 10,
+    behind: Int = 2
+): List<Int> {
+    if (totalCount <= 0) return emptyList()
+    val safeCenter = ((centerIndex % totalCount) + totalCount) % totalCount
+    val seen = HashSet<Int>(minOf(totalCount, ahead + behind + 1))
+    val order = ArrayList<Int>(minOf(totalCount, ahead + behind + 1))
+    fun addIdx(raw: Int) {
+        val idx = ((raw % totalCount) + totalCount) % totalCount
+        if (seen.add(idx)) order.add(idx)
+    }
+    addIdx(safeCenter)
+    if (ahead >= 1) addIdx(safeCenter + 1)
+    if (behind >= 1) addIdx(safeCenter - 1)
+    for (step in 2..ahead) addIdx(safeCenter + step)
+    for (step in 2..behind) addIdx(safeCenter - step)
+    return order
+}
+
+private fun decodeLiveFrame(
+    photo: PhotoEntry,
+    file: File,
+    maxEdgePx: Int,
+    computeBlur: Boolean,
+    upgradeLighting: Boolean
+): Pair<PreloadedLiveFrame, LightingStats?>? {
+    val align = photo.activeAlignment ?: return null
+    val src = ImageUtils.decodeSampledBitmap(
+        file = file,
+        maxLongEdge = maxEdgePx,
+        preferredConfig = Bitmap.Config.RGB_565
+    ) ?: return null
+    val sx = src.width.toFloat() / photo.width.coerceAtLeast(1)
+    val sy = src.height.toFloat() / photo.height.coerceAtLeast(1)
+    val scaledAlign = align.copy(
+        leftEyeX = align.leftEyeX * sx,
+        leftEyeY = align.leftEyeY * sy,
+        rightEyeX = align.rightEyeX * sx,
+        rightEyeY = align.rightEyeY * sy,
+        eyeCenterX = align.eyeCenterX * sx,
+        eyeCenterY = align.eyeCenterY * sy,
+        effectiveEyeDist = align.effectiveEyeDist * ((sx + sy) * 0.5f)
+    )
+    var upgraded: LightingStats? = null
+    val lighting = if (!upgradeLighting || photo.activeLighting.sampledV2) {
+        photo.activeLighting
+    } else {
+        // Ensure legacy lighting backfill samples at >= 640px (matching VideoExporter) so
+        // midtone contrast spread isn't softened by tiny 192px scrub thumbnails.
+        val sampleBmp = if (maxEdgePx >= 640) src else ImageUtils.decodeSampledBitmap(file, 640) ?: src
+        val fresh = try {
+            val sampleAlign = if (sampleBmp === src) {
+                scaledAlign
+            } else {
+                val lsx = sampleBmp.width.toFloat() / photo.width.coerceAtLeast(1)
+                val lsy = sampleBmp.height.toFloat() / photo.height.coerceAtLeast(1)
+                align.copy(
+                    leftEyeX = align.leftEyeX * lsx,
+                    leftEyeY = align.leftEyeY * lsy,
+                    rightEyeX = align.rightEyeX * lsx,
+                    rightEyeY = align.rightEyeY * lsy,
+                    eyeCenterX = align.eyeCenterX * lsx,
+                    eyeCenterY = align.eyeCenterY * lsy,
+                    effectiveEyeDist = align.effectiveEyeDist * ((lsx + lsy) * 0.5f)
+                )
+            }
+            HybridFaceAnalyzer.sampleFaceLightingFromBitmap(sampleBmp, sampleAlign)
+        } finally {
+            if (sampleBmp !== src) sampleBmp.recycle()
+        }
+        if (fresh.sampledV2) {
+            upgraded = fresh
+            fresh
+        } else {
+            photo.activeLighting
+        }
+    }
+    val blurred = if (computeBlur) {
+        FrameCompositor.createBlurredBackdropBitmap(src)
+    } else {
+        src
+    }
+    return PreloadedLiveFrame(photo, src, blurred, scaledAlign, lighting) to upgraded
+}
 
 internal fun computeFitViewportSize(
     maxWidth: Float,
@@ -120,7 +233,7 @@ internal fun computeFitViewportSize(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalCoroutinesApi::class)
 @Composable
 fun TimelapseStudioScreen(
     viewModel: AgelapseViewModel,
@@ -153,9 +266,6 @@ fun TimelapseStudioScreen(
         }
     }
 
-    val lightingRef = remember(activePhotos) {
-        FrameCompositor.computeLightingReference(activePhotos)
-    }
     val firstMillis = remember(activePhotos) {
         activePhotos.minOfOrNull { it.capturedAtMillis } ?: 0L
     }
@@ -163,60 +273,29 @@ fun TimelapseStudioScreen(
         activePhotos.withIndex().associate { (i, p) -> p.id to i }
     }
 
-    // Load source photos & pre-blurred backdrops ONCE per photo list (zero reload on offset/zoom/aspect changes!)
-    var preloadedMap by remember { mutableStateOf<Map<String, PreloadedLiveFrame>>(emptyMap()) }
+    // Two-tier memory-bounded frame cache (RGB_565 cuts RAM in half):
+    // 1. hiResCache holds up to ~140 MB (~85 full 960px frames + blurred backdrops)
+    // 2. scrubCache holds up to ~32 MB of 384px + blurred fallback frames for instant distant scrubs
+    val hiResCache = remember { LinkedHashMap<String, PreloadedLiveFrame>(64, 0.75f, true) }
+    var hiResCacheBytes by remember { mutableIntStateOf(0) }
+    val scrubCache = remember { LinkedHashMap<String, PreloadedLiveFrame>(64, 0.75f, true) }
+    var scrubCacheBytes by remember { mutableIntStateOf(0) }
+    var cacheRevision by remember { mutableIntStateOf(0) }
+    var lightingOverrides by remember(project.id) { mutableStateOf<Map<String, LightingStats>>(emptyMap()) }
     var isLoadingAssets by remember { mutableStateOf(true) }
+    val drawScratch = remember { FrameCompositor.DrawScratch() }
+
+    val lightingRefs = remember(activePhotos, lightingOverrides) {
+        FrameCompositor.computePerPhotoLightingReferences(
+            photos = activePhotos,
+            lightingOverride = lightingOverrides
+        )
+    }
 
     val photoDataKey = remember(activePhotos) {
         activePhotos.map {
             listOf(it.id, it.fileName, it.activeAlignment, it.selectedFaceIndex, it.extraRotationDeg)
         }
-    }
-
-    LaunchedEffect(photoDataKey) {
-        isLoadingAssets = true
-        val loaded = withContext(Dispatchers.Default) {
-            val map = LinkedHashMap<String, PreloadedLiveFrame>(activePhotos.size)
-            for (photo in activePhotos) {
-                val align = photo.activeAlignment ?: continue
-                val file = viewModel.repository.photoFile(project.id, photo.fileName)
-                val src = ImageUtils.decodeSampledBitmap(file, 960) ?: continue
-                val sx = src.width.toFloat() / photo.width.coerceAtLeast(1)
-                val sy = src.height.toFloat() / photo.height.coerceAtLeast(1)
-                val scaledAlign = align.copy(
-                    leftEyeX = align.leftEyeX * sx,
-                    leftEyeY = align.leftEyeY * sy,
-                    rightEyeX = align.rightEyeX * sx,
-                    rightEyeY = align.rightEyeY * sy,
-                    eyeCenterX = align.eyeCenterX * sx,
-                    eyeCenterY = align.eyeCenterY * sy,
-                    effectiveEyeDist = align.effectiveEyeDist * ((sx + sy) * 0.5f)
-                )
-                val blurred = FrameCompositor.createBlurredBackdropBitmap(src)
-                map[photo.id] = PreloadedLiveFrame(photo, src, blurred, scaledAlign)
-            }
-            map
-        }
-        val old = preloadedMap
-        preloadedMap = loaded
-        isLoadingAssets = false
-        old.values.forEach {
-            it.srcBitmap.recycle()
-            it.blurredBackdrop.recycle()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            preloadedMap.values.forEach {
-                it.srcBitmap.recycle()
-                it.blurredBackdrop.recycle()
-            }
-        }
-    }
-
-    val liveFrames = remember(sequence, preloadedMap) {
-        sequence.mapNotNull { preloadedMap[it.id] }
     }
 
     // Restore exact frame position when returning from PhotoInspector or CompareFrames
@@ -231,6 +310,10 @@ fun TimelapseStudioScreen(
         mutableFloatStateOf(restoredIndex.toFloat())
     }
 
+    // Track latest integer playhead without cancelling in-flight frame decodes
+    val latestCurIdx = remember { AtomicInteger(0) }
+    val prefetchWake = remember { Channel<Unit>(Channel.CONFLATED) }
+
     // Clamp playhead if sequence shrinks (e.g., after deleting or excluding a frame)
     LaunchedEffect(sequence.size) {
         if (sequence.isNotEmpty() && playhead >= sequence.size.toFloat()) {
@@ -238,15 +321,186 @@ fun TimelapseStudioScreen(
         }
     }
 
-    // VSync-locked Playback Loop (smooth up to 60 fps)
-    LaunchedEffect(isPlaying, config.fps, liveFrames.size) {
-        if (!isPlaying || liveFrames.size <= 1) return@LaunchedEffect
+    val curIdx = floor(playhead).toInt().coerceIn(0, (sequence.size - 1).coerceAtLeast(0))
+    if (latestCurIdx.getAndSet(curIdx) != curIdx) {
+        prefetchWake.trySend(Unit)
+    }
+
+    // Persistent, non-cancelling parallel hi-res prefetch loop (never aborts mid-decode at 60 fps!)
+    LaunchedEffect(photoDataKey, sequence.size) {
+        hiResCache.clear()
+        hiResCacheBytes = 0
+        scrubCache.clear()
+        scrubCacheBytes = 0
+        cacheRevision++
+
+        if (sequence.isEmpty()) {
+            isLoadingAssets = false
+            return@LaunchedEffect
+        }
+        isLoadingAssets = true
+
+        val decodeDispatcher = Dispatchers.Default.limitedParallelism(3)
+        val pendingUpgrades = LinkedHashMap<String, LightingStats>()
+
+        suspend fun flushLightingUpgrades() {
+            if (pendingUpgrades.isEmpty()) return
+            val snapshot = LinkedHashMap(pendingUpgrades)
+            pendingUpgrades.clear()
+            lightingOverrides = lightingOverrides + snapshot
+            viewModel.repository.updatePhotoLightingStats(project.id, snapshot)
+        }
+
+        while (true) {
+            ensureActive()
+            val center = latestCurIdx.get().coerceIn(0, sequence.size - 1)
+            val order = computeStudioPrefetchOrder(
+                centerIndex = center,
+                totalCount = sequence.size,
+                ahead = STUDIO_PREFETCH_AHEAD,
+                behind = STUDIO_PREFETCH_BEHIND
+            )
+            val activeWindowPhotoIds = HashSet<String>(order.size)
+            val missing = ArrayList<PhotoEntry>(3)
+            val missingSeen = HashSet<String>(4)
+            for (seqIdx in order) {
+                val p = sequence.getOrNull(seqIdx) ?: continue
+                activeWindowPhotoIds.add(p.id)
+                if (p.id !in hiResCache && missing.size < 3 && missingSeen.add(p.id)) {
+                    missing.add(p)
+                }
+            }
+
+            if (missing.isEmpty()) {
+                isLoadingAssets = false
+                flushLightingUpgrades()
+                // Wait until playhead moves to a region with uncached frames
+                prefetchWake.receive()
+                continue
+            }
+
+            val batchResults = coroutineScope {
+                missing.map { photo ->
+                    async(decodeDispatcher) {
+                        val file = viewModel.repository.photoFile(project.id, photo.fileName)
+                        decodeLiveFrame(
+                            photo = photo,
+                            file = file,
+                            maxEdgePx = STUDIO_HIRES_EDGE_PX,
+                            computeBlur = true,
+                            upgradeLighting = !photo.activeLighting.sampledV2 && photo.id !in lightingOverrides
+                        )?.let { photo.id to it }
+                    }
+                }.awaitAll()
+            }
+
+            var addedAny = false
+            for (item in batchResults) {
+                if (item == null) continue
+                val (photoId, pair) = item
+                val (frame, upgraded) = pair
+                if (upgraded != null) {
+                    pendingUpgrades[photoId] = upgraded
+                }
+                val frameBytes = frame.approxBytes
+                // Evict oldest frames outside the active playback window first so loops never thrash
+                while (hiResCache.isNotEmpty() && hiResCacheBytes + frameBytes > STUDIO_HIRES_MAX_BYTES) {
+                    var evictKey: String? = null
+                    for (key in hiResCache.keys) {
+                        if (key !in activeWindowPhotoIds) {
+                            evictKey = key
+                            break
+                        }
+                    }
+                    if (evictKey == null) {
+                        // All cached frames are inside active window; stop growing past ceiling
+                        break
+                    }
+                    val removed = hiResCache.remove(evictKey)
+                    if (removed != null) {
+                        hiResCacheBytes = (hiResCacheBytes - removed.approxBytes).coerceAtLeast(0)
+                    }
+                }
+                if (hiResCacheBytes + frameBytes <= STUDIO_HIRES_MAX_BYTES || hiResCache.isEmpty()) {
+                    val prev = hiResCache.put(photoId, frame)
+                    if (prev != null) {
+                        hiResCacheBytes = (hiResCacheBytes - prev.approxBytes).coerceAtLeast(0)
+                    }
+                    hiResCacheBytes += frameBytes
+                    addedAny = true
+                }
+            }
+
+            val centerId = sequence.getOrNull(latestCurIdx.get().coerceIn(0, sequence.size - 1))?.id
+            if (isLoadingAssets && (centerId == null || centerId in hiResCache || !addedAny)) {
+                isLoadingAssets = false
+            }
+            if (addedAny) {
+                cacheRevision++
+            } else {
+                // Ceiling reached for current window; wait until playhead shifts
+                flushLightingUpgrades()
+                prefetchWake.receive()
+            }
+        }
+    }
+
+    // Background 384px + blurred scrub cache for instant distant scrubbing on very large (>85 photo) projects
+    LaunchedEffect(photoDataKey) {
+        if (activePhotos.size <= 40) return@LaunchedEffect
+        delay(350L) // Let initial hi-res frames decode first with zero contention
+        val pendingUpgrades = LinkedHashMap<String, LightingStats>()
+        for (photo in activePhotos) {
+            ensureActive()
+            if (photo.id in hiResCache || photo.id in scrubCache) continue
+            val file = viewModel.repository.photoFile(project.id, photo.fileName)
+            val decoded = withContext(Dispatchers.Default) {
+                decodeLiveFrame(
+                    photo = photo,
+                    file = file,
+                    maxEdgePx = STUDIO_SCRUB_EDGE_PX,
+                    computeBlur = true,
+                    upgradeLighting = !photo.activeLighting.sampledV2 && photo.id !in lightingOverrides
+                )
+            } ?: continue
+            val (frame, upgraded) = decoded
+            if (upgraded != null) {
+                pendingUpgrades[photo.id] = upgraded
+            }
+            val frameBytes = frame.approxBytes
+            while (scrubCache.isNotEmpty() && scrubCacheBytes + frameBytes > STUDIO_SCRUB_MAX_BYTES) {
+                val eldest = scrubCache.entries.iterator().next()
+                scrubCacheBytes = (scrubCacheBytes - eldest.value.approxBytes).coerceAtLeast(0)
+                scrubCache.remove(eldest.key)
+            }
+            scrubCache[photo.id] = frame
+            scrubCacheBytes += frameBytes
+            cacheRevision++
+        }
+        if (pendingUpgrades.isNotEmpty()) {
+            lightingOverrides = lightingOverrides + pendingUpgrades
+            viewModel.repository.updatePhotoLightingStats(project.id, pendingUpgrades)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            hiResCache.clear()
+            hiResCacheBytes = 0
+            scrubCache.clear()
+            scrubCacheBytes = 0
+        }
+    }
+
+    // VSync-locked Playback Loop (runs at display refresh rate, up to 60 photos/sec)
+    LaunchedEffect(isPlaying, isLoadingAssets, config.fps, sequence.size) {
+        if (!isPlaying || isLoadingAssets || sequence.size <= 1) return@LaunchedEffect
         var lastNs = 0L
         while (true) {
             withFrameNanos { frameNs ->
                 if (lastNs != 0L) {
                     val dtSec = ((frameNs - lastNs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
-                    val maxPos = liveFrames.size.toFloat()
+                    val maxPos = sequence.size.toFloat()
                     playhead = (playhead + dtSec * config.fps.toFloat()) % maxPos
                 }
                 lastNs = frameNs
@@ -260,11 +514,12 @@ fun TimelapseStudioScreen(
     var isDraggingPreview by remember { mutableStateOf(false) }
 
     val durationSec = if (sequence.isEmpty()) 0f else max(1f, sequence.size.toFloat() / config.fps.toFloat())
-    val curIdx = floor(playhead).toInt().coerceIn(0, (sequence.size - 1).coerceAtLeast(0))
     val curPhoto = sequence.getOrNull(curIdx)
-    val curDate = curPhoto?.capturedAtMillis?.let {
-        FrameCompositor.formatProjectDate(it, settings.dayStartHour)
-    } ?: ""
+    val curDate = remember(curPhoto?.capturedAtMillis, settings.dayStartHour) {
+        curPhoto?.capturedAtMillis?.let {
+            FrameCompositor.formatProjectDate(it, settings.dayStartHour)
+        } ?: ""
+    }
 
     val comparableCount = remember(project.photos, project.standaloneBaseplate) {
         val alignedPhotos = project.photos.count { it.activeAlignment != null }
@@ -361,36 +616,72 @@ fun TimelapseStudioScreen(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    if (liveFrames.isNotEmpty()) {
+                    if (sequence.isNotEmpty()) {
                         val weights = FrameCompositor.computeBlendWeights(
                             exactPos = playhead,
-                            frameCount = liveFrames.size,
+                            frameCount = sequence.size,
                             blendStrength = config.blendStrength,
                             wrapLoop = true
                         )
+                        val primaryPhoto = weights.firstOrNull()?.first?.let { sequence.getOrNull(it) }
+                        val topStamps = remember(
+                            primaryPhoto?.id,
+                            config.showDayCounterStamp,
+                            config.showWeekCounterStamp,
+                            config.showMonthCounterStamp,
+                            config.showElapsedStamp,
+                            config.showDateStamp,
+                            config.showTimeStamp,
+                            config.showPhotoCounterStamp,
+                            config.showProgressStamp,
+                            firstMillis,
+                            settings.dayStartHour,
+                            activePhotos.size
+                        ) {
+                            primaryPhoto?.let {
+                                FrameCompositor.formatStamps(
+                                    config = config,
+                                    photoMillis = it.capturedAtMillis,
+                                    firstPhotoMillis = firstMillis,
+                                    dayStartHour = settings.dayStartHour,
+                                    photoIndex = activePhotoIndexById[it.id] ?: 0,
+                                    totalPhotos = activePhotos.size
+                                )
+                            }.orEmpty()
+                        }
+                        // Observe cacheRevision so Canvas redraws as prefetched frames finish decoding
+                        val rev = cacheRevision
+                        val lastDrawnHolder = remember(photoDataKey) { arrayOfNulls<PreloadedLiveFrame>(1) }
 
                         Canvas(modifier = Modifier.fillMaxSize()) {
+                            @Suppress("UNUSED_VARIABLE")
+                            val observeRev = rev
                             val outW = size.width.roundToInt().coerceAtLeast(1)
                             val outH = size.height.roundToInt().coerceAtLeast(1)
                             drawIntoCanvas { canvas ->
                                 val nc = canvas.nativeCanvas
                                 var accumWeight = 0f
-                                weights.forEachIndexed { layerIdx, (frameIdx, weight) ->
-                                    val frame = liveFrames.getOrNull(frameIdx) ?: return@forEachIndexed
-                                    if (weight <= 0.004f) return@forEachIndexed
+                                var drawnLayers = 0
+                                weights.forEach { (frameIdx, weight) ->
+                                    val photo = sequence.getOrNull(frameIdx) ?: return@forEach
+                                    val frame = hiResCache[photo.id] ?: scrubCache[photo.id] ?: return@forEach
+                                    if (weight <= 0.004f) return@forEach
+                                    val effectiveLighting = lightingOverrides[photo.id] ?: frame.lighting
                                     accumWeight += weight
-                                    if (layerIdx == 0) {
+                                    if (drawnLayers == 0) {
+                                        lastDrawnHolder[0] = frame
                                         FrameCompositor.drawLiveFrameFast(
                                             canvas = nc,
                                             src = frame.srcBitmap,
                                             preBlurredBackdrop = frame.blurredBackdrop,
                                             alignment = frame.scaledAlignment,
-                                            lighting = frame.photo.activeLighting,
-                                            lightingRef = lightingRef,
+                                            lighting = effectiveLighting,
+                                            lightingRef = lightingRefs[frame.photo.id],
                                             config = config,
                                             outWidth = outW,
                                             outHeight = outH,
-                                            dateLabel = null
+                                            dateLabel = null,
+                                            scratch = drawScratch
                                         )
                                     } else {
                                         val alpha = ((weight / accumWeight) * 255f).roundToInt().coerceIn(0, 255)
@@ -400,35 +691,48 @@ fun TimelapseStudioScreen(
                                             src = frame.srcBitmap,
                                             preBlurredBackdrop = frame.blurredBackdrop,
                                             alignment = frame.scaledAlignment,
-                                            lighting = frame.photo.activeLighting,
-                                            lightingRef = lightingRef,
+                                            lighting = effectiveLighting,
+                                            lightingRef = lightingRefs[frame.photo.id],
                                             config = config,
                                             outWidth = outW,
                                             outHeight = outH,
-                                            dateLabel = null
+                                            dateLabel = null,
+                                            scratch = drawScratch
                                         )
                                         nc.restoreToCount(save)
                                     }
+                                    drawnLayers++
+                                }
+                                // Hold previous frame if target frame is still decoding so playback never flashes black
+                                if (drawnLayers == 0) {
+                                    val fallback = lastDrawnHolder[0]
+                                    if (fallback != null && !fallback.srcBitmap.isRecycled) {
+                                        val effectiveLighting = lightingOverrides[fallback.photo.id] ?: fallback.lighting
+                                        FrameCompositor.drawLiveFrameFast(
+                                            canvas = nc,
+                                            src = fallback.srcBitmap,
+                                            preBlurredBackdrop = fallback.blurredBackdrop,
+                                            alignment = fallback.scaledAlignment,
+                                            lighting = effectiveLighting,
+                                            lightingRef = lightingRefs[fallback.photo.id],
+                                            config = config,
+                                            outWidth = outW,
+                                            outHeight = outH,
+                                            dateLabel = null,
+                                            scratch = drawScratch
+                                        )
+                                        drawnLayers = 1
+                                    }
                                 }
                                 // Draw crisp tracker cards once on top of blended layers so text never ghosts
-                                val primaryFrame = weights.firstOrNull()?.first?.let { liveFrames.getOrNull(it) }
-                                val topStamps = primaryFrame?.let {
-                                    FrameCompositor.formatStamps(
-                                        config = config,
-                                        photoMillis = it.photo.capturedAtMillis,
-                                        firstPhotoMillis = firstMillis,
-                                        dayStartHour = settings.dayStartHour,
-                                        photoIndex = activePhotoIndexById[it.photo.id] ?: 0,
-                                        totalPhotos = activePhotos.size
-                                    )
-                                }.orEmpty()
-                                if (topStamps.isNotEmpty()) {
+                                if (topStamps.isNotEmpty() && drawnLayers > 0) {
                                     FrameCompositor.drawStamps(
                                         canvas = nc,
                                         outWidth = outW,
                                         outHeight = outH,
                                         stamps = topStamps,
-                                        layout = config.trackerCardLayout
+                                        layout = config.trackerCardLayout,
+                                        scratch = drawScratch
                                     )
                                 }
                             }

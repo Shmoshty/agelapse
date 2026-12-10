@@ -111,14 +111,16 @@ data class FaceBox(
 }
 
 /**
- * Per-face illumination stats measured inside the central face oval for
- * exposure + gentle white-balance stabilization across frames.
+ * Per-face illumination stats measured inside the forehead and cheek skin mask for
+ * exposure, midtone contrast, and white-balance stabilization across frames.
  */
 data class LightingStats(
     val meanLuma: Float = 0.5f,
     val meanR: Float = 0.5f,
     val meanG: Float = 0.5f,
-    val meanB: Float = 0.5f
+    val meanB: Float = 0.5f,
+    val lumaSpread: Float = 0f,
+    val sampledV2: Boolean = false
 )
 
 /**
@@ -171,6 +173,57 @@ data class FaceAlignment(
     }
 }
 
+/**
+ * Pure rigid bony face-structure metrics for batch selection.
+ *
+ * Stores 22 eye-corner-anchored, roll-free, 3D-scale-normalized bony landmarks
+ * (eye corners, bony orbital rims/eye sockets, glabella, nasal bridge, nose tip,
+ * nostrils, and upper cheekbones), pure 3D rigid pose & nose-depth perspective,
+ * plus minimal hard-defect guards (dead-shut blink and contrast-normalized inner-face blur).
+ *
+ * Deliberately excludes expression (eyelids, eyebrows, gaze, smile, mouth),
+ * lower-face shape (chin/jaw), 2D roll, lighting, background, and body/clothing.
+ */
+data class FaceMetrics(
+    val has3DMesh: Boolean = false,
+    // 22 rigid bony cranial/midface canonical (x, y) pairs (length 44 when has3DMesh = true)
+    val bonyLandmarks: FloatArray = FloatArray(0),
+    // Pure 3D rigid bony yaw, pitch, and nose-depth perspective
+    val meshYawDeg: Float = 0f,
+    val meshPitchDeg: Float = 0f,
+    val noseDepthRatio: Float = 0.35f,
+    // Geometric eye aspect ratio used ONLY for dead-shut blink safety floor (not expression matching)
+    val leftEyeAspectRatio: Float = 0.28f,
+    val rightEyeAspectRatio: Float = 0.28f,
+    // Contrast-normalized optical focus strictly inside inner-face ellipse
+    val faceSharpness: Float = 0.75f
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FaceMetrics) return false
+        return has3DMesh == other.has3DMesh &&
+            bonyLandmarks.contentEquals(other.bonyLandmarks) &&
+            meshYawDeg == other.meshYawDeg &&
+            meshPitchDeg == other.meshPitchDeg &&
+            noseDepthRatio == other.noseDepthRatio &&
+            leftEyeAspectRatio == other.leftEyeAspectRatio &&
+            rightEyeAspectRatio == other.rightEyeAspectRatio &&
+            faceSharpness == other.faceSharpness
+    }
+
+    override fun hashCode(): Int {
+        var result = has3DMesh.hashCode()
+        result = 31 * result + bonyLandmarks.contentHashCode()
+        result = 31 * result + meshYawDeg.hashCode()
+        result = 31 * result + meshPitchDeg.hashCode()
+        result = 31 * result + noseDepthRatio.hashCode()
+        result = 31 * result + leftEyeAspectRatio.hashCode()
+        result = 31 * result + rightEyeAspectRatio.hashCode()
+        result = 31 * result + faceSharpness.hashCode()
+        return result
+    }
+}
+
 data class DetectedFace(
     val index: Int,
     val box: FaceBox,
@@ -181,7 +234,8 @@ data class DetectedFace(
     val rightEyeOpenProb: Float = 1f,
     val smilingProb: Float = 0.2f,
     val sharpnessScore: Float = 0.8f,
-    val rawAlignment: FaceAlignment? = null
+    val rawAlignment: FaceAlignment? = null,
+    val metrics: FaceMetrics? = null
 ) {
     /**
      * Original unrefined landmark/3D-mesh alignment prior to baseplate sub-pixel lock,
@@ -202,6 +256,7 @@ data class DetectedFace(
             rightEyeOpenProb == other.rightEyeOpenProb &&
             smilingProb == other.smilingProb &&
             sharpnessScore == other.sharpnessScore &&
+            metrics == other.metrics &&
             descriptor.contentEquals(other.descriptor)
     }
 
@@ -211,6 +266,7 @@ data class DetectedFace(
         result = 31 * result + alignment.hashCode()
         result = 31 * result + (rawAlignment?.hashCode() ?: 0)
         result = 31 * result + lighting.hashCode()
+        result = 31 * result + (metrics?.hashCode() ?: 0)
         result = 31 * result + descriptor.contentHashCode()
         return result
     }
@@ -226,6 +282,7 @@ data class PhotoEntry(
     val faces: List<DetectedFace> = emptyList(),
     val selectedFaceIndex: Int = -1,
     val manualAlignment: FaceAlignment? = null,
+    val manualLighting: LightingStats? = null,
     val excluded: Boolean = false,
     val extraRotationDeg: Int = 0
 ) {
@@ -236,7 +293,11 @@ data class PhotoEntry(
         get() = manualAlignment ?: activeFace?.alignment
 
     val activeLighting: LightingStats
-        get() = activeFace?.lighting ?: LightingStats()
+        get() = if (manualAlignment != null) {
+            manualLighting ?: activeFace?.lighting ?: LightingStats()
+        } else {
+            activeFace?.lighting ?: LightingStats()
+        }
 
     val hasMultipleFaces: Boolean
         get() = faces.size > 1
@@ -344,6 +405,21 @@ data class ExportedVideo(
     val fileSizeBytes: Long
 )
 
+enum class ShootBatchCameraMode(val shortLabel: String, val description: String) {
+    NATIVE_GALLERY(
+        shortLabel = "Phone",
+        description = "Opens your phone's camera app normally. Take as many shots as you want, then return to Agelapse to keep the best one. Photos save to your gallery first."
+    ),
+    NATIVE_PRIVATE(
+        shortLabel = "Private",
+        description = "Uses your phone's camera app, but saves shots only inside Agelapse so extra takes never appear in your gallery or Google Photos. You confirm after each shot."
+    ),
+    BUILT_IN(
+        shortLabel = "Built-in",
+        description = "Uses Agelapse's camera with an alignment overlay. Extra takes stay inside Agelapse and never appear in your gallery or Google Photos."
+    )
+}
+
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val reminderEnabled: Boolean = false,
@@ -364,8 +440,27 @@ data class AppSettings(
     val cameraPreferHdr: Boolean = true,
     val cameraGhostScale: Float = 1.0f,
     val useNativeCameraByDefault: Boolean = true,
+    val shootBatchCameraMode: ShootBatchCameraMode = ShootBatchCameraMode.NATIVE_GALLERY,
     val autoDetectCameraRoll: Boolean = false,
     val offerTrashRejectedShots: Boolean = true
+)
+
+data class BatchRankedCandidate(
+    val rank: Int,              // 1-based rank among close matches (1 = algorithm's top pick)
+    val originalShotNumber: Int,// 1-based capture/import order in the batch
+    val scorePercent: Int,      // 1..100 structural match percentage
+    val entry: PhotoEntry,
+    val filePath: String,       // Absolute path to saved project photo (#1) or staged cache file (#2..#K)
+    val sourceUri: String? = null
+)
+
+data class BatchCandidateGroup(
+    val projectId: String,
+    val savedPhotoId: String,               // Current PhotoEntry.id stored in the project
+    val candidates: List<BatchRankedCandidate>, // Close matches in descending ranked order
+    val selectedRankIndex: Int = 0,         // 0-based index into candidates currently saved in project
+    val stagingDirPath: String? = null,     // Cache dir holding runner-up JPEGs until preview exits
+    val allSessionSourceUris: List<String> = emptyList()
 )
 
 data class BatchImportSummary(
@@ -376,7 +471,8 @@ data class BatchImportSummary(
     val failedCount: Int = 0,
     val undatedKeptCount: Int = 0,
     val addedPhotoIds: List<String> = emptyList(),
-    val rejectedSourceUris: List<String> = emptyList()
+    val rejectedSourceUris: List<String> = emptyList(),
+    val candidateGroups: List<BatchCandidateGroup> = emptyList()
 )
 
 data class CameraBatchResult(
@@ -385,5 +481,6 @@ data class CameraBatchResult(
     val totalShots: Int,
     val matchScorePercent: Int,
     val discardedCount: Int,
-    val rejectedSourceUris: List<String> = emptyList()
+    val rejectedSourceUris: List<String> = emptyList(),
+    val candidateGroup: BatchCandidateGroup? = null
 )

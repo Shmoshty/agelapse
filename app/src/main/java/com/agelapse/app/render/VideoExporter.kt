@@ -10,12 +10,18 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import com.agelapse.app.alignment.HybridFaceAnalyzer
 import com.agelapse.app.data.AgelapseRepository
 import com.agelapse.app.data.ImageUtils
 import com.agelapse.app.model.ExportedVideo
+import com.agelapse.app.model.LightingStats
 import com.agelapse.app.model.PhotoEntry
 import com.agelapse.app.model.Project
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -60,6 +66,7 @@ object VideoExporter {
         )
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun exportProjectVideo(
         repository: AgelapseRepository,
         project: Project,
@@ -87,7 +94,43 @@ object VideoExporter {
         val thumbFile = repository.exportThumbFile(thumbFileName)
         videoFile.parentFile?.mkdirs()
 
-        val lightingRef = FrameCompositor.computeLightingReference(basePhotos)
+        val lightingOverrides = LinkedHashMap<String, LightingStats>()
+        if (config.matchLighting) {
+            for (photo in basePhotos) {
+                coroutineContext.ensureActive()
+                val align = photo.activeAlignment ?: continue
+                if (!photo.activeLighting.sampledV2) {
+                    val srcFile = repository.photoFile(project.id, photo.fileName)
+                    val small = ImageUtils.decodeSampledBitmap(srcFile, 640) ?: continue
+                    try {
+                        val sx = small.width.toFloat() / photo.width.coerceAtLeast(1)
+                        val sy = small.height.toFloat() / photo.height.coerceAtLeast(1)
+                        val scaledAlign = align.copy(
+                            leftEyeX = align.leftEyeX * sx,
+                            leftEyeY = align.leftEyeY * sy,
+                            rightEyeX = align.rightEyeX * sx,
+                            rightEyeY = align.rightEyeY * sy,
+                            eyeCenterX = align.eyeCenterX * sx,
+                            eyeCenterY = align.eyeCenterY * sy,
+                            effectiveEyeDist = align.effectiveEyeDist * ((sx + sy) * 0.5f)
+                        )
+                        val sampled = HybridFaceAnalyzer.sampleFaceLightingFromBitmap(small, scaledAlign)
+                        if (sampled.sampledV2) {
+                            lightingOverrides[photo.id] = sampled
+                        }
+                    } finally {
+                        small.recycle()
+                    }
+                }
+            }
+            if (lightingOverrides.isNotEmpty()) {
+                repository.updatePhotoLightingStats(project.id, lightingOverrides)
+            }
+        }
+        val lightingRefs = FrameCompositor.computePerPhotoLightingReferences(
+            photos = basePhotos,
+            lightingOverride = lightingOverrides
+        )
         val firstPhotoMillis = basePhotos.minOf { it.capturedAtMillis }
         val photoIndexById = basePhotos.withIndex().associate { (i, p) -> p.id to i }
         val dayStartHour = repository.settings.value.dayStartHour
@@ -119,23 +162,24 @@ object VideoExporter {
 
         // Small 8-slot LRU cache keeps multi-frame temporal blending fast with bounded RAM
         val frameCache = object : LinkedHashMap<Int, Bitmap>(10, 0.75f, true) {}
+        val inFlightRenders = HashMap<Int, Deferred<Bitmap>>()
+        val renderDispatcher = Dispatchers.Default.limitedParallelism(2)
+        val drawScratch = FrameCompositor.DrawScratch()
+        val stampsCache = HashMap<String, List<String>>()
         var savedThumb = false
 
-        fun renderSequenceIndex(idx: Int): Bitmap {
-            val clamped = ((idx % sequence.size) + sequence.size) % sequence.size
-            frameCache[clamped]?.let { if (!it.isRecycled) return it }
-
+        fun renderSequenceBitmapUncached(clamped: Int): Bitmap {
             val photo = sequence[clamped]
             val alignment = photo.activeAlignment!!
             val srcFile = repository.photoFile(project.id, photo.fileName)
             val srcBmp = ImageUtils.decodeSampledBitmap(srcFile, max(width, height) * 2)
                 ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            val rendered = try {
+            return try {
                 FrameCompositor.renderFrame(
                     src = srcBmp,
                     alignment = alignment,
-                    lighting = photo.activeLighting,
-                    lightingRef = lightingRef,
+                    lighting = lightingOverrides[photo.id] ?: photo.activeLighting,
+                    lightingRef = lightingRefs[photo.id],
                     config = config,
                     outWidth = width,
                     outHeight = height,
@@ -144,6 +188,14 @@ object VideoExporter {
             } finally {
                 srcBmp.recycle()
             }
+        }
+
+        suspend fun getOrAwaitSequenceIndex(idx: Int, protectedIndices: Set<Int>): Bitmap {
+            val clamped = ((idx % sequence.size) + sequence.size) % sequence.size
+            frameCache[clamped]?.let { if (!it.isRecycled) return it }
+
+            val deferred = inFlightRenders.remove(clamped)
+            val rendered = deferred?.await() ?: renderSequenceBitmapUncached(clamped)
 
             if (!savedThumb) {
                 savedThumb = true
@@ -154,9 +206,14 @@ object VideoExporter {
 
             frameCache[clamped] = rendered
             if (frameCache.size > 8) {
-                val eldest = frameCache.entries.iterator().next()
-                eldest.value.recycle()
-                frameCache.remove(eldest.key)
+                val it = frameCache.entries.iterator()
+                while (it.hasNext() && frameCache.size > 8) {
+                    val entry = it.next()
+                    if (entry.key !in protectedIndices) {
+                        entry.value.recycle()
+                        it.remove()
+                    }
+                }
             }
             return rendered
         }
@@ -208,11 +265,8 @@ object VideoExporter {
             codec.start()
 
             val wrapLoop = !config.boomerang
-
-            for (vFrame in 0 until totalVideoFrames) {
-                coroutineContext.ensureActive()
-
-                val weights = computeExportFrameWeights(
+            val allFrameWeights = Array(totalVideoFrames) { vFrame ->
+                computeExportFrameWeights(
                     videoFrameIndex = vFrame,
                     outputFps = outputFps,
                     photoFps = photoFps,
@@ -220,31 +274,74 @@ object VideoExporter {
                     blendStrength = blendStrength,
                     wrapLoop = wrapLoop
                 )
+            }
 
-                val layers = weights.map { (idx, w) -> renderSequenceIndex(idx) to w }
-                val primaryPhoto = weights.firstOrNull()?.first?.let { sequence.getOrNull(it) }
-                val topStamps = primaryPhoto?.let {
-                    FrameCompositor.formatStamps(
-                        config = config,
-                        photoMillis = it.capturedAtMillis,
-                        firstPhotoMillis = firstPhotoMillis,
-                        dayStartHour = dayStartHour,
-                        photoIndex = photoIndexById[it.id] ?: 0,
-                        totalPhotos = basePhotos.size
-                    )
-                }.orEmpty()
-                val canvas = inputSurface.lockCanvas(null)
-                try {
-                    FrameCompositor.drawWeightedFrames(canvas, layers)
-                    if (topStamps.isNotEmpty()) {
-                        FrameCompositor.drawStamps(canvas, width, height, topStamps, config.trackerCardLayout)
+            coroutineScope {
+                fun scheduleLookahead(fromVideoFrame: Int) {
+                    if (inFlightRenders.size >= 3) return
+                    val maxScan = (fromVideoFrame + 16).coerceAtMost(totalVideoFrames - 1)
+                    for (vf in fromVideoFrame..maxScan) {
+                        for ((rawIdx, _) in allFrameWeights[vf]) {
+                            val clamped = ((rawIdx % sequence.size) + sequence.size) % sequence.size
+                            if (frameCache[clamped]?.isRecycled == false) continue
+                            if (clamped in inFlightRenders) continue
+                            inFlightRenders[clamped] = async(renderDispatcher) {
+                                renderSequenceBitmapUncached(clamped)
+                            }
+                            if (inFlightRenders.size >= 3) return
+                        }
                     }
-                } finally {
-                    inputSurface.unlockCanvasAndPost(canvas)
                 }
 
-                drainEncoder(endOfStream = false)
-                onProgress(((vFrame + 1).toFloat() / totalVideoFrames.toFloat()).coerceIn(0f, 0.98f))
+                scheduleLookahead(0)
+
+                for (vFrame in 0 until totalVideoFrames) {
+                    coroutineContext.ensureActive()
+
+                    val weights = allFrameWeights[vFrame]
+                    val protectedIndices = HashSet<Int>(weights.size * 2)
+                    for ((rawIdx, _) in weights) {
+                        protectedIndices.add(((rawIdx % sequence.size) + sequence.size) % sequence.size)
+                    }
+
+                    val layers = ArrayList<Pair<Bitmap, Float>>(weights.size)
+                    for ((idx, w) in weights) {
+                        layers.add(getOrAwaitSequenceIndex(idx, protectedIndices) to w)
+                    }
+
+                    // Keep background workers decoding + compositing upcoming frames while MediaCodec encodes
+                    if (vFrame + 1 < totalVideoFrames) {
+                        scheduleLookahead(vFrame + 1)
+                    }
+
+                    val primaryPhoto = weights.firstOrNull()?.first?.let { sequence.getOrNull(it) }
+                    val topStamps = if (primaryPhoto != null && config.hasAnyStamp) {
+                        stampsCache.getOrPut(primaryPhoto.id) {
+                            FrameCompositor.formatStamps(
+                                config = config,
+                                photoMillis = primaryPhoto.capturedAtMillis,
+                                firstPhotoMillis = firstPhotoMillis,
+                                dayStartHour = dayStartHour,
+                                photoIndex = photoIndexById[primaryPhoto.id] ?: 0,
+                                totalPhotos = basePhotos.size
+                            )
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    val canvas = inputSurface.lockCanvas(null)
+                    try {
+                        FrameCompositor.drawWeightedFrames(canvas, layers, drawScratch)
+                        if (topStamps.isNotEmpty()) {
+                            FrameCompositor.drawStamps(canvas, width, height, topStamps, config.trackerCardLayout, drawScratch)
+                        }
+                    } finally {
+                        inputSurface.unlockCanvasAndPost(canvas)
+                    }
+
+                    drainEncoder(endOfStream = false)
+                    onProgress(((vFrame + 1).toFloat() / totalVideoFrames.toFloat()).coerceIn(0f, 0.98f))
+                }
             }
 
             drainEncoder(endOfStream = true)
@@ -255,6 +352,17 @@ object VideoExporter {
             thumbFile.delete()
             throw t
         } finally {
+            for (deferred in inFlightRenders.values) {
+                if (deferred.isCompleted && !deferred.isCancelled) {
+                    runCatching {
+                        val bmp = deferred.getCompleted()
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                } else {
+                    deferred.cancel()
+                }
+            }
+            inFlightRenders.clear()
             frameCache.values.forEach { if (!it.isRecycled) it.recycle() }
             frameCache.clear()
             runCatching { codec.stop() }
