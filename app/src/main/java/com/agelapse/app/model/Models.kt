@@ -442,7 +442,10 @@ data class AppSettings(
     val useNativeCameraByDefault: Boolean = true,
     val shootBatchCameraMode: ShootBatchCameraMode = ShootBatchCameraMode.NATIVE_GALLERY,
     val autoDetectCameraRoll: Boolean = false,
-    val offerTrashRejectedShots: Boolean = true
+    val offerTrashRejectedShots: Boolean = true,
+    val autoCheckUpdates: Boolean = true,
+    val lastUpdateCheckMillis: Long = 0L,
+    val dismissedUpdateTag: String? = null
 )
 
 data class BatchRankedCandidate(

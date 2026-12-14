@@ -65,6 +65,8 @@ import com.agelapse.app.model.ThemeMode
 import com.agelapse.app.ui.AppRoute
 import com.agelapse.app.ui.AgelapseViewModel
 import com.agelapse.app.ui.ToastMessage
+import com.agelapse.app.ui.UpdateActionEvent
+import com.agelapse.app.update.AppUpdater
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -188,6 +190,37 @@ private fun AgelapseRoot(viewModel: AgelapseViewModel) {
             approved = result.resultCode == Activity.RESULT_OK,
             fromAutoPrompt = true
         )
+    }
+
+    val installPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.onInstallPermissionSettingsReturned()
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.updateEvents.collect { event ->
+            when (event) {
+                is UpdateActionEvent.LaunchInstaller -> {
+                    runCatching {
+                        context.startActivity(AppUpdater.createInstallApkIntent(context, event.apkFile))
+                    }.onFailure { err ->
+                        viewModel.onUpdateInstallLaunchFailed(
+                            "Could not open Android installer: ${err.message ?: "error"}"
+                        )
+                    }
+                }
+                UpdateActionEvent.RequestInstallPermission -> {
+                    runCatching {
+                        installPermissionLauncher.launch(AppUpdater.createUnknownSourcesSettingsIntent(context))
+                    }.onFailure {
+                        viewModel.onUpdateInstallLaunchFailed(
+                            "Open Settings to allow Agelapse to install updates"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Automatically invoke Android's native 1-tap delete dialog right after a Shoot Batch or import finishes!

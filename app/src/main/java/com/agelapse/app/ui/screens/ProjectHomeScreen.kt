@@ -62,6 +62,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -122,6 +123,8 @@ import com.agelapse.app.ui.PendingDeleteDuds
 import com.agelapse.app.ui.PrivateBatchStepResult
 import com.agelapse.app.ui.components.PhotoGridThumbnail
 import com.agelapse.app.ui.theme.AmberNotice
+import com.agelapse.app.update.AppUpdateState
+import com.agelapse.app.update.AppUpdater
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -141,6 +144,7 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
     val settings by viewModel.settings.collectAsState()
     val importBanner by viewModel.importBanner.collectAsState()
     val pendingDeleteDuds by viewModel.pendingDeleteDuds.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
     val latestUndoLabel by viewModel.latestUndoLabel.collectAsState()
 
@@ -286,6 +290,9 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
                 projects = projects,
                 activeProjectId = project?.id,
                 exportsCount = exports.size,
+                hasAvailableUpdate = updateState is AppUpdateState.Available ||
+                    updateState is AppUpdateState.ReadyToInstall ||
+                    updateState is AppUpdateState.NeedsInstallPermission,
                 viewModel = viewModel,
                 onSelectProject = { id ->
                     selectedPhotoIds = emptySet()
@@ -535,6 +542,26 @@ fun ProjectHomeScreen(viewModel: AgelapseViewModel) {
                             onDismiss = { viewModel.finishDeleteDuds(0) }
                         )
                     }
+                }
+
+                // In-app Update Banner (shown when a newer signed GitHub release is available or in progress)
+                val showUpdateBanner = when (val u = updateState) {
+                    is AppUpdateState.Available -> settings.dismissedUpdateTag != u.release.tagName
+                    is AppUpdateState.Downloading,
+                    is AppUpdateState.Verifying -> true
+                    is AppUpdateState.NeedsInstallPermission -> settings.dismissedUpdateTag != u.release.tagName
+                    is AppUpdateState.ReadyToInstall -> settings.dismissedUpdateTag != u.release.tagName
+                    is AppUpdateState.Error -> u.release != null && settings.dismissedUpdateTag != u.release.tagName
+                    else -> false
+                }
+                AnimatedVisibility(visible = showUpdateBanner && !inSelectionMode) {
+                    AppUpdateBanner(
+                        state = updateState,
+                        onDownload = { release -> viewModel.startUpdateDownload(release) },
+                        onInstall = { viewModel.installDownloadedUpdate() },
+                        onCancel = { viewModel.cancelUpdateDownload() },
+                        onDismiss = { viewModel.dismissUpdateBanner() }
+                    )
                 }
 
                 if (currentProject != null) {
@@ -1090,6 +1117,7 @@ private fun ProjectDrawerContent(
     projects: List<Project>,
     activeProjectId: String?,
     exportsCount: Int,
+    hasAvailableUpdate: Boolean,
     viewModel: AgelapseViewModel,
     onSelectProject: (String) -> Unit,
     onCreateProject: () -> Unit,
@@ -1235,6 +1263,15 @@ private fun ProjectDrawerContent(
                 selected = false,
                 onClick = onOpenSettings,
                 icon = { Icon(Icons.Outlined.Settings, null) },
+                badge = {
+                    if (hasAvailableUpdate) {
+                        Text(
+                            text = "Update",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                },
                 shape = RoundedCornerShape(14.dp)
             )
         }
@@ -1275,6 +1312,271 @@ private fun ProjectNameDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+
+@Composable
+private fun AppUpdateBanner(
+    state: AppUpdateState,
+    onDownload: (com.agelapse.app.update.AppReleaseInfo) -> Unit,
+    onInstall: () -> Unit,
+    onCancel: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        when (state) {
+            is AppUpdateState.Available -> {
+                val sizeText = AppUpdater.formatSizeMb(state.release.asset.sizeBytes)
+                val headline = if (sizeText.isNotEmpty()) {
+                    "Update available: v${state.release.versionName} ($sizeText)"
+                } else {
+                    "Update available: v${state.release.versionName}"
+                }
+                val summary = AppUpdater.firstSummaryLine(state.release.releaseNotes)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = headline,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!summary.isNullOrBlank()) {
+                            Text(
+                                text = summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { onDownload(state.release) },
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Update", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Dismiss update", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            is AppUpdateState.Downloading -> {
+                val pct = (state.progress * 100f).toInt()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (state.totalBytes > 0L) {
+                                "Downloading v${state.release.versionName}… $pct%"
+                            } else {
+                                "Downloading v${state.release.versionName}…"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onCancel,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Cancel", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (state.totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { state.progress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape)
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape)
+                        )
+                    }
+                }
+            }
+
+            is AppUpdateState.Verifying -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = "Verifying Agelapse v${state.release.versionName}…",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(CircleShape)
+                    )
+                }
+            }
+
+            is AppUpdateState.NeedsInstallPermission -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Allow Agelapse to install v${state.release.versionName}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = onInstall,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Allow", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Dismiss update", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            is AppUpdateState.ReadyToInstall -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Agelapse v${state.release.versionName} is ready",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = onInstall,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Install", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Dismiss update", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            is AppUpdateState.Error -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = state.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    state.release?.let { release ->
+                        Button(
+                            onClick = { onDownload(release) },
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Retry", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Dismiss error", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            else -> Unit
+        }
+    }
 }
 
 @Composable

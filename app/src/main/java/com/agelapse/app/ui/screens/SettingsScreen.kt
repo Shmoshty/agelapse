@@ -35,10 +35,13 @@ import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Star
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -53,14 +56,19 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.CircleShape
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.agelapse.app.BuildConfig
 import com.agelapse.app.alignment.BatchAdvisor
 import com.agelapse.app.model.ShootBatchCameraMode
 import com.agelapse.app.model.ThemeMode
 import com.agelapse.app.ui.AgelapseViewModel
+import com.agelapse.app.update.AppUpdateState
+import com.agelapse.app.update.AppUpdater
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,6 +76,7 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsState()
     val activeProject by viewModel.activeProject.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -490,6 +499,193 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                 }
             }
 
+            // App Updates
+            SettingsCard(title = "App Updates") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Outlined.SystemUpdate,
+                        null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Agelapse v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        val statusText = when (val u = updateState) {
+                            AppUpdateState.Idle -> "Checks GitHub Releases for signed updates."
+                            AppUpdateState.Checking -> "Checking for updates…"
+                            is AppUpdateState.UpToDate -> "You are on the latest version."
+                            is AppUpdateState.Available -> {
+                                val size = AppUpdater.formatSizeMb(u.release.asset.sizeBytes)
+                                if (size.isNotEmpty()) "Update available: v${u.release.versionName} ($size)"
+                                else "Update available: v${u.release.versionName}"
+                            }
+                            is AppUpdateState.Downloading -> {
+                                val pct = (u.progress * 100f).toInt()
+                                if (u.totalBytes > 0L) "Downloading v${u.release.versionName}… $pct%"
+                                else "Downloading v${u.release.versionName}…"
+                            }
+                            is AppUpdateState.Verifying -> "Verifying v${u.release.versionName}…"
+                            is AppUpdateState.NeedsInstallPermission -> "Allow Agelapse to install v${u.release.versionName}."
+                            is AppUpdateState.ReadyToInstall -> "v${u.release.versionName} is verified and ready to install."
+                            is AppUpdateState.Error -> u.message
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (updateState is AppUpdateState.Error) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+
+                when (val u = updateState) {
+                    is AppUpdateState.Downloading -> {
+                        Spacer(Modifier.height(10.dp))
+                        if (u.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = { u.progress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = { viewModel.cancelUpdateDownload() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Cancel download")
+                        }
+                    }
+
+                    is AppUpdateState.Verifying -> {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape)
+                        )
+                    }
+
+                    is AppUpdateState.Available -> {
+                        val summary = AppUpdater.firstSummaryLine(u.release.releaseNotes)
+                        if (!summary.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = { viewModel.startUpdateDownload(u.release) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Download & Install v${u.release.versionName}")
+                        }
+                    }
+
+                    is AppUpdateState.NeedsInstallPermission -> {
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = { viewModel.installDownloadedUpdate() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Allow & Install v${u.release.versionName}")
+                        }
+                    }
+
+                    is AppUpdateState.ReadyToInstall -> {
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = { viewModel.installDownloadedUpdate() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Install v${u.release.versionName}")
+                        }
+                    }
+
+                    is AppUpdateState.Error -> {
+                        Spacer(Modifier.height(10.dp))
+                        if (u.release != null) {
+                            Button(
+                                onClick = { viewModel.startUpdateDownload(u.release) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Retry v${u.release.versionName}")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { viewModel.checkForUpdates(manual = true) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Check for updates")
+                            }
+                        }
+                    }
+
+                    AppUpdateState.Checking -> {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape)
+                        )
+                    }
+
+                    AppUpdateState.Idle,
+                    is AppUpdateState.UpToDate -> {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = { viewModel.checkForUpdates(manual = true) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Check for updates")
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Check for updates automatically", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Silently checks GitHub Releases once a day so you never have to visit the website for updates.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = settings.autoCheckUpdates,
+                        onCheckedChange = { viewModel.setAutoCheckUpdates(it) }
+                    )
+                }
+            }
+
             // Privacy & Alignment Engine
             SettingsCard(title = "Privacy & Alignment") {
                 Row(verticalAlignment = Alignment.Top) {
@@ -501,7 +697,7 @@ fun SettingsScreen(viewModel: AgelapseViewModel) {
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        "Everything runs on your phone with no ads, watermarks, or uploads. Face detection and 3D alignment stay completely offline.",
+                        "Your photos, face detection, and 3D alignment stay completely on your phone with no ads, watermarks, or uploads. The only optional network request checks GitHub Releases for app updates.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

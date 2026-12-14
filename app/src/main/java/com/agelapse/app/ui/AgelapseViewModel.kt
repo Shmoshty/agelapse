@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agelapse.app.AgelapseApp
+import com.agelapse.app.BuildConfig
 import com.agelapse.app.data.AgelapseRepository
 import com.agelapse.app.data.CameraRollScanner
 import com.agelapse.app.data.MediaDeleteResolver
@@ -21,7 +22,13 @@ import com.agelapse.app.model.SortOrder
 import com.agelapse.app.model.ThemeMode
 import com.agelapse.app.reminders.ReminderScheduler
 import com.agelapse.app.render.VideoExporter
+import com.agelapse.app.update.AppReleaseInfo
+import com.agelapse.app.update.AppUpdateState
+import com.agelapse.app.update.AppUpdater
+import com.agelapse.app.update.ReleaseCheckResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,6 +93,11 @@ data class PendingDeleteDuds(
     val totalPendingCount: Int get() = uris.size + remainingUris.size
 }
 
+sealed interface UpdateActionEvent {
+    data class LaunchInstaller(val apkFile: File) : UpdateActionEvent
+    data object RequestInstallPermission : UpdateActionEvent
+}
+
 private data class ExternalCameraSession(
     val projectId: String,
     val startedAtMillis: Long,
@@ -117,6 +129,16 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
 
     private val _exportProgress = MutableStateFlow<Float?>(null)
     val exportProgress: StateFlow<Float?> = _exportProgress.asStateFlow()
+
+    private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
+
+    private val _updateEvents = MutableSharedFlow<UpdateActionEvent>(extraBufferCapacity = 2)
+    val updateEvents: SharedFlow<UpdateActionEvent> = _updateEvents.asSharedFlow()
+
+    private var updateJob: Job? = null
+    private var isInitialized = false
+    private val verifiedUpdateApkPaths = mutableSetOf<String>()
 
     data class StudioBookmark(
         val projectId: String,
@@ -185,6 +207,10 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun onAppResumed() {
+        resumePendingUpdateInstallIfPermitted()
+        if (isInitialized && (_updateState.value is AppUpdateState.Idle || _updateState.value is AppUpdateState.UpToDate)) {
+            checkForUpdates(manual = false)
+        }
         val session = pendingCameraSession ?: return
         pendingCameraSession = null
         // Ignore stale sessions if the user left the phone untouched for > 15 minutes
@@ -546,6 +572,11 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
     init {
         viewModelScope.launch {
             repository.initialize()
+            isInitialized = true
+            withContext(Dispatchers.IO) {
+                AppUpdater.cleanupStaleApks(getApplication(), BuildConfig.VERSION_NAME)
+            }
+            checkForUpdates(manual = false)
         }
     }
 
@@ -1144,6 +1175,173 @@ class AgelapseViewModel(application: Application) : AndroidViewModel(application
             } else {
                 showToast("Invalid Agelapse backup file")
             }
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoCheckUpdates = enabled) }
+            if (enabled) {
+                checkForUpdates(manual = false)
+            }
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        val current = _updateState.value
+        if (current is AppUpdateState.Checking ||
+            current is AppUpdateState.Downloading ||
+            current is AppUpdateState.Verifying
+        ) {
+            return
+        }
+        val s = settings.value
+        if (!manual && !AppUpdater.shouldAutoCheck(s.autoCheckUpdates, s.lastUpdateCheckMillis)) {
+            return
+        }
+
+        viewModelScope.launch {
+            if (manual) {
+                _updateState.value = AppUpdateState.Checking
+            }
+            val result = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
+            val now = System.currentTimeMillis()
+            when (result) {
+                is ReleaseCheckResult.UpdateAvailable -> {
+                    repository.updateSettings { it.copy(lastUpdateCheckMillis = now) }
+                    val cached = AppUpdater.cachedApkFile(getApplication(), result.release)
+                    val nextState = if (cached.exists() && cached.length() > 0L) {
+                        if (AppUpdater.canRequestPackageInstalls(getApplication())) {
+                            AppUpdateState.ReadyToInstall(result.release, cached)
+                        } else {
+                            AppUpdateState.NeedsInstallPermission(result.release, cached)
+                        }
+                    } else {
+                        AppUpdateState.Available(result.release)
+                    }
+                    _updateState.value = nextState
+                }
+                ReleaseCheckResult.UpToDate -> {
+                    repository.updateSettings { it.copy(lastUpdateCheckMillis = now) }
+                    _updateState.value = if (manual) {
+                        AppUpdateState.UpToDate(BuildConfig.VERSION_NAME)
+                    } else {
+                        AppUpdateState.Idle
+                    }
+                }
+                is ReleaseCheckResult.Failure -> {
+                    if (manual) {
+                        _updateState.value = AppUpdateState.Error(result.message)
+                    } else {
+                        _updateState.value = AppUpdateState.Idle
+                    }
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload(release: AppReleaseInfo) {
+        if (updateJob?.isActive == true) return
+        val ctx = getApplication<Application>()
+        updateJob = viewModelScope.launch {
+            _updateState.value = AppUpdateState.Downloading(
+                release = release,
+                downloadedBytes = 0L,
+                totalBytes = release.asset.sizeBytes
+            )
+            try {
+                val apkFile = AppUpdater.downloadAndVerifyApk(
+                    context = ctx,
+                    release = release,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
+                    onProgress = { downloaded, total ->
+                        _updateState.value = AppUpdateState.Downloading(
+                            release = release,
+                            downloadedBytes = downloaded,
+                            totalBytes = total
+                        )
+                    },
+                    onVerifying = {
+                        _updateState.value = AppUpdateState.Verifying(release)
+                    }
+                )
+                verifiedUpdateApkPaths.add(apkFile.absolutePath)
+                proceedToInstall(release, apkFile)
+            } catch (_: CancellationException) {
+                _updateState.value = AppUpdateState.Available(release)
+            } catch (e: Exception) {
+                _updateState.value = AppUpdateState.Error(
+                    message = e.message ?: "Update download failed",
+                    release = release
+                )
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateJob?.cancel()
+        updateJob = null
+    }
+
+    fun installDownloadedUpdate() {
+        val state = _updateState.value
+        val (release, apkFile) = when (state) {
+            is AppUpdateState.ReadyToInstall -> state.release to state.apkFile
+            is AppUpdateState.NeedsInstallPermission -> state.release to state.apkFile
+            else -> return
+        }
+        if (!apkFile.exists() || apkFile.length() <= 0L || apkFile.absolutePath !in verifiedUpdateApkPaths) {
+            startUpdateDownload(release)
+            return
+        }
+        proceedToInstall(release, apkFile)
+    }
+
+    fun dismissUpdateBanner() {
+        val state = _updateState.value
+        val tag = when (state) {
+            is AppUpdateState.Available -> state.release.tagName
+            is AppUpdateState.ReadyToInstall -> state.release.tagName
+            is AppUpdateState.NeedsInstallPermission -> state.release.tagName
+            is AppUpdateState.Error -> state.release?.tagName
+            else -> null
+        }
+        if (state is AppUpdateState.Error) {
+            _updateState.value = state.release?.let { AppUpdateState.Available(it) } ?: AppUpdateState.Idle
+        }
+        if (tag != null) {
+            viewModelScope.launch {
+                repository.updateSettings { it.copy(dismissedUpdateTag = tag) }
+            }
+        }
+    }
+
+    fun onInstallPermissionSettingsReturned() {
+        resumePendingUpdateInstallIfPermitted()
+    }
+
+    fun onUpdateInstallLaunchFailed(message: String) {
+        showToast(message, durationMs = 3500L)
+    }
+
+    private fun proceedToInstall(release: AppReleaseInfo, apkFile: File) {
+        val ctx = getApplication<Application>()
+        if (AppUpdater.canRequestPackageInstalls(ctx)) {
+            _updateState.value = AppUpdateState.ReadyToInstall(release, apkFile)
+            _updateEvents.tryEmit(UpdateActionEvent.LaunchInstaller(apkFile))
+        } else {
+            _updateState.value = AppUpdateState.NeedsInstallPermission(release, apkFile)
+            showToast("Enable \"Allow from this source\" to finish updating", durationMs = 4000L)
+            _updateEvents.tryEmit(UpdateActionEvent.RequestInstallPermission)
+        }
+    }
+
+    private fun resumePendingUpdateInstallIfPermitted() {
+        val state = _updateState.value as? AppUpdateState.NeedsInstallPermission ?: return
+        val ctx = getApplication<Application>()
+        if (AppUpdater.canRequestPackageInstalls(ctx) && state.apkFile.exists()) {
+            installDownloadedUpdate()
         }
     }
 }

@@ -2180,7 +2180,10 @@ class AgelapseRepository(
                         ShootBatchCameraMode.BUILT_IN
                     },
                     autoDetectCameraRoll = s.optBoolean("autoDetectCameraRoll", true),
-                    offerTrashRejectedShots = s.optBoolean("offerTrashRejectedShots", true)
+                    offerTrashRejectedShots = s.optBoolean("offerTrashRejectedShots", true),
+                    autoCheckUpdates = s.optBoolean("autoCheckUpdates", true),
+                    lastUpdateCheckMillis = s.optLong("lastUpdateCheckMillis", 0L),
+                    dismissedUpdateTag = s.optString("dismissedUpdateTag", "").ifBlank { null }
                 )
             }
         }
@@ -2221,6 +2224,9 @@ class AgelapseRepository(
                 put("shootBatchCameraMode", s.shootBatchCameraMode.name)
                 put("autoDetectCameraRoll", s.autoDetectCameraRoll)
                 put("offerTrashRejectedShots", s.offerTrashRejectedShots)
+                put("autoCheckUpdates", s.autoCheckUpdates)
+                put("lastUpdateCheckMillis", s.lastUpdateCheckMillis)
+                put("dismissedUpdateTag", s.dismissedUpdateTag ?: "")
             })
         }
         val tmp = File(stateFile.parentFile, "${stateFile.name}.tmp")
